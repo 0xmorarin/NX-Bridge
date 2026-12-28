@@ -416,3 +416,78 @@ fn a_real_drive_comes_and_goes() {
     drop(stop);
     worker.join().unwrap();
 }
+
+const CYCLES: &str = "TEST_CYCLES";
+
+/// Handles and private memory in bytes that this process has.
+fn resources() -> (u32, usize) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut handles = 0;
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of_val(&memory) as u32;
+    unsafe {
+        assert_ne!(GetProcessHandleCount(GetCurrentProcess(), &mut handles), 0);
+        let to = (&raw mut memory).cast::<PROCESS_MEMORY_COUNTERS>();
+        assert_ne!(K32GetProcessMemoryInfo(GetCurrentProcess(), to, size), 0);
+    }
+    (handles, memory.PrivateUsage)
+}
+
+/// In a process of its own, since others would change what is measured.
+#[test]
+fn nothing_piles_up() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--ignored", "--exact", "--nocapture", "connect_again_and_again"]);
+    if std::env::var_os(CYCLES).is_none() {
+        command.env(CYCLES, "100");
+    }
+    assert!(command.status().unwrap().success());
+}
+
+#[test]
+#[ignore = "only a helper of another test"]
+fn connect_again_and_again() {
+    let Some(cycles) = std::env::var(CYCLES).ok().and_then(|n| n.parse::<u32>().ok()) else { return };
+    let f = paired();
+    let step = Duration::from_millis(5);
+    let timing = Timing { check: step, retry: step, grace: Duration::ZERO, ..TIMING };
+    let (stop, stopped) = channel();
+    let (report, events) = channel();
+    let (settings, addr) = (f.settings.clone(), f.cable.addr);
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let mount = |_, mut client: nxbridge::Shared<_>| {
+                let meta = client.stat("/hello.txt").unwrap();
+                let mut hello = [0; 5];
+                client.read_at("/hello.txt", meta.version, 0, &mut hello).unwrap();
+                assert_eq!(&hello, b"hello");
+                report.send("mounted").unwrap();
+                Ok((FakeDrive(report.clone()), "X:".into()))
+            };
+            keep_connected(&settings, &timing, &stopped, || vec![addr], mount, |_| ());
+        });
+        let mut settled = None;
+        for cycle in 0..=cycles {
+            assert_eq!(events.recv_timeout(PATIENCE).unwrap(), "mounted");
+            if cycle % (cycles / 4) == 0 {
+                let now = resources();
+                println!("after {cycle}: {} handles, {} KB", now.0, now.1 / 1024);
+                // The first ones fill what is kept for later use.
+                if cycle == cycles / 4 {
+                    settled = Some(now);
+                }
+            }
+            f.cable.pull();
+            assert_eq!(events.recv_timeout(PATIENCE).unwrap(), "removed");
+            f.cable.plug_in();
+        }
+        let (now, settled) = (resources(), settled.unwrap());
+        drop(stop);
+        let more = cycles - cycles / 4;
+        assert!(now.0 < settled.0 + more / 4, "handles pile up");
+        assert!(now.1 < settled.1 + more as usize * 4096 + (1 << 20), "memory piles up");
+    });
+}
