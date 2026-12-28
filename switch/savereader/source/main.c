@@ -54,7 +54,9 @@ void __appInit(void)
     if (spl_ready)
         splExit();
     g_ready = hosversionGet() != 0 && R_SUCCEEDED(pminfoInitialize()) && R_SUCCEEDED(fsInitialize()) &&
-              R_SUCCEEDED(smRegisterService(&g_port, smEncodeName(NXB_SAVES_SERVICE), false, 2));
+              R_SUCCEEDED(smRegisterService(&g_port, smEncodeName(NXB_SAVES_SERVICE), false, 8));
+    // One is used at a time. Those that ended here count until the other side
+    // closes them too.
     // The connection to sm stays, as closing it would remove the service.
 }
 
@@ -63,7 +65,8 @@ void __appExit(void)
 }
 
 // Otherwise the system would show an error and stop everything. Without this
-// module, only the saves are missing.
+// module, only the saves are missing. It does not help if the module gives up
+// itself, which only libnx could do here.
 void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
     (void)ctx;
@@ -156,18 +159,21 @@ int main(int argc, char *argv[])
 
     Handle reply_to = INVALID_HANDLE;
     for (;;) {
-        Handle handles[2] = {g_port, g_session};
+        // The session comes first, so that its end is noticed before the next one is
+        // accepted.
+        bool has_session = g_session != INVALID_HANDLE;
+        Handle handles[2] = {has_session ? g_session : g_port, g_port};
         s32 index = -1;
-        u64 timeout = g_session != INVALID_HANDLE ? session_time_left() : UINT64_MAX;
+        u64 timeout = has_session ? session_time_left() : UINT64_MAX;
         if (g_reader.is_open && timeout > NXB_READER_LOOK_MS * 1000000ULL)
             timeout = NXB_READER_LOOK_MS * 1000000ULL;
         // An empty message, as the thread's buffer may hold the last answer.
         if (reply_to == INVALID_HANDLE)
             hipcMakeRequestInline(armGetTls(), .type = 0);
-        Result rc = svcReplyAndReceive(&index, handles, g_session != INVALID_HANDLE ? 2 : 1, reply_to, timeout);
+        Result rc = svcReplyAndReceive(&index, handles, has_session ? 2 : 1, reply_to, timeout);
         reply_to = INVALID_HANDLE;
         // Nothing may come before this, as the message is still in the buffer.
-        if (R_SUCCEEDED(rc) && index == 1) {
+        if (R_SUCCEEDED(rc) && has_session && index == 0) {
             if (handle_message())
                 reply_to = g_session;
             else

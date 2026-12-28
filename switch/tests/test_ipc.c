@@ -70,6 +70,9 @@ static int g_sm[8];   // By process.
 static Request *g_deferred;
 static bool g_claims_service;
 static bool g_is_blind;
+// sm answers only when nobody waits any more.
+static bool g_sm_is_late;
+static pthread_mutex_t g_pm = PTHREAD_MUTEX_INITIALIZER;
 static u64 g_running;
 static int g_spl = 1;
 
@@ -161,9 +164,30 @@ static void finish(Request *r, const u8 *reply, Result rc)
     changed();
 }
 
+static void unregister(void)
+{
+    if (g_service != 0 && g_objects[g_service].owner == t_pid)
+        g_service = 0;
+}
+
 static void close_object(int handle)
 {
     Object *o = &g_objects[handle];
+    if (o->type == SmSession) {
+        // What a process offers ends with its connection, and so does what it
+        // still waits for.
+        unregister();
+        g_sm[o->owner] = 0;
+        for (Request **at = &g_deferred; *at != NULL;) {
+            Request *r = *at;
+            if (r->pid != o->owner) {
+                at = &r->next;
+                continue;
+            }
+            *at = r->next;
+            finish(r, NULL, KERNELRESULT(ConnectionClosed));
+        }
+    }
     if (o->type == Client || o->type == Server) {
         if (!o->peer_closed) {
             g_objects[o->peer].peer_closed = true;
@@ -181,7 +205,8 @@ static void close_object(int handle)
             finish(o->current, NULL, KERNELRESULT(ConnectionClosed));
             o->current = NULL;
         }
-        if (o->type == Server && g_service != 0)
+        // It counts until both sides are closed.
+        if (o->peer_closed && g_service != 0)
             g_objects[g_service].sessions--;
     }
     if (o->type == Port)
@@ -243,7 +268,7 @@ static void answer_sm(Request *r)
     SmServiceName wanted = smEncodeName(NXB_SAVES_SERVICE);
     assert(m.meta.type == CmifCommandType_Request && in->magic == CMIF_IN_HEADER_MAGIC && in->command_id == 1);
     assert(memcmp(in + 1, &wanted, sizeof(wanted)) == 0);
-    if (g_service != 0) {
+    if (g_service != 0 && !g_sm_is_late) {
         answer_get(r);
     } else {
         // Waits until the service exists.
@@ -305,6 +330,11 @@ static Result submit(Request *r, Handle session)
 Result svcSendSyncRequest(Handle session)
 {
     Request r = {.message = t_tls};
+    // Stands still while a test holds it.
+    if (g_objects[session].type == PmSession) {
+        pthread_mutex_lock(&g_pm);
+        pthread_mutex_unlock(&g_pm);
+    }
     lock();
     Result rc = submit(&r, session);
     while (rc == 0 && !r.is_done)
@@ -345,6 +375,11 @@ Result svcWaitSynchronization(s32 *index, const Handle *handles, s32 count, u64 
     while (!g_objects[handles[0]].signaled && more)
         more = wait_change(start, timeout);
     Result rc = g_objects[handles[0]].signaled ? 0 : KERNELRESULT(TimedOut);
+    if (rc != 0 && timeout != 0 && g_sm_is_late && g_deferred != NULL) {
+        Request *r = g_deferred;
+        g_deferred = r->next;
+        answer_get(r);
+    }
     unlock();
     *index = 0;
     return rc;
@@ -434,12 +469,6 @@ Result svcAcceptSession(Handle *session, Handle port)
     return rc;
 }
 
-static void unregister(void)
-{
-    if (g_service != 0 && g_objects[g_service].owner == t_pid)
-        g_service = 0;
-}
-
 void svcExitProcess(void)
 {
     lock();
@@ -470,13 +499,25 @@ Result smInitialize(void)
     return 0;
 }
 
-// What a process offers ends with its connection.
+static bool is_deferred(u32 pid)
+{
+    for (const Request *r = g_deferred; r != NULL; r = r->next)
+        if (r->pid == pid)
+            return true;
+    return false;
+}
+
+// Like serviceClose, it asks sm to close the session and waits for the answer,
+// unless there is no session any more.
 void smExit(void)
 {
     lock();
-    unregister();
-    close_object(g_sm[t_pid]);
-    g_sm[t_pid] = 0;
+    if (g_sm_service[t_pid].own_handle) {
+        while (is_deferred(t_pid))
+            wait_change(0, UINT64_MAX);
+        close_object((int)g_sm_service[t_pid].session);
+    }
+    g_sm_service[t_pid] = (Service){0};
     unlock();
 }
 
@@ -828,12 +869,13 @@ static void *run_intruder(void *arg)
     return NULL;
 }
 
-static void check_intruder(bool greets, u64 limit)
+static void check_intruders(int count, bool greets, u64 limit)
 {
     pthread_t thread;
     start_reader();
     g_greets = greets;
-    assert(pthread_create(&thread, NULL, run_intruder, NULL) == 0 && pthread_join(thread, NULL) == 0);
+    for (int i = 0; i < count; i++)
+        assert(pthread_create(&thread, NULL, run_intruder, NULL) == 0 && pthread_join(thread, NULL) == 0);
     u64 start = now();
     unsigned refused = 0;
     while (ask(NxbSavesOp_Info, GAME, "", 0, 0) != NxbSaves_Ok) {
@@ -845,8 +887,20 @@ static void check_intruder(bool greets, u64 limit)
     close_all();
 }
 
-static void test_nobody_can_occupy_it_in_silence(void) { check_intruder(false, 4 * SECOND); }
-static void test_nobody_can_occupy_it_after_greeting(void) { check_intruder(true, 14 * SECOND); }
+static void test_nobody_can_occupy_it_in_silence(void) { check_intruders(1, false, 4 * SECOND); }
+static void test_nobody_can_occupy_it_after_greeting(void) { check_intruders(1, true, 14 * SECOND); }
+// Their sessions still count after they were ended.
+static void test_a_few_can_be_there_by_mistake(void) { check_intruders(5, false, 4 * SECOND); }
+
+static void test_a_new_session_follows_at_once(void)
+{
+    start_reader();
+    for (int i = 0; i < 300; i++) {
+        assert(ask(NxbSavesOp_Open, GAME, "", 0, 0) == NxbSaves_Ok);
+        SAVES_PORT.close(SAVES_PORT.ctx);
+    }
+    close_all();
+}
 
 static void test_a_stuck_reader_is_given_up(void)
 {
@@ -865,11 +919,44 @@ static void test_a_stuck_reader_is_given_up(void)
     SAVES_PORT.close(SAVES_PORT.ctx);
     assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Failed);
     pthread_mutex_unlock(&g_disk);
-    sleep_ns(SECOND);
+    sleep_ns(11 * SECOND);
     // It works again, without the save that was open.
     assert(ask(NxbSavesOp_Read, GAME, "/file", 0, 10) == NxbSaves_Closed);
     assert(ask(NxbSavesOp_Open, GAME, "", 0, 0) == NxbSaves_Ok);
     assert(ask(NxbSavesOp_Read, GAME, "/file", 14, 7) == NxbSaves_Ok && g_reply.len == 7 && g_data[0] == 2);
+    close_all();
+}
+
+// It hangs while there is no request.
+static void test_a_reader_stuck_by_itself_is_given_up(void)
+{
+    start_reader();
+    assert(ask(NxbSavesOp_Open, GAME, "", 0, 0) == NxbSaves_Ok);
+    pthread_mutex_lock(&g_pm);
+    sleep_ns(SECOND);
+    for (int round = 0; round < 3; round++) {
+        u64 start = now();
+        assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Failed && now() - start < 5 * SECOND);
+        start = now();
+        for (int i = 0; i < 100; i++)
+            assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Failed);
+        assert(now() - start < SECOND);
+        sleep_ns(11 * SECOND);
+    }
+    pthread_mutex_unlock(&g_pm);
+    sleep_ns(11 * SECOND);
+    assert(ask(NxbSavesOp_Open, GAME, "", 0, 0) == NxbSaves_Ok);
+    close_all();
+}
+
+static void test_a_late_session_is_closed(void)
+{
+    start_reader();
+    g_sm_is_late = true;
+    assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Failed);
+    g_sm_is_late = false;
+    sleep_ns(11 * SECOND);
+    assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Ok);
     close_all();
 }
 
@@ -903,6 +990,12 @@ static void test_without_the_module(void)
     assert(now() - start < 5 * SECOND);
     start = now();
     assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Failed && now() - start < SECOND);
+    // It is there after all.
+    g_claims_service = false;
+    start_reader();
+    sleep_ns(11 * SECOND);
+    assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Ok);
+    close_all();
 }
 
 static void test_a_title_is_noticed(void)
@@ -963,7 +1056,11 @@ int main(void)
     RUN(test_unused_sessions_end);
     RUN(test_nobody_can_occupy_it_in_silence);
     RUN(test_nobody_can_occupy_it_after_greeting);
+    RUN(test_a_few_can_be_there_by_mistake);
+    RUN(test_a_new_session_follows_at_once);
     RUN(test_a_stuck_reader_is_given_up);
+    RUN(test_a_reader_stuck_by_itself_is_given_up);
+    RUN(test_a_late_session_is_closed);
     RUN(test_a_crash_only_ends_the_saves);
     RUN(test_without_the_module);
     RUN(test_a_title_is_noticed);

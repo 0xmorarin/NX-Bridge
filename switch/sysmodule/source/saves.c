@@ -10,6 +10,9 @@
 // The network and the SD card wait meanwhile, so an answer that takes longer is
 // given up.
 #define ANSWER_NS 3000000000ULL
+// Nothing is asked for this long after that, so that they do not wait again and
+// again.
+#define PAUSE_NS 10000000000ULL
 #define PAGE 0x1000
 
 // The system keeps using these until a request is finished, even if nobody waits
@@ -24,10 +27,20 @@ static struct {
 static Handle g_session = INVALID_HANDLE;
 // Signaled once the request that was given up is finished.
 static Handle g_unfinished = INVALID_HANDLE;
+// Until then nothing is asked.
+static u64 g_pause_end;
 
 static u64 now_ns(void)
 {
     return armTicksToNs(armGetSystemTick());
+}
+
+// Empty if the other side is gone.
+static bool has_answer(void)
+{
+    u32 start[2];
+    memcpy(start, g_shared.message, sizeof(start));
+    return start[0] != 0 || start[1] != 0;
 }
 
 static bool is_free(void)
@@ -37,8 +50,14 @@ static bool is_free(void)
             return false;
         svcCloseHandle(g_unfinished);
         g_unfinished = INVALID_HANDLE;
+        // The answer that nobody waited for can contain a session.
+        if (has_answer()) {
+            HipcResponse late = hipcParseResponse(g_shared.message);
+            for (u32 i = 0; i < late.num_move_handles; i++)
+                svcCloseHandle(late.move_handles[i]);
+        }
     }
-    return true;
+    return now_ns() >= g_pause_end;
 }
 
 // To be called before a request is written to g_shared.message. If the request
@@ -53,19 +72,17 @@ static void clear_message(void)
 static bool send(Handle session, u64 deadline)
 {
     Handle done;
-    u32 start[2];
     u64 now = now_ns();
 
     if (now >= deadline || R_FAILED(svcSendAsyncRequestWithUserBuffer(&done, g_shared.message, PAGE, session)))
         return false;
     if (R_FAILED(svcWaitSynchronizationSingle(done, deadline - now))) {
         g_unfinished = done;
+        g_pause_end = now_ns() + PAUSE_NS;
         return false;
     }
     svcCloseHandle(done);
-    // Empty if the other side is gone.
-    memcpy(start, g_shared.message, sizeof(start));
-    return start[0] != 0 || start[1] != 0;
+    return has_answer();
 }
 
 static void saves_close(void *ctx)
@@ -104,6 +121,12 @@ static bool open_session(u64 deadline, bool *exists)
         if (send(smGetServiceSession()->session, deadline) &&
             R_SUCCEEDED(cmifParseResponse(&answer, g_shared.message, false, 0)))
             g_session = cmifResponseGetMoveHandle(&answer);
+        if (g_unfinished != INVALID_HANDLE) {
+            // smExit would send one more request and wait for its answer, which
+            // does not come before that to this one. Closing ends both.
+            svcCloseHandle(smGetServiceSession()->session);
+            *smGetServiceSession() = (Service){0};
+        }
     }
     smExit();
     return g_session != INVALID_HANDLE;
