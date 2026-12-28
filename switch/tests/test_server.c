@@ -334,9 +334,33 @@ static void put_path(Peer *p)
     }
 }
 
+// Answers about saves with anything, as if the other side were broken.
+static unsigned g_save_answers;
+
+static bool saves_call(void *ctx, const NxbSavesRequest *q, void *data, NxbSavesReply *reply)
+{
+    (void)ctx;
+    assert(q->version == NXB_SAVES_VERSION && memchr(q->path, '\0', sizeof(q->path)) != NULL);
+    if (rnd(20) == 0)
+        return false;
+    uint32_t len = q->op == NxbSavesOp_Read ? q->len : rnd(NXB_SAVES_MAX_DATA + 1);
+    memset(data, 3, NXB_SAVES_MAX_DATA);
+    reply->result = rnd(3) ? NxbSaves_Ok : rnd(12);
+    reply->len = rnd(10) ? len : len + rnd(UINT32_MAX);
+    reply->next = rnd(100);
+    reply->environment = rnd(4);
+    reply->revision = 7;
+    return true;
+}
+
+static void saves_close(void *ctx)
+{
+    (void)ctx;
+}
+
 static void make_request(Peer *p)
 {
-    unsigned kind = p->greeted ? 2 + rnd(19) : 1;
+    unsigned kind = p->greeted ? 2 + rnd(24) : 1;
     p->len = NXB_HEADER_LEN;
     p->pos = 0;
     uint64_t id = rnd(20) == 0 ? rnd(5) : p->id;
@@ -414,6 +438,23 @@ static void make_request(Peer *p)
     case 19:
         put(p, rnd(100), 8);
         break;
+    case 22:
+        put(p, rnd(10), 4);
+        break;
+    case 23:
+        for (int i = 0; i < 27; i++)
+            put(p, rnd(256), 1);
+        break;
+    case 24:
+        put(p, rnd(10), 4);
+        put_path(p);
+        break;
+    case 25:
+        put(p, rnd(5) == 0 ? 8 : 7, 8);
+        put(p, rnd(1000), 8);
+        put(p, rnd(10) == 0 ? 0xFFFFFFFF : rnd(100000), 4);
+        put_path(p);
+        break;
     case 8:
     case 11:
     case 12:
@@ -487,6 +528,8 @@ static bool peer_send(void *ctx, const void *buf, size_t len)
         assert(at == len);
         p->next_first = entries;
         g_pages++;
+    } else if (f[8] > 20) {
+        g_save_answers++;
     } else if (f[8] == 17) {
         size_t at = 18;
         while (at < len) {
@@ -505,17 +548,19 @@ int main(void)
     static Peer peer;
     const NxbStream stream = {&peer, peer_recv, peer_send};
 
+    static const NxbSavesPort SAVES = {.call = saves_call, .close = saves_close, .emummc_id_known = true};
     nxb_server_init(&server, &PLATFORM, 0);
     for (int i = 0; i < ROUNDS; i++) {
         peer.len = peer.pos = 0;
         peer.left = 1 + (int)rnd(60);
         peer.greeted = false;
         peer.answered = true;
+        server.saves = rnd(5) ? &SAVES : NULL;
         nxb_server_run(&server, &stream);
         assert(!g_dir_open);
     }
     // Otherwise the requests were too damaged to test much.
-    assert(g_commits > 50 && g_reads > 100 && g_pages > 100 && g_moves > 100 && g_purges > 100 && g_trash_entries > 1000);
+    assert(g_commits > 50 && g_reads > 100 && g_pages > 100 && g_moves > 100 && g_purges > 100 && g_trash_entries > 1000 && g_save_answers > 1000);
     printf("server: ok (%u stored, %u reads, %u pages)\n", g_commits, g_reads, g_pages);
     return 0;
 }

@@ -2,7 +2,8 @@
 //
 // Runs in the background, lets paired computers read the SD card, and records a
 // small lifecycle log there. It changes no other files. Without pairing data it
-// opens no network port.
+// opens no network port. It has no right to read saves, and asks another module
+// for them if that is installed.
 #include <malloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -12,6 +13,7 @@
 #include <sys/socket.h>
 
 #include "net.h"
+#include "saves.h"
 #include "sd.h"
 
 // About 0x4D000 of this is shared with the network service, and a connection
@@ -257,6 +259,8 @@ int main(int argc, char *argv[])
     while (!net_init())
         idle();
     nxb_server_init(&server, &SD_PLATFORM, randomGet64());
+    saves_init();
+    server.saves = &SAVES_PORT;
     log_event("ready", now_seconds() - g_start, NET_PORT);
     for (;;) {
         serve(&tls, &server);

@@ -16,6 +16,7 @@
   "service_access": [
     "bsd:u",
     "fsp-srv",
+    "nxb:save",
     "set:sys"
   ],
   "service_host": [],

@@ -23,7 +23,12 @@ enum {
     Kind_Restore = 18,
     Kind_Purge = 19,
     Kind_Digest = 20,
-    Kind_Last = Kind_Digest,
+    Kind_SaveInfo = 21,
+    Kind_SaveList = 22,
+    Kind_SaveOpen = 23,
+    Kind_SaveDir = 24,
+    Kind_SaveRead = 25,
+    Kind_Last = Kind_SaveRead,
 };
 
 typedef enum {
@@ -35,6 +40,10 @@ typedef enum {
     Status_Corrupt = 5,
     Status_Refused = 6,
     Status_Failed = 7,
+    // The title of a save is running or suspended.
+    Status_Busy = 8,
+    // This console does not offer saves.
+    Status_NoSaves = 9,
 } Status;
 
 #define STATUS_LEN 2
@@ -918,6 +927,130 @@ static bool handle_abort(NxbServer *s)
     return ok(s, 0);
 }
 
+// The saves are apart from the SD card: other requests, other functions, and
+// none that changes anything.
+
+_Static_assert(NXB_SAVES_MAX_DATA >= NXB_MAX_DATA, "room for all that is asked for");
+
+// Sends s->saves_request, whose data goes to data. Sets the reply and returns
+// false if it fails.
+static bool ask_saves(NxbServer *s, uint32_t op, uint8_t *data, NxbSavesReply *out)
+{
+    memset(out, 0, sizeof(*out));
+    s->saves_request.version = NXB_SAVES_VERSION;
+    s->saves_request.op = op;
+    if (s->saves == NULL || !s->saves->call(s->saves->ctx, &s->saves_request, data, out))
+        return fail(s, Status_NoSaves, "");
+    switch (out->result) {
+    case NxbSaves_Ok:
+        if (out->len > NXB_SAVES_MAX_DATA)
+            return fail_fs(s, NxbFs_Failed);
+        return true;
+    case NxbSaves_NotFound:
+        return fail(s, Status_NotFound, "");
+    case NxbSaves_Busy:
+        return fail(s, Status_Busy, "");
+    case NxbSaves_Closed:
+        return fail(s, Status_Changed, "");
+    case NxbSaves_Unknown:
+        return fail(s, Status_Refused, "the console could not tell whether the title is running, or which system it runs");
+    case NxbSaves_Refused:
+        return fail(s, Status_Refused, "the console does not accept this request");
+    default:
+        return fail(s, Status_Failed, "the console could not read the save");
+    }
+}
+
+// Takes the rest of the request, from at, as a path in the save. Its form is
+// checked by the one who reads saves.
+static bool take_save_path(NxbServer *s, size_t at)
+{
+    size_t n = s->len - at;
+    char *path = s->saves_request.path;
+
+    if (n > NXB_PATH_MAX || memchr(payload(s) + at, '\0', n) != NULL)
+        return fail(s, Status_Refused, "the console does not accept this path");
+    memcpy(path, payload(s) + at, n);
+    path[n] = '\0';
+    return true;
+}
+
+static bool handle_save_info(NxbServer *s)
+{
+    NxbSavesReply r;
+
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    if (!ask_saves(s, NxbSavesOp_Info, body(s), &r))
+        return false;
+    bool known = r.environment == NxbEnvironment_EmuMmc && s->saves->emummc_id_known;
+    body(s)[0] = (uint8_t)r.environment;
+    body(s)[1] = known;
+    put_le(body(s) + 2, known ? s->saves->emummc_id : 0, 4);
+    return ok(s, 6);
+}
+
+static bool handle_save_list(NxbServer *s)
+{
+    NxbSavesReply r;
+
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    s->saves_request.first = (uint32_t)get_le(payload(s), 4);
+    if (!ask_saves(s, NxbSavesOp_List, body(s) + 4, &r))
+        return false;
+    put_le(body(s), r.next, 4);
+    return ok(s, 4 + r.len);
+}
+
+static bool handle_save_open(NxbServer *s)
+{
+    const uint8_t *req = payload(s);
+    NxbSavesReply r;
+
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    NxbSaveId *id = &s->saves_request.save;
+    id->title = get_le(req, 8);
+    memcpy(id->user, req + 8, 16);
+    id->kind = req[24];
+    id->index = (uint16_t)get_le(req + 25, 2);
+    if (!ask_saves(s, NxbSavesOp_Open, body(s), &r))
+        return false;
+    put_le(body(s), r.revision, 8);
+    return ok(s, 8);
+}
+
+static bool handle_save_dir(NxbServer *s)
+{
+    NxbSavesReply r;
+
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    s->saves_request.first = (uint32_t)get_le(payload(s), 4);
+    if (!take_save_path(s, 4) || !ask_saves(s, NxbSavesOp_Dir, body(s) + 4, &r))
+        return false;
+    put_le(body(s), r.next, 4);
+    return ok(s, 4 + r.len);
+}
+
+static bool handle_save_read(NxbServer *s)
+{
+    uint64_t revision = get_le(payload(s), 8);
+    NxbSavesReply r;
+
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    s->saves_request.offset = get_le(payload(s) + 8, 8);
+    uint32_t want = (uint32_t)get_le(payload(s) + 16, 4);
+    s->saves_request.len = want < NXB_MAX_DATA ? want : NXB_MAX_DATA;
+    want = s->saves_request.len;
+    uint8_t *data = body(s) + NXB_DIGEST_LEN;
+    if (!take_save_path(s, 20) || !ask_saves(s, NxbSavesOp_Read, data, &r))
+        return false;
+    if (r.len > want)
+        return fail_fs(s, NxbFs_Failed);
+    if (r.revision != revision)
+        return fail(s, Status_Changed, "");
+    hash(s, data, r.len, body(s));
+    return ok(s, NXB_DIGEST_LEN + r.len);
+}
+
 static const struct {
     bool (*handle)(NxbServer *s);
     uint32_t min_len;
@@ -942,6 +1075,11 @@ static const struct {
     [Kind_Restore] = {handle_restore, 8, NXB_MAX_PAYLOAD},
     [Kind_Purge] = {handle_purge, 8, 8},
     [Kind_Digest] = {handle_digest, 20, NXB_MAX_PAYLOAD},
+    [Kind_SaveInfo] = {handle_save_info, 0, 0},
+    [Kind_SaveList] = {handle_save_list, 4, 4},
+    [Kind_SaveOpen] = {handle_save_open, 27, 27},
+    [Kind_SaveDir] = {handle_save_dir, 4, NXB_MAX_PAYLOAD},
+    [Kind_SaveRead] = {handle_save_read, 20, NXB_MAX_PAYLOAD},
 };
 
 // Receives a request. Returns its kind, or 0 if the connection must end.
@@ -1008,4 +1146,6 @@ void nxb_server_run(NxbServer *s, const NxbStream *stream)
         }
     }
     dir_end(s);
+    if (s->saves != NULL)
+        s->saves->close(s->saves->ctx);
 }

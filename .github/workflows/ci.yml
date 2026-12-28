@@ -30,12 +30,17 @@ jobs:
       - name: Get mbedTLS
         run: sh switch/mbedtls/fetch.sh
       - name: Build
-        run: docker run --rm -v "$PWD:/work" -w /work/switch/sysmodule "$IMAGE" make -j4
+        run: >
+          docker run --rm -v "$PWD:/work" -w /work/switch "$IMAGE"
+          sh -ec 'make -C sysmodule -j4; make -C savereader -j4'
       - name: Check permissions
         run: >
-          docker run --rm -v "$PWD:/work" -w /work "$IMAGE"
-          python3 tools/check_npdm.py /opt/devkitpro/devkitA64/bin/aarch64-none-elf-objdump
-          switch/sysmodule/nx-bridge.elf switch/sysmodule/nx-bridge.json
+          docker run --rm -v "$PWD:/work" -w /work "$IMAGE" sh -ec '
+          bin=/opt/devkitpro/devkitA64/bin/aarch64-none-elf;
+          python3 tools/check_npdm.py $bin-objdump switch/sysmodule/nx-bridge.elf switch/sysmodule/nx-bridge.json;
+          python3 tools/check_npdm.py $bin-objdump switch/savereader/nx-bridge-saves.elf switch/savereader/nx-bridge-saves.json;
+          python3 tools/check_modules.py $bin-nm switch'
+      # Without the module that reads saves, which is not released yet.
       - name: Package
         run: |
           dir=dist/atmosphere/contents/42004E5842524700

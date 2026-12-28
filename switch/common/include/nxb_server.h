@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "nxb_path.h"
+#include "nxb_saves.h"
 
 // The console's side of the protocol. It knows nothing about the network or
 // the system: both are reached through the functions below, so the same code
@@ -108,6 +109,9 @@ typedef struct {
 
 typedef struct {
     const NxbPlatform *platform;
+    // NULL if this console does not offer saves.
+    const NxbSavesPort *saves;
+    NxbSavesRequest saves_request;
 
     // The folder being listed.
     bool dir_open;
@@ -145,6 +149,7 @@ typedef struct {
 // Also deletes what an interrupted upload left behind, and puts back a file
 // whose replacement was interrupted. first_id must be random,
 // so that ids from before a restart are not taken for new ones.
+// To offer saves, set s->saves afterwards.
 void nxb_server_init(NxbServer *s, const NxbPlatform *platform, uint64_t first_id);
 
 // Serves one connection until it ends. An unfinished upload is kept, so that a
