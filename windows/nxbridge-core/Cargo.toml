@@ -5,5 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 sha2 = "0.10"
 tempfile = "3"
