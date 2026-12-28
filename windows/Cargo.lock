@@ -1737,7 +1737,9 @@ dependencies = [
 name = "nxbridge-drive"
 version = "0.0.0"
 dependencies = [
+ "console-sim",
  "nxbridge-core",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

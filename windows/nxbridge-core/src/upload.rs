@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::download::retrying;
 use crate::frame::MAX_READ;
-use crate::{Digest, RemoteError, Report, Store};
+use crate::{Digest, Meta, RemoteError, Report, Store};
 
 /// How much the console reads back at a time. Small enough to answer quickly;
 /// one checksum is kept in memory for each block.
@@ -102,21 +102,42 @@ impl Known {
     /// Has the console read all of the file at `path`.
     pub fn read<S: Store>(remote: &mut S, path: &str, max_retries: u32) -> Result<Self, RemoteError> {
         let meta = retrying(remote, max_retries, |r| r.stat(path))?;
-        let mut blocks = Vec::new();
-        for (start, n) in blocks_of(meta.len) {
-            blocks.push(retrying(remote, max_retries, |r| r.digest(path, meta.version, start, n))?);
-        }
-        Ok(Self { version: meta.version, len: meta.len, blocks })
+        let mut known = Self::nothing_of(meta);
+        while known.read_next(remote, path, max_retries)? {}
+        Ok(known)
     }
 
-    /// Fails with [`RemoteError::Changed`] if the file is not the same any more.
-    fn compare<S: Store>(&self, remote: &mut S, path: &str, max_retries: u32) -> Result<(), RemoteError> {
-        for ((start, n), known) in blocks_of(self.len).zip(&self.blocks) {
-            if retrying(remote, max_retries, |r| r.digest(path, self.version, start, n))? != *known {
-                return Err(RemoteError::Changed);
-            }
+    /// To be completed with [`read_next`](Self::read_next).
+    pub fn nothing_of(meta: Meta) -> Self {
+        Self { version: meta.version, len: meta.len, blocks: Vec::new() }
+    }
+
+    /// Has the console read the next part. Returns whether there was one.
+    pub fn read_next<S: Store>(
+        &mut self,
+        remote: &mut S,
+        path: &str,
+        max_retries: u32,
+    ) -> Result<bool, RemoteError> {
+        let Some((start, n)) = blocks_of(self.len).nth(self.blocks.len()) else { return Ok(false) };
+        self.blocks.push(retrying(remote, max_retries, |r| r.digest(path, self.version, start, n))?);
+        Ok(true)
+    }
+
+    /// Fails with [`RemoteError::Changed`] if a block is not the same any more.
+    /// Returns whether there is such a block.
+    fn compare<S: Store>(
+        &self,
+        remote: &mut S,
+        path: &str,
+        block: usize,
+        max_retries: u32,
+    ) -> Result<bool, RemoteError> {
+        let Some((start, n)) = blocks_of(self.len).nth(block) else { return Ok(false) };
+        match retrying(remote, max_retries, |r| r.digest(path, self.version, start, n))? {
+            digest if digest == self.blocks[block] => Ok(true),
+            _ => Err(RemoteError::Changed),
         }
-        Ok(())
     }
 }
 
@@ -154,50 +175,104 @@ fn send<S: Store>(
     let modified = before.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
     let modified = modified.map_or(0, |d| d.as_secs());
 
-    let id = retrying(remote, max_retries, |r| match old {
-        None => r.begin(path, before.len(), modified),
-        Some(known) => r.begin_replacing(path, known.version, before.len(), modified),
-    })?;
-    let result = transfer(remote, &mut file, id, path, before.len(), max_retries).and_then(|report| {
+    let mut sending = Sending::begin(remote, path, before.len(), modified, old.cloned(), max_retries)?;
+    let result = transfer(remote, &mut file, &mut sending).and_then(|()| {
         let after = file.metadata()?;
         if (after.len(), after.modified().ok()) != (before.len(), before.modified().ok()) {
             return Err(UploadError::SourceChanged);
         }
-        if let Some(known) = old {
-            known.compare(remote, path, max_retries)?;
-        }
-        commit(remote, id, path, &report, max_retries)?;
-        Ok(report)
+        while sending.prepare(remote)? {}
+        sending.commit(remote)
     });
     if result.is_err() {
-        // The console also clears out what is left behind.
-        let _ = remote.abort(id);
+        sending.abort(remote);
     }
     result
 }
 
-/// Sends the content and has all of it checked.
-fn transfer<S: Store>(
-    remote: &mut S,
-    file: &mut File,
-    id: u64,
-    path: &str,
-    len: u64,
-    max_retries: u32,
-) -> Result<Report, UploadError> {
-    let mut buf = vec![0u8; MAX_READ.min(len.try_into().unwrap_or(MAX_READ))];
-    let mut whole = Sha256::new();
-    let mut blocks: Vec<Digest> = Vec::new();
-    let mut block = Sha256::new();
-    let mut offset = 0u64;
-    while offset < len {
-        let chunk = &mut buf[..(len - offset).min(MAX_READ as u64) as usize];
+/// Sends the content.
+fn transfer<S: Store>(remote: &mut S, file: &mut File, sending: &mut Sending) -> Result<(), UploadError> {
+    let mut buf = vec![0u8; MAX_READ.min(sending.len.try_into().unwrap_or(MAX_READ))];
+    while sending.sent < sending.len {
+        let chunk = &mut buf[..(sending.len - sending.sent).min(MAX_READ as u64) as usize];
         file.read_exact(chunk)?;
-        whole.update(&*chunk);
-        block.update(&*chunk);
+        sending.append(remote, chunk)?;
+    }
+    Ok(())
+}
+
+/// A file on its way to the console, in steps that each take only a moment.
+///
+/// After [`begin`](Self::begin), all of the content is given to
+/// [`append`](Self::append), then [`prepare`](Self::prepare) is called until it
+/// returns `false`, and then [`commit`](Self::commit). Until that nothing can be
+/// seen at the path. If a step fails, only [`abort`](Self::abort) is left.
+pub struct Sending {
+    id: u64,
+    path: String,
+    len: u64,
+    old: Option<Known>,
+    max_retries: u32,
+    sent: u64,
+    whole: Sha256,
+    block: Sha256,
+    blocks: Vec<Digest>,
+    checked: usize,
+    compared: usize,
+}
+
+impl Sending {
+    /// `old` is the file that is replaced, if there is one.
+    pub fn begin<S: Store>(
+        remote: &mut S,
+        path: &str,
+        len: u64,
+        modified: u64,
+        old: Option<Known>,
+        max_retries: u32,
+    ) -> Result<Self, UploadError> {
+        let id = retrying(remote, max_retries, |r| match &old {
+            None => r.begin(path, len, modified),
+            Some(known) => r.begin_replacing(path, known.version, len, modified),
+        })?;
+        Ok(Self {
+            id,
+            path: path.into(),
+            len,
+            old,
+            max_retries,
+            sent: 0,
+            whole: Sha256::new(),
+            block: Sha256::new(),
+            blocks: Vec::new(),
+            checked: 0,
+            compared: 0,
+        })
+    }
+
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    /// Sends the next part of the content.
+    pub fn append<S: Store>(&mut self, remote: &mut S, mut data: &[u8]) -> Result<(), RemoteError> {
+        assert!(data.len() as u64 <= self.len - self.sent, "more data than announced");
+        while !data.is_empty() {
+            let left = CHECK_LEN - (self.sent % CHECK_LEN as u64) as usize;
+            let (chunk, rest) = data.split_at(data.len().min(MAX_READ).min(left));
+            self.append_chunk(remote, chunk)?;
+            data = rest;
+        }
+        Ok(())
+    }
+
+    fn append_chunk<S: Store>(&mut self, remote: &mut S, chunk: &[u8]) -> Result<(), RemoteError> {
+        self.whole.update(chunk);
+        self.block.update(chunk);
+        let (id, offset, path) = (self.id, self.sent, &self.path);
         let end = offset + chunk.len() as u64;
         let mut first = true;
-        retrying(remote, max_retries, |r| {
+        retrying(remote, self.max_retries, |r| {
             // After a failure the data may or may not have arrived.
             if !std::mem::take(&mut first) {
                 match r.stored(id)? {
@@ -208,18 +283,53 @@ fn transfer<S: Store>(
             }
             r.append(id, offset, chunk)
         })?;
-        offset = end;
-        if offset.is_multiple_of(CHECK_LEN as u64) || offset == len {
-            blocks.push(block.finalize_reset().into());
+        self.sent = end;
+        if end.is_multiple_of(CHECK_LEN as u64) || end == self.len {
+            self.blocks.push(self.block.finalize_reset().into());
         }
+        Ok(())
     }
 
-    for ((start, n), expected) in blocks_of(len).zip(&blocks) {
-        if retrying(remote, max_retries, |r| r.check(id, start, n))? != *expected {
-            return Err(UploadError::Corrupt);
+    /// Checks a part of what the console stored, or that the old file is still
+    /// the same. Returns whether there may be more to do.
+    pub fn prepare<S: Store>(&mut self, remote: &mut S) -> Result<bool, UploadError> {
+        assert_eq!(self.sent, self.len, "something is missing");
+        if let Some((start, n)) = blocks_of(self.len).nth(self.checked) {
+            if retrying(remote, self.max_retries, |r| r.check(self.id, start, n))?
+                != self.blocks[self.checked]
+            {
+                return Err(UploadError::Corrupt);
+            }
+            self.checked += 1;
+            return Ok(true);
         }
+        let Some(old) = &self.old else { return Ok(false) };
+        let is_more = old.compare(remote, &self.path, self.compared, self.max_retries)?;
+        self.compared += usize::from(is_more);
+        Ok(is_more)
     }
-    Ok(Report { len, sha256: whole.finalize().into() })
+
+    /// Makes the file appear at its path.
+    pub fn commit<S: Store>(&mut self, remote: &mut S) -> Result<Report, UploadError> {
+        assert_eq!(self.checked, self.blocks.len(), "not checked");
+        let report = Report { len: self.len, sha256: self.whole.clone().finalize().into() };
+        commit(remote, self.id, &self.path, &report, self.max_retries)?;
+        Ok(report)
+    }
+
+    /// What is known of the file after the commit.
+    pub fn known<S: Store>(self, remote: &mut S) -> Result<Known, RemoteError> {
+        let meta = retrying(remote, self.max_retries, |r| r.stat(&self.path))?;
+        if meta.len != self.len {
+            return Err(RemoteError::Changed);
+        }
+        Ok(Known { version: meta.version, len: self.len, blocks: self.blocks })
+    }
+
+    /// Discards what was sent. The console also clears out what is left behind.
+    pub fn abort<S: Store>(self, remote: &mut S) {
+        let _ = remote.abort(self.id);
+    }
 }
 
 fn commit<S: Store>(

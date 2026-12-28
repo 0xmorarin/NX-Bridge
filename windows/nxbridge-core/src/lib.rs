@@ -14,4 +14,4 @@ pub use download::{DownloadError, Options, Report, download, retrying};
 pub use list::{MAX_ENTRIES, list};
 pub use remote::{Digest, Entry, Meta, Page, Remote, RemoteError, Store, TrashItem, TrashPage, Volume};
 pub use saves::{Environment, MAX_SAVES, SaveId, SaveInfo, SaveKind, Saves, System};
-pub use upload::{Known, UploadError, replace, upload};
+pub use upload::{Known, Sending, UploadError, replace, upload};

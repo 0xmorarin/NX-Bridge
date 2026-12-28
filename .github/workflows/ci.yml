@@ -76,6 +76,7 @@ jobs:
         run: sh ../switch/mbedtls/fetch.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked -p nxbridge-drive --features writing --all-targets -- -D warnings
       - name: Install WinFsp
         shell: pwsh
         run: |
@@ -85,6 +86,7 @@ jobs:
           $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec: $($p.ExitCode)" }
       - run: cargo test --locked -- --include-ignored
+      - run: cargo test --locked -p nxbridge-drive --features writing -- --include-ignored
 
   windows-package:
     name: Windows package
@@ -94,6 +96,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check that the programs cannot change files on the console
+        shell: bash
+        working-directory: windows
+        run: |
+          features=$(cargo tree --locked -e features -p nxbridge -p nxbridge-app)
+          grep -q 'nxbridge-drive' <<< "$features"
+          if grep 'nxbridge-drive feature "writing"' <<< "$features"; then exit 1; fi
       - run: cargo build --locked --release -p nxbridge -p nxbridge-app
         working-directory: windows
       - name: Package

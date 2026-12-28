@@ -35,7 +35,7 @@ pub struct Tree<R> {
     volume: Option<(Instant, Volume)>,
 }
 
-fn fold(name: &str) -> impl Iterator<Item = char> {
+pub fn fold(name: &str) -> impl Iterator<Item = char> {
     name.chars().map(|c| {
         let mut upper = c.to_uppercase();
         match (upper.next(), upper.next()) {
@@ -46,13 +46,27 @@ fn fold(name: &str) -> impl Iterator<Item = char> {
 }
 
 /// Names that Windows programs could not open are left out of the drive.
-fn is_usable(name: &str) -> bool {
+pub fn is_usable(name: &str) -> bool {
     !name.ends_with(['.', ' ']) && !name.contains(|c: char| c < ' ' || "<>\"|?*".contains(c))
 }
 
 impl<R: Remote> Tree<R> {
     pub fn new(remote: R, max_retries: u32, ttl: Duration) -> Self {
         Self { remote, max_retries, ttl, cache: HashMap::new(), volume: None }
+    }
+
+    /// Forgets the listings, as something changed.
+    #[cfg(feature = "writing")]
+    pub fn forget(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Does something with the console that may change what is there. Also passes
+    /// on how many retries are allowed.
+    #[cfg(feature = "writing")]
+    pub fn change<T>(&mut self, op: impl FnOnce(&mut R, u32) -> T) -> T {
+        self.cache.clear();
+        op(&mut self.remote, self.max_retries)
     }
 
     /// Lists a folder given its path on the console.

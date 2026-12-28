@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Lets programs change files on the console. Not part of any package yet.
+writing = []
+
 [dependencies]
 nxbridge-core = { path = "../nxbridge-core" }
 windows-sys = { version = "0.61", features = [
@@ -14,3 +18,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+console-sim = { path = "../console-sim" }
+tempfile = "3"
+
+[[test]]
+name = "writing"
+required-features = ["writing"]

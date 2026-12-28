@@ -5,11 +5,14 @@ use std::ptr::{null_mut, slice_from_raw_parts_mut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+#[cfg(feature = "writing")]
+use nxbridge_core::Store;
 use nxbridge_core::{Entry, Meta, Remote, RemoteError};
 use windows_sys::Win32::Foundation::{
-    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_CONNECTION_DISCONNECTED, STATUS_CRC_ERROR, STATUS_END_OF_FILE,
-    STATUS_FILE_INVALID, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED, STATUS_OBJECT_NAME_INVALID,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS,
+    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_CONNECTION_DISCONNECTED, STATUS_CRC_ERROR, STATUS_DISK_FULL,
+    STATUS_END_OF_FILE, STATUS_FILE_INVALID, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
+    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
 use windows_sys::core::PCWSTR;
@@ -17,10 +20,15 @@ use windows_sys::core::PCWSTR;
 use crate::security;
 use crate::tree::{LookupError, Node, Tree};
 use crate::winfsp::{self, Api, DIR_INFO_HEADER, DirInfo, FileInfo, FileSystem, Interface, VolumeInfo, wide};
+#[cfg(feature = "writing")]
+use crate::writing::{Drafts, Writing};
 
 const ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const ATTRIBUTE_NORMAL: u32 = 0x80;
 const SECTOR: u16 = 4096;
+
+#[cfg(feature = "writing")]
+mod changes;
 
 #[derive(Clone, Debug)]
 pub struct MountOptions {
@@ -106,9 +114,25 @@ fn is_only_owner(drive: &str) -> bool {
 
 struct Shared<R> {
     tree: Mutex<Tree<R>>,
+    #[cfg(feature = "writing")]
+    drafts: Option<Drafts>,
     security: Vec<u8>,
     label: Vec<u16>,
     api: Api,
+}
+
+impl<R: Remote> Shared<R> {
+    /// Lists a folder given its path on the console.
+    fn entries(&self, path: &str) -> Result<Arc<[Entry]>, RemoteError> {
+        let entries = self.tree().entries(path)?;
+        #[cfg(feature = "writing")]
+        if let Some(drafts) = &self.drafts {
+            let mut all = entries.to_vec();
+            drafts.add_to(path, &mut all);
+            return Ok(all.into());
+        }
+        Ok(entries)
+    }
 }
 
 impl<R> Shared<R> {
@@ -119,9 +143,27 @@ impl<R> Shared<R> {
 
 /// One open file or folder.
 struct Handle {
-    node: Node,
+    node: Mutex<Node>,
     /// Taken when reading of the folder starts, so that its parts agree.
     entries: Mutex<Option<Arc<[Entry]>>>,
+    #[cfg(feature = "writing")]
+    has_written: std::sync::atomic::AtomicBool,
+}
+
+impl Handle {
+    fn leak(node: Node) -> *mut c_void {
+        Box::into_raw(Box::new(Self {
+            node: Mutex::new(node),
+            entries: Mutex::new(None),
+            #[cfg(feature = "writing")]
+            has_written: false.into(),
+        }))
+        .cast()
+    }
+
+    fn node(&self) -> Node {
+        self.node.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 /// A mounted drive. Dropping it removes the drive.
@@ -141,29 +183,41 @@ impl Drive {
         let api = winfsp::load().ok_or(MountError::NotInstalled)?;
         let shared = Box::new(Shared {
             tree: Mutex::new(Tree::new(remote, options.max_retries, options.refresh)),
-            security: security::read_only().map_err(MountError::Local)?,
+            #[cfg(feature = "writing")]
+            drafts: None,
+            security: security::only_own(security::READ).map_err(MountError::Local)?,
             label: options.label.encode_utf16().take(32).collect(),
             api,
         });
-        let interface = Box::new(Interface {
-            get_volume_info: get_volume_info::<R>,
-            set_volume_label: None,
-            get_security_by_name: get_security_by_name::<R>,
-            create,
-            open: open::<R>,
-            overwrite,
-            cleanup: None,
-            close,
-            read: read::<R>,
-            write: None,
-            flush: None,
-            get_file_info,
-            changes: [None; 4],
-            get_security: get_security::<R>,
-            set_security: None,
-            read_directory: read_directory::<R>,
-            rest: [None; 45],
+        Self::start(api, shared, read_only::<R>(), winfsp::READ_ONLY_VOLUME, &options)
+    }
+
+    /// Like [`mount`](Self::mount), but programs can also change files.
+    #[cfg(feature = "writing")]
+    pub fn mount_writable<R: Store + Send + 'static>(
+        remote: R,
+        options: MountOptions,
+        writing: Writing,
+    ) -> Result<Self, MountError> {
+        let api = winfsp::load().ok_or(MountError::NotInstalled)?;
+        let shared = Box::new(Shared {
+            tree: Mutex::new(Tree::new(remote, options.max_retries, options.refresh)),
+            drafts: Some(Drafts::new(writing)),
+            security: security::only_own(security::CHANGE).map_err(MountError::Local)?,
+            label: options.label.encode_utf16().take(32).collect(),
+            api,
         });
+        Self::start(api, shared, changes::interface::<R>(), winfsp::FLUSH_AND_PURGE_ON_CLEANUP, &options)
+    }
+
+    fn start<R: Send + 'static>(
+        api: Api,
+        shared: Box<Shared<R>>,
+        interface: Interface,
+        flags: u32,
+        options: &MountOptions,
+    ) -> Result<Self, MountError> {
+        let interface = Box::new(interface);
 
         // SAFETY: all fields are integers.
         let mut params: winfsp::VolumeParams = unsafe { std::mem::zeroed() };
@@ -171,11 +225,15 @@ impl Drive {
         params.sector_size = SECTOR;
         params.sectors_per_allocation_unit = 1;
         params.max_component_length = 255;
+        if flags & winfsp::READ_ONLY_VOLUME == 0 {
+            // Storing a large file can take long. WinFsp does not wait longer than that.
+            params.irp_timeout = 600_000;
+        }
         params.file_info_timeout = options.refresh.as_millis().min(60_000) as u32;
         params.flags = winfsp::CASE_PRESERVED_NAMES
             | winfsp::UNICODE_ON_DISK
             | winfsp::PERSISTENT_ACLS
-            | winfsp::READ_ONLY_VOLUME
+            | flags
             | winfsp::CONTEXT_PER_HANDLE;
         for (to, from) in params.file_system_name.iter_mut().zip("NXBridge".encode_utf16()) {
             *to = from;
@@ -193,7 +251,7 @@ impl Drive {
                 // WinFsp would put a second drive on top of one that already
                 // has the letter, and programs would then read the wrong one.
                 let _guard = LETTERS.lock().unwrap_or_else(PoisonError::into_inner);
-                let letter = choose_letter(&options, is_letter_free).ok_or(MountError::LetterUnavailable)?;
+                let letter = choose_letter(options, is_letter_free).ok_or(MountError::LetterUnavailable)?;
                 check((api.set_mount_point)(fs, wide(&format!("{letter}:")).as_ptr()))?;
                 // Another program may have taken it in the same moment.
                 if !is_only_owner(&drive.mount_point()) {
@@ -221,18 +279,41 @@ impl Drop for Drive {
     }
 }
 
+fn read_only<R: Remote>() -> Interface {
+    Interface {
+        get_volume_info: get_volume_info::<R>,
+        set_volume_label: None,
+        get_security_by_name: get_security_by_name::<R>,
+        create,
+        open: open::<R>,
+        overwrite,
+        cleanup: None,
+        close,
+        read: read::<R>,
+        write: None,
+        flush: None,
+        get_file_info,
+        set_basic_info: None,
+        set_file_size: None,
+        can_delete: None,
+        rename: None,
+        get_security: get_security::<R>,
+        set_security: None,
+        read_directory: read_directory::<R>,
+        rest: [None; 45],
+    }
+}
+
 fn status_of(e: &RemoteError) -> NTSTATUS {
     match e {
         RemoteError::Disconnected => STATUS_CONNECTION_DISCONNECTED,
         RemoteError::Corrupt => STATUS_CRC_ERROR,
         RemoteError::Changed => STATUS_FILE_INVALID,
         RemoteError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
-        // The last two cannot happen while only reading.
-        RemoteError::Failed(_)
-        | RemoteError::AlreadyExists
-        | RemoteError::NoSpace
-        | RemoteError::Busy
-        | RemoteError::NoSaves => STATUS_IO_DEVICE_ERROR,
+        RemoteError::AlreadyExists => STATUS_OBJECT_NAME_COLLISION,
+        RemoteError::NoSpace => STATUS_DISK_FULL,
+        // The last two are only about saves.
+        RemoteError::Failed(_) | RemoteError::Busy | RemoteError::NoSaves => STATUS_IO_DEVICE_ERROR,
     }
 }
 
@@ -271,7 +352,14 @@ unsafe fn shared<'a, R>(fs: *mut FileSystem) -> &'a Shared<R> {
 
 unsafe fn find<R: Remote>(fs: *mut FileSystem, name: PCWSTR) -> Result<Node, NTSTATUS> {
     let name = unsafe { winfsp::from_wide(name) }.ok_or(STATUS_OBJECT_NAME_INVALID)?;
-    unsafe { shared::<R>(fs) }.tree().find(&name).map_err(|e| match e {
+    let shared = unsafe { shared::<R>(fs) };
+    let found = shared.tree().find(&name);
+    #[cfg(feature = "writing")]
+    let found = match &shared.drafts {
+        Some(drafts) => changes::find(drafts, &name, found),
+        None => found,
+    };
+    found.map_err(|e| match e {
         LookupError::NoName => STATUS_OBJECT_NAME_NOT_FOUND,
         LookupError::NoPath => STATUS_OBJECT_PATH_NOT_FOUND,
         LookupError::Remote(e) => status_of(&e),
@@ -365,7 +453,7 @@ unsafe extern "C" fn open<R: Remote>(
         match find::<R>(fs, name) {
             Ok(node) => {
                 *info = file_info(node.is_dir, node.meta);
-                *context = Box::into_raw(Box::new(Handle { node, entries: Mutex::new(None) })).cast();
+                *context = Handle::leak(node);
                 STATUS_SUCCESS
             }
             Err(status) => status,
@@ -385,7 +473,11 @@ unsafe extern "C" fn read<R: Remote>(
     length: u32,
     transferred: *mut u32,
 ) -> NTSTATUS {
-    let node = &unsafe { &*context.cast::<Handle>() }.node;
+    let node = unsafe { &*context.cast::<Handle>() }.node();
+    #[cfg(feature = "writing")]
+    if let Some(draft) = unsafe { shared::<R>(fs) }.drafts.as_ref().and_then(|d| d.of(&node.path)) {
+        return unsafe { changes::read(&draft, buffer, offset, length, transferred) };
+    }
     let want = node.meta.len.saturating_sub(offset).min(length.into()) as usize;
     if want == 0 {
         return STATUS_END_OF_FILE;
@@ -408,7 +500,7 @@ unsafe extern "C" fn get_file_info(
     info: *mut FileInfo,
 ) -> NTSTATUS {
     unsafe {
-        let node = &(*context.cast::<Handle>()).node;
+        let node = (*context.cast::<Handle>()).node();
         *info = file_info(node.is_dir, node.meta);
     }
     STATUS_SUCCESS
@@ -433,23 +525,24 @@ unsafe extern "C" fn read_directory<R: Remote>(
     transferred: *mut u32,
 ) -> NTSTATUS {
     let (shared, handle) = unsafe { (shared::<R>(fs), &*context.cast::<Handle>()) };
+    let node = handle.node();
     let mut slot = handle.entries.lock().unwrap_or_else(PoisonError::into_inner);
     if marker.is_null() {
         *slot = None;
     }
     let entries = match &*slot {
         Some(entries) => entries.clone(),
-        None => match shared.tree().entries(&handle.node.path) {
+        None => match shared.entries(&node.path) {
             Ok(entries) => slot.insert(entries).clone(),
             Err(e) => return status_of(&e),
         },
     };
 
     // Every folder except the root starts with these two.
-    let dots: &[&str] = if handle.node.path == "/" { &[] } else { &[".", ".."] };
+    let dots: &[&str] = if node.path == "/" { &[] } else { &[".", ".."] };
     let all = dots
         .iter()
-        .map(|name| (*name, true, handle.node.meta))
+        .map(|name| (*name, true, node.meta))
         .chain(entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.meta)));
     let skip = match unsafe { winfsp::from_wide(marker) } {
         Some(last) => all.clone().position(|(name, ..)| name == last).map_or(usize::MAX, |i| i + 1),

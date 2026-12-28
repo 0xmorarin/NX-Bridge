@@ -18,6 +18,10 @@ pub const CASE_PRESERVED_NAMES: u32 = 1 << 1;
 pub const UNICODE_ON_DISK: u32 = 1 << 2;
 pub const PERSISTENT_ACLS: u32 = 1 << 3;
 pub const READ_ONLY_VOLUME: u32 = 1 << 9;
+/// Nothing of a file stays in memory once no program has it open. Otherwise
+/// Windows may take minutes to tell that a file is closed.
+#[cfg(feature = "writing")]
+pub const FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
 /// The file context belongs to one open handle.
 pub const CONTEXT_PER_HANDLE: u32 = 1 << 16;
 
@@ -112,14 +116,32 @@ pub struct Interface {
     ) -> NTSTATUS,
     pub open: unsafe extern "C" fn(*mut FileSystem, PCWSTR, u32, u32, *mut Ctx, *mut FileInfo) -> NTSTATUS,
     pub overwrite: unsafe extern "C" fn(*mut FileSystem, Ctx, u32, u8, u64, *mut FileInfo) -> NTSTATUS,
-    pub cleanup: Unused,
+    pub cleanup: Option<unsafe extern "C" fn(*mut FileSystem, Ctx, PCWSTR, u32)>,
     pub close: unsafe extern "C" fn(*mut FileSystem, Ctx),
     pub read: unsafe extern "C" fn(*mut FileSystem, Ctx, *mut c_void, u64, u32, *mut u32) -> NTSTATUS,
-    pub write: Unused,
-    pub flush: Unused,
+    #[allow(clippy::type_complexity)] // That is how WinFsp has it.
+    pub write: Option<
+        unsafe extern "C" fn(
+            *mut FileSystem,
+            Ctx,
+            *const c_void,
+            u64,
+            u32,
+            u8,
+            u8,
+            *mut u32,
+            *mut FileInfo,
+        ) -> NTSTATUS,
+    >,
+    pub flush: Option<unsafe extern "C" fn(*mut FileSystem, Ctx, *mut FileInfo) -> NTSTATUS>,
     pub get_file_info: unsafe extern "C" fn(*mut FileSystem, Ctx, *mut FileInfo) -> NTSTATUS,
-    /// Everything that would modify a file.
-    pub changes: [Unused; 4],
+    #[allow(clippy::type_complexity)]
+    pub set_basic_info: Option<
+        unsafe extern "C" fn(*mut FileSystem, Ctx, u32, u64, u64, u64, u64, *mut FileInfo) -> NTSTATUS,
+    >,
+    pub set_file_size: Option<unsafe extern "C" fn(*mut FileSystem, Ctx, u64, u8, *mut FileInfo) -> NTSTATUS>,
+    pub can_delete: Option<unsafe extern "C" fn(*mut FileSystem, Ctx, PCWSTR) -> NTSTATUS>,
+    pub rename: Option<unsafe extern "C" fn(*mut FileSystem, Ctx, PCWSTR, PCWSTR, u8) -> NTSTATUS>,
     pub get_security: unsafe extern "C" fn(*mut FileSystem, Ctx, *mut c_void, *mut usize) -> NTSTATUS,
     pub set_security: Unused,
     pub read_directory:
