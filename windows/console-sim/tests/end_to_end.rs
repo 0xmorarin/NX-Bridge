@@ -782,6 +782,9 @@ fn many_parts_are_read_at_once() {
     assert_eq!(c.read_range("/none", version, 0, &mut buf), Err(RemoteError::NotFound));
     assert_eq!(c.stat("/f").unwrap().version, version);
 
+    // The console serves one computer at a time.
+    drop(c);
+
     // Wherever it is cut, what was read until then is right.
     let (mut partial, mut failed) = (0, 0);
     for cut in (38..PART * 5 + 2000).step_by(4999) {
