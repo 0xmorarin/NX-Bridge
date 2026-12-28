@@ -11,6 +11,7 @@ use windows_sys::Win32::Foundation::{
     STATUS_FILE_INVALID, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED, STATUS_OBJECT_NAME_INVALID,
     STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS,
 };
+use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
 use windows_sys::core::PCWSTR;
 
 use crate::security;
@@ -23,8 +24,8 @@ const SECTOR: u16 = 4096;
 
 #[derive(Clone, Debug)]
 pub struct MountOptions {
-    /// Such as `X:`; by default a free letter is chosen.
-    pub mount_point: Option<String>,
+    /// By default a free letter is chosen.
+    pub letter: Option<char>,
     /// Name of the drive, at most 32 characters.
     pub label: String,
     /// Consecutive failures tolerated in one request to the console.
@@ -35,7 +36,7 @@ pub struct MountOptions {
 
 impl Default for MountOptions {
     fn default() -> Self {
-        Self { mount_point: None, label: "NX Bridge".into(), max_retries: 2, refresh: Duration::from_secs(2) }
+        Self { letter: None, label: "NX Bridge".into(), max_retries: 2, refresh: Duration::from_secs(2) }
     }
 }
 
@@ -43,6 +44,8 @@ impl Default for MountOptions {
 pub enum MountError {
     /// WinFsp is not installed.
     NotInstalled,
+    /// The drive letter is taken or not a letter.
+    LetterUnavailable,
     /// WinFsp refused with this `NTSTATUS`.
     Refused(i32),
     Local(io::Error),
@@ -52,6 +55,7 @@ impl fmt::Display for MountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotInstalled => f.write_str("WinFsp is not installed"),
+            Self::LetterUnavailable => f.write_str("the drive letter is not available"),
             Self::Refused(status) => write!(f, "the drive could not be created (status {status:#010x})"),
             Self::Local(e) => write!(f, "the drive could not be created: {e}"),
         }
@@ -59,6 +63,22 @@ impl fmt::Display for MountError {
 }
 
 impl std::error::Error for MountError {}
+
+/// Held while a drive letter is chosen and assigned.
+static LETTERS: Mutex<()> = Mutex::new(());
+
+fn is_letter_free(letter: char) -> bool {
+    letter.is_ascii_alphabetic()
+        && unsafe { GetLogicalDrives() } & (1 << (letter.to_ascii_uppercase() as u8 - b'A')) == 0
+}
+
+/// Whether `drive`, such as `X:`, stands for exactly one device.
+fn is_only_owner(drive: &str) -> bool {
+    let mut devices = [0u16; 2048];
+    let len = unsafe { QueryDosDeviceW(wide(drive).as_ptr(), devices.as_mut_ptr(), devices.len() as u32) };
+    // A list of terminated strings with a terminator of its own.
+    devices[..len as usize].iter().filter(|c| **c == 0).count() == 2
+}
 
 struct Shared<R> {
     tree: Mutex<Tree<R>>,
@@ -139,15 +159,27 @@ impl Drive {
 
         let check = |status| if status < 0 { Err(MountError::Refused(status)) } else { Ok(()) };
         let device = wide("WinFsp.Disk");
-        let mount_point = options.mount_point.as_deref().map(wide);
+        let letter = options.letter.map(|c| wide(&format!("{c}:")));
         let mut fs = null_mut();
         unsafe {
             check((api.create)(device.as_ptr(), &params, &*interface, &mut fs))?;
             (*fs).user_context = (&raw const *shared).cast_mut().cast();
             // From here on, dropping cleans up.
             let drive = Self { fs, api, _interface: interface, _shared: shared };
-            let point = mount_point.as_ref().map_or(winfsp::NO_STRING, |p| p.as_ptr());
-            check((api.set_mount_point)(fs, point))?;
+            {
+                // WinFsp would put a second drive on top of one that already
+                // has the letter, and programs would then read the wrong one.
+                let _guard = LETTERS.lock().unwrap_or_else(PoisonError::into_inner);
+                if options.letter.is_some_and(|c| !is_letter_free(c)) {
+                    return Err(MountError::LetterUnavailable);
+                }
+                let point = letter.as_ref().map_or(winfsp::NO_STRING, |p| p.as_ptr());
+                check((api.set_mount_point)(fs, point))?;
+                // Another program may have taken it in the same moment.
+                if !is_only_owner(&drive.mount_point()) {
+                    return Err(MountError::LetterUnavailable);
+                }
+            }
             check((api.start_dispatcher)(fs, 0))?;
             Ok(drive)
         }

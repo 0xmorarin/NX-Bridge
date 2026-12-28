@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nxbridge_core::{Entry, Meta, Page, Remote, RemoteError};
-use nxbridge_drive::{Drive, MountOptions};
+use nxbridge_drive::{Drive, MountError, MountOptions};
 
 #[derive(Default)]
 struct State {
@@ -244,4 +244,34 @@ fn the_drive_goes_away_when_dropped() {
     let _open = File::open(root.join("hello.txt")).unwrap();
     drop(drive);
     assert!(fs::read_dir(&root).is_err());
+}
+
+#[test]
+#[ignore = "needs WinFsp"]
+fn drives_never_share_a_letter() {
+    for _ in 0..5 {
+        thread::scope(|s| {
+            for i in 0..6u8 {
+                s.spawn(move || {
+                    let (_drive, root, state) = mount();
+                    let own = format!("only here {i}.txt");
+                    state.files.lock().unwrap().insert(format!("/{own}"), Some(vec![i]));
+                    thread::sleep(Duration::from_millis(500));
+                    assert_eq!(fs::read(root.join(own)).unwrap(), [i]);
+                });
+            }
+        });
+    }
+}
+
+#[test]
+#[ignore = "needs WinFsp"]
+fn refuses_a_letter_in_use() {
+    let (drive, root, _) = mount();
+    for letter in [drive.mount_point().chars().next().unwrap(), 'C', 'c', '1', 'é'] {
+        let options = MountOptions { letter: Some(letter), ..MountOptions::default() };
+        let result = Drive::mount(Console(Arc::default()), options);
+        assert!(matches!(result, Err(MountError::LetterUnavailable)), "{letter}");
+    }
+    assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello");
 }
