@@ -7,8 +7,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -446,12 +446,23 @@ impl Console {
         });
         let host =
             Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };
-        thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref(), writable));
+        let (started, is_started) = mpsc::channel();
+        thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref(), writable, &started));
+        // What it does to the storage at the start must not meet what the caller
+        // does next, or another console that is started with the same storage.
+        is_started.recv().map_err(io::Error::other)?;
         Ok(Self { addr, knobs })
     }
 }
 
-fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<&Pairing>, writable: bool) {
+fn serve(
+    listener: &TcpListener,
+    mut host: Host,
+    first_id: u64,
+    pairing: Option<&Pairing>,
+    writable: bool,
+    started: &mpsc::Sender<()>,
+) {
     let platform = Platform {
         ctx: &raw mut host,
         stat,
@@ -482,6 +493,7 @@ fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<
         sim_tls_new(cert.as_ptr(), cert.len(), key.as_ptr(), key.len(), peers.as_ptr(), peers.len())
     });
     assert!(tls.is_none_or(|t| !t.is_null()), "the identity is not usable");
+    let _ = started.send(());
     for mut tcp in listener.incoming().flatten() {
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
