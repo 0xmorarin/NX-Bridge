@@ -15,6 +15,17 @@ ALLOWED = {"MIT", "MIT-0", "Apache-2.0", "ISC", "BSD-3-Clause", "Unicode-3.0", "
 ALSO = {name: "accesskit-chromium.txt" for name in ("accesskit", "accesskit_consumer", "accesskit_windows")}
 TEXT_NAME = re.compile(r"(licen[cs]e|copying|notice|copyright|unlicense)", re.IGNORECASE)
 
+# Not part of the programs, but they use it, and the installer contains its
+# unchanged installer.
+WINFSP = (
+    "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos",
+    "https://github.com/winfsp/winfsp",
+    "",
+    "WinFsp is available under the GNU General Public License version 3 with a",
+    "special exception for Free/Libre and Open Source Software. The text and the",
+    "source code are at the address above.",
+)
+
 
 def shipped_packages(meta):
     """What the programs depend on, without what only builds or tests them."""
@@ -52,6 +63,7 @@ def main():
     # The same for everything under this licence, so any copy will do.
     apache = next(t for p in packages if p["license"] == "Apache-2.0 OR MIT" or p["license"] == "MIT OR Apache-2.0"
                   for t in texts_of(p) if t.lstrip().startswith("Apache License") and "END OF TERMS" in t)
+    print("=" * 78, *WINFSP, "", sep="\n")
     problems = []
     for p in packages:
         licence = p["license"] or ""

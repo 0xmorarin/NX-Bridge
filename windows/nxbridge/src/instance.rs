@@ -22,6 +22,12 @@ impl Instance {
             Ok((error != ERROR_ALREADY_EXISTS).then_some(instance))
         }
     }
+
+    /// Tells the installer that a window is open. There can be several.
+    pub fn of_window() -> io::Result<Self> {
+        let handle = unsafe { CreateMutexW(null(), 0, w!("Local\\NX Bridge window")) };
+        if handle.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self(handle)) }
+    }
 }
 
 /// Whether some program holds the [`Instance`].

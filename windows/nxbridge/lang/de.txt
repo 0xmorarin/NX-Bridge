@@ -72,3 +72,5 @@ automatic_failed = Die letzte automatische Sicherung ist fehlgeschlagen: {}
 made_automatically = automatisch
 delete = Löschen
 delete_question = Diese Sicherung löschen? Das kann nicht rückgängig gemacht werden.
+install_winfsp = WinFsp installieren, das für das Laufwerk nötig ist (erfordert Administratorrechte)
+delete_settings = Auch die Einstellungen und Kopplungen dieses Computers löschen? Sicherungen bleiben erhalten.

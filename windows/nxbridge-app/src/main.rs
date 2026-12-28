@@ -18,13 +18,17 @@ use std::time::Duration;
 use backups::Backups;
 use eframe::egui::{self, Color32};
 use nxbridge::{
-    Autostart, LANGUAGES, Overview, Problem, Settings, Status, Texts, cards, default_name, is_running, pair,
+    Autostart, Instance, LANGUAGES, Overview, Problem, Settings, Status, Texts, cards, default_name,
+    is_running, pair,
 };
 use nxbridge_core::tls::Fingerprint;
 use saves::AllSaves;
 
 const TRAY: &str = "nxbridge-tray.exe";
 const WINFSP: &str = "https://winfsp.dev/rel/";
+/// Its licence asks for this notice and the link.
+const WINFSP_NOTICE: &str = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
+const WINFSP_SOURCE: &str = "https://github.com/winfsp/winfsp";
 const REFRESH: Duration = Duration::from_secs(1);
 
 /// What is going on outside of this window.
@@ -331,6 +335,10 @@ impl eframe::App for App {
                 }
                 ui.separator();
                 self.show_settings(ui, &outside);
+                ui.add_space(16.0);
+                if ui.link(egui::RichText::new(WINFSP_NOTICE).small()).clicked() {
+                    self.check(open(WINFSP_SOURCE));
+                }
             });
         });
         self.update_fonts(ui.ctx());
@@ -338,6 +346,8 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    // Without it, only the installer does not know about the window.
+    let _window = Instance::of_window();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../icon/nx-bridge.png"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

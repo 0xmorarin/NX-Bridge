@@ -72,3 +72,5 @@ automatic_failed = De laatste automatische back-up is mislukt: {}
 made_automatically = automatisch
 delete = Verwijderen
 delete_question = Deze back-up verwijderen? Dit kan niet ongedaan worden gemaakt.
+install_winfsp = WinFsp installeren, dat nodig is voor het station (vereist beheerdersrechten)
+delete_settings = Ook de instellingen en koppelingen van deze computer verwijderen? Back-ups blijven bewaard.

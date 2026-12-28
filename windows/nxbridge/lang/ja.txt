@@ -72,3 +72,5 @@ automatic_failed = 前回の自動バックアップに失敗しました: {}
 made_automatically = 自動
 delete = 削除
 delete_question = このバックアップを削除しますか？元に戻すことはできません。
+install_winfsp = ドライブに必要なWinFspをインストールする（管理者の許可が必要）
+delete_settings = このPCの設定とSwitchの登録も削除しますか？バックアップは残ります。

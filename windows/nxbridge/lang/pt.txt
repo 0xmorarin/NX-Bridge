@@ -72,3 +72,5 @@ automatic_failed = O último backup automático falhou: {}
 made_automatically = automático
 delete = Excluir
 delete_question = Excluir este backup? Não é possível desfazer isso.
+install_winfsp = Instalar o WinFsp, necessário para a unidade (requer direitos de administrador)
+delete_settings = Excluir também as configurações e os pareamentos deste computador? Os backups são mantidos.

@@ -72,3 +72,5 @@ automatic_failed = La dernière sauvegarde automatique a échoué : {}
 made_automatically = automatique
 delete = Supprimer
 delete_question = Supprimer cette sauvegarde ? Cette action est irréversible.
+install_winfsp = Installer WinFsp, nécessaire au lecteur (droits d’administrateur requis)
+delete_settings = Supprimer aussi les réglages et les associations de cet ordinateur ? Les sauvegardes sont conservées.

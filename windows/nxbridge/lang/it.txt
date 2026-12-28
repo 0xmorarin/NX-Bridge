@@ -72,3 +72,5 @@ automatic_failed = L'ultimo backup automatico non è riuscito: {}
 made_automatically = automatico
 delete = Elimina
 delete_question = Eliminare questo backup? L'operazione non può essere annullata.
+install_winfsp = Installa WinFsp, necessario per l'unità (richiede i diritti di amministratore)
+delete_settings = Eliminare anche le impostazioni e gli abbinamenti di questo computer? I backup vengono conservati.

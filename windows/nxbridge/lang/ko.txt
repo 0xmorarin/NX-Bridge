@@ -72,3 +72,5 @@ automatic_failed = 최근 자동 백업에 실패했습니다: {}
 made_automatically = 자동
 delete = 삭제
 delete_question = 이 백업을 삭제하시겠습니까? 되돌릴 수 없습니다.
+install_winfsp = 드라이브에 필요한 WinFsp 설치(관리자 권한 필요)
+delete_settings = 이 컴퓨터의 설정과 페어링도 삭제하시겠습니까? 백업은 유지됩니다.

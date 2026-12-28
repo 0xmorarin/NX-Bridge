@@ -72,3 +72,5 @@ automatic_failed = La última copia de seguridad automática falló: {}
 made_automatically = automática
 delete = Eliminar
 delete_question = ¿Eliminar esta copia de seguridad? No se puede deshacer.
+install_winfsp = Instalar WinFsp, necesario para la unidad (requiere permisos de administrador)
+delete_settings = ¿Eliminar también los ajustes y los emparejamientos de este equipo? Las copias de seguridad se conservan.

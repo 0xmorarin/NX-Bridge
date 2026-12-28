@@ -105,8 +105,40 @@ jobs:
           if grep -liE 'vcruntime|msvcp|api-ms-win-crt' dist/*.exe; then echo "needs a runtime"; exit 1; fi
           (dist/nxbridge.exe 2>&1 || true) | grep -q 'nxbridge pair'
           cd dist && sha256sum * | tee ../SHA256SUMS && mv ../SHA256SUMS .
+      - name: Get Inno Setup and WinFsp
+        shell: pwsh
+        run: |
+          function Get-Checked($url, $name, $hash) {
+            Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\$name"
+            if ((Get-FileHash "$env:RUNNER_TEMP\$name").Hash -ne $hash) { throw "unexpected file: $name" }
+          }
+          Get-Checked https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe inno.exe 8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0
+          Get-Checked https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi winfsp.msi 36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19
+          $p = Start-Process "$env:RUNNER_TEMP\inno.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS', "/DIR=$env:RUNNER_TEMP\inno" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup: $($p.ExitCode)" }
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --manifest-path windows/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'nxbridge' }).version
+          python windows/installer/installer_texts.py "$env:RUNNER_TEMP\texts.iss"
+          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Qp "/DVersion=$version" "/DFiles=$PWD\dist" "/DWinFsp=$env:RUNNER_TEMP\winfsp.msi" "/DTexts=$env:RUNNER_TEMP\texts.iss" "/O$PWD\setup" windows/installer/nx-bridge.iss
+          if ($LASTEXITCODE -ne 0) { throw 'the installer was not made' }
+          Get-FileHash setup/nx-bridge-setup.exe
+      - name: Install, update and remove it
+        shell: pwsh
+        timeout-minutes: 8
+        run: windows/installer/test.ps1 -Setup "$PWD\setup\nx-bridge-setup.exe"
+      - name: Show what the installer did
+        if: failure()
+        shell: pwsh
+        run: Get-Content "$env:RUNNER_TEMP\*.log" -ErrorAction Ignore | Select-Object -Last 200
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nx-bridge-windows
           path: dist
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nx-bridge-setup
+          path: setup
           if-no-files-found: error

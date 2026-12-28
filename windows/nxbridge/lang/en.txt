@@ -72,3 +72,5 @@ automatic_failed = The latest automatic backup failed: {}
 made_automatically = automatic
 delete = Delete
 delete_question = Delete this backup? This cannot be undone.
+install_winfsp = Install WinFsp, which the drive needs (requires administrator rights)
+delete_settings = Also delete the settings and pairings of this computer? Backups are kept.
