@@ -112,6 +112,11 @@ fn work(consoles: &Consoles, console: Fingerprint, context: &egui::Context) {
 }
 
 impl AllSaves {
+    /// Whether a console has answered with its saves.
+    pub fn are_offered(&self) -> bool {
+        lock(&self.consoles).values().any(|console| matches!(console.list, Some(Ok(_))))
+    }
+
     fn load(&self, settings: &Arc<Settings>, console: Fingerprint, context: &egui::Context) {
         let (consoles, context, settings) = (self.consoles.clone(), context.clone(), settings.clone());
         thread::spawn(move || {
@@ -261,6 +266,19 @@ mod tests {
         console.is_cancelled = false;
         console.add(B);
         assert_eq!(console.next(), Some(B));
+    }
+
+    #[test]
+    fn only_an_answer_offers_saves() {
+        let saves = AllSaves::default();
+        let set = |list| lock(&saves.consoles).entry(Fingerprint([1; 32])).or_default().list = list;
+        assert!(!saves.are_offered());
+        set(None);
+        assert!(!saves.are_offered());
+        set(Some(Err(SaveProblem::NoSaves)));
+        assert!(!saves.are_offered());
+        set(Some(Ok((Environment::SysMmc, Vec::new()))));
+        assert!(saves.are_offered());
     }
 
     #[test]

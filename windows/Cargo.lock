@@ -1708,6 +1708,7 @@ dependencies = [
  "nxbridge",
  "nxbridge-backup",
  "nxbridge-core",
+ "tempfile",
  "windows-sys 0.61.2",
  "winresource",
 ]

@@ -330,7 +330,7 @@ impl eframe::App for App {
                 ui.add_space(16.0);
                 self.show_pairing(ui, &outside);
                 ui.add_space(16.0);
-                if self.backups.show(ui, &self.texts) {
+                if self.backups.show(ui, &self.texts, self.saves.are_offered()) {
                     ui.add_space(16.0);
                 }
                 ui.separator();

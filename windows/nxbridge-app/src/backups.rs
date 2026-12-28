@@ -174,10 +174,11 @@ impl Backups {
         lock(&self.state).problem.take()
     }
 
-    /// Returns whether there was anything to show.
-    pub fn show(&self, ui: &mut egui::Ui, texts: &Texts) -> bool {
+    /// Returns whether there was anything to show. If backups `can_be_made`, there
+    /// is, so that their folder can be chosen before the first one.
+    pub fn show(&self, ui: &mut egui::Ui, texts: &Texts, can_be_made: bool) -> bool {
         let mut state = lock(&self.state);
-        if state.list.is_empty() && !state.is_chosen {
+        if state.list.is_empty() && !state.is_chosen && !can_be_made {
             return false;
         }
         ui.heading(texts.get("backups"));
@@ -311,6 +312,20 @@ enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folder_can_be_chosen_before_the_first_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(Settings::open_in(dir.path().into()).unwrap());
+        let backups = Backups { settings, state: Arc::default() };
+        let texts = Texts::for_names(["en"]);
+        for can_be_made in [false, true] {
+            let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(backups.show(ui, &texts, can_be_made), can_be_made);
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn sizes_are_readable() {
