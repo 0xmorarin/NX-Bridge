@@ -2,7 +2,8 @@ use std::io;
 use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::System::Threading::{CreateMutexW, OpenMutexW};
 use windows_sys::core::w;
 
 /// Held by the one program that may be connected to a console, for each user.
@@ -21,6 +22,15 @@ impl Instance {
             Ok((error != ERROR_ALREADY_EXISTS).then_some(instance))
         }
     }
+}
+
+/// Whether some program holds the [`Instance`].
+pub fn is_running() -> bool {
+    let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, w!("Local\\NX Bridge")) };
+    if !handle.is_null() {
+        unsafe { CloseHandle(handle) };
+    }
+    !handle.is_null()
 }
 
 impl Drop for Instance {

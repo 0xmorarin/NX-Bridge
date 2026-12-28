@@ -10,7 +10,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ALLOWED = {"MIT", "MIT-0", "Apache-2.0", "ISC", "BSD-3-Clause", "Unicode-3.0", "Unlicense"}
+ALLOWED = {"MIT", "MIT-0", "Apache-2.0", "ISC", "BSD-3-Clause", "Unicode-3.0", "Unlicense", "Zlib"}
+# Some parts of these come from elsewhere, which their licence does not say.
+ALSO = {name: "accesskit-chromium.txt" for name in ("accesskit", "accesskit_consumer", "accesskit_windows")}
 TEXT_NAME = re.compile(r"(licen[cs]e|copying|notice|copyright|unlicense)", re.IGNORECASE)
 
 
@@ -18,7 +20,7 @@ def shipped_packages(meta):
     """What the programs depend on, without what only builds or tests them."""
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     packages = {p["id"]: p for p in meta["packages"]}
-    todo = [i for i, p in packages.items() if p["name"] == "nxbridge"]
+    todo = [i for i, p in packages.items() if p["name"] in ("nxbridge", "nxbridge-app")]
     found = set()
     while todo:
         i = todo.pop()
@@ -26,6 +28,12 @@ def shipped_packages(meta):
             found.add(i)
             todo += [d["pkg"] for d in nodes[i]["deps"] if any(k["kind"] is None for k in d["dep_kinds"])]
     return sorted((packages[i] for i in found if packages[i]["source"]), key=lambda p: (p["name"], p["version"]))
+
+
+def is_allowed(licence):
+    names = set(re.findall(r"[\w.-]+", licence)) - {"AND", "OR"}
+    # Without AND, one of them can be chosen.
+    return bool(names) and (names <= ALLOWED or " AND " not in licence and bool(names & ALLOWED))
 
 
 def texts_of(package):
@@ -41,12 +49,18 @@ def main():
     packages = shipped_packages(meta)
     # Some packages leave the text to another one from the same repository.
     by_repository = {p["repository"]: texts_of(p) for p in packages if p["repository"] and texts_of(p)}
+    # The same for everything under this licence, so any copy will do.
+    apache = next(t for p in packages if p["license"] == "Apache-2.0 OR MIT" or p["license"] == "MIT OR Apache-2.0"
+                  for t in texts_of(p) if t.lstrip().startswith("Apache License") and "END OF TERMS" in t)
     problems = []
     for p in packages:
         licence = p["license"] or ""
-        names = set(re.findall(r"[\w.-]+", licence)) - {"AND", "OR"}
         texts = texts_of(p) or by_repository.get(p["repository"], [])
-        if not names or not names <= ALLOWED:
+        if not texts and "Apache-2.0" in licence and " AND " not in licence:
+            texts = [apache]
+        if p["name"] in ALSO:
+            texts = [*texts, (ROOT / "tools" / ALSO[p["name"]]).read_text("utf-8").strip()]
+        if not is_allowed(licence):
             problems.append(f"{p['name']}: check the licence {licence!r}")
         if not texts:
             problems.append(f"{p['name']}: no licence text")

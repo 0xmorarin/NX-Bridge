@@ -83,13 +83,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: cargo build --locked --release -p nxbridge
+      - run: cargo build --locked --release -p nxbridge -p nxbridge-app
         working-directory: windows
       - name: Package
         shell: bash
         run: |
           mkdir dist
-          cp windows/target/release/{nxbridge,nxbridge-tray}.exe LICENSE dist
+          cp windows/target/release/{nxbridge,nxbridge-app,nxbridge-tray}.exe LICENSE dist
           python tools/third_party.py > dist/THIRD-PARTY.txt
           if grep -liE 'vcruntime|msvcp|api-ms-win-crt' dist/*.exe; then echo "needs a runtime"; exit 1; fi
           (dist/nxbridge.exe 2>&1 || true) | grep -q 'nxbridge pair'

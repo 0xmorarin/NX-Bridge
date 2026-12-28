@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use console_sim::{Console, Pairing};
-use nxbridge::{Overview, Settings, Status, Timing, ask, keep_connected, mount_console, pair, unpair};
+use nxbridge::{
+    Overview, Problem, Settings, Status, Timing, ask, keep_connected, mount_console, pair, unpair,
+};
 use nxbridge_core::Remote;
 use nxbridge_core::tls::Fingerprint;
 use nxbridge_drive::MountError;
@@ -162,7 +164,7 @@ fn run_the_other_console() {
 /// The status of the only console, or why there is none.
 fn only(overview: &Overview) -> Status {
     match &overview.consoles[..] {
-        [] => Status::Waiting(overview.problem.clone()),
+        [] => Status::Waiting(overview.problem.clone().unwrap()),
         [(_, status)] => status.clone(),
         _ => panic!("several consoles"),
     }
@@ -181,14 +183,14 @@ impl Drop for FakeDrive {
 fn next(statuses: &Receiver<Status>) -> Status {
     loop {
         let status = statuses.recv_timeout(PATIENCE).unwrap();
-        if status != Status::Waiting(String::new()) {
+        if status != Status::Waiting(Problem::Starting) {
             return status;
         }
     }
 }
 
-fn is_waiting(status: Status, reason: &str) -> bool {
-    matches!(status, Status::Waiting(why) if why.contains(reason))
+fn is_waiting(status: Status, reason: Problem) -> bool {
+    status == Status::Waiting(reason)
 }
 
 #[test]
@@ -206,7 +208,7 @@ fn the_drive_follows_the_console() {
         keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |o| report.send(only(o)).unwrap());
     });
 
-    assert!(is_waiting(next(&statuses), "no console was found"));
+    assert!(is_waiting(next(&statuses), Problem::NotFound));
     f.settings.set_address(f.id, f.cable.addr).unwrap();
     assert_eq!(next(&statuses), Status::Connected("X:".into()));
     // It stays while nothing happens.
@@ -215,7 +217,7 @@ fn the_drive_follows_the_console() {
 
     f.cable.pull();
     assert_eq!(drives.recv_timeout(PATIENCE), Ok("removed"));
-    assert!(is_waiting(next(&statuses), "cannot be reached"));
+    assert!(is_waiting(next(&statuses), Problem::Unreachable));
     f.cable.plug_in();
     assert_eq!(next(&statuses), Status::Connected("X:".into()));
 
@@ -281,7 +283,7 @@ fn wait_for(overviews: &Receiver<Overview>, expected: [(Fingerprint, &str); 2]) 
                 c == id
                     && match status {
                         Status::Connected(p) => p == place,
-                        Status::Waiting(why) => place.is_empty() && !why.is_empty(),
+                        Status::Waiting(why) => place.is_empty() && *why != Problem::Starting,
                     }
             })
         })
@@ -339,9 +341,17 @@ fn notes_are_kept_for_each_console() {
     settings.add_console(b).unwrap();
     settings.set_letter(a, 'N').unwrap();
     settings.set_letter(b, 'X').unwrap();
+    settings.set_name(a, " 居間の\u{7}Switch ").unwrap();
+    assert_eq!(settings.name(a).unwrap().as_deref(), Some("居間のSwitch"));
+    // Never half a character.
+    settings.set_name(b, &format!("x{}", "🎮".repeat(20))).unwrap();
+    assert_eq!(settings.name(b).unwrap(), Some(format!("x{}", "🎮".repeat(15))));
+    settings.set_name(b, "  ").unwrap();
+    assert_eq!(settings.name(b).unwrap(), None);
     assert_eq!(settings.letter(a).unwrap(), Some('N'));
     settings.remove_console(a).unwrap();
     assert_eq!(settings.letter(a).unwrap(), None);
+    assert_eq!(settings.name(a).unwrap(), None);
     assert_eq!(settings.letter(b).unwrap(), Some('X'));
     assert_eq!(settings.consoles().unwrap(), [b]);
 }
@@ -376,7 +386,7 @@ fn problems_are_reported_once() {
         let mount = |_, _| -> Result<((), String), MountError> { unreachable!() };
         keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |o| report.send(only(o)).unwrap());
     });
-    assert!(is_waiting(next(&statuses), "no console is paired"));
+    assert!(is_waiting(next(&statuses), Problem::NothingPaired));
     thread::sleep(TIMING.retry * 5);
     drop(stop);
     worker.join().unwrap();
@@ -399,7 +409,7 @@ fn a_real_drive_comes_and_goes() {
         let Status::Connected(place) = next(&statuses) else { panic!("not connected") };
         assert_eq!(fs::read(format!("{place}\\hello.txt")).unwrap(), b"hello");
         f.cable.pull();
-        assert!(is_waiting(next(&statuses), "cannot be reached"));
+        assert!(is_waiting(next(&statuses), Problem::Unreachable));
         assert!(fs::read(format!("{place}\\hello.txt")).is_err());
         f.cable.plug_in();
     }

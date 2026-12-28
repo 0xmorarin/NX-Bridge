@@ -1,5 +1,5 @@
 [workspace]
-members = ["console-sim", "nxbridge", "nxbridge-core", "nxbridge-drive"]
+members = ["console-sim", "nxbridge", "nxbridge-app", "nxbridge-core", "nxbridge-drive"]
 resolver = "3"
 
 # Tests hash a lot of data.

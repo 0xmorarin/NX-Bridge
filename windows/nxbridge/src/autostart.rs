@@ -1,4 +1,5 @@
 use std::io;
+use std::path::Path;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
@@ -24,9 +25,8 @@ fn check(status: u32) -> io::Result<()> {
 }
 
 impl Autostart {
-    /// For the running program. `name` tells it apart from others.
-    pub fn new(name: &str) -> io::Result<Self> {
-        let exe = std::env::current_exe()?;
+    /// `name` tells the program apart from others.
+    pub fn new(name: &str, exe: &Path) -> io::Result<Self> {
         let exe = exe.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
         Ok(Self { name: wide(name), command: wide(&format!("\"{exe}\"")) })
     }
@@ -83,7 +83,7 @@ mod tests {
     #[test]
     fn can_be_turned_on_and_off() {
         let name = format!("NX Bridge test {}", std::process::id());
-        let autostart = Autostart::new(&name).unwrap();
+        let autostart = Autostart::new(&name, &std::env::current_exe().unwrap()).unwrap();
         assert!(!autostart.is_enabled().unwrap());
         autostart.disable().unwrap();
         autostart.enable().unwrap();

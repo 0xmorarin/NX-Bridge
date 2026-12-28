@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use nxbridge::{
-    Instance, PORT, Settings, Timing, find_console, mount_console, pair, remove_others, reset, unpair,
+    Instance, Overview, PORT, Settings, Timing, find_console, mount_console, pair, remove_others, reset,
+    unpair,
 };
 
 const USAGE: &str = "\
@@ -87,6 +88,8 @@ fn connect(address: &str, letter: Option<&str>) -> Result<(), Box<dyn Error>> {
     // The console serves one connection at a time.
     let _instance = Instance::acquire()?.ok_or("NX Bridge is running already, quit it first")?;
     let settings = Settings::open()?;
+    // This one does not tell the other programs what it does.
+    settings.set_overview(&Overview::default())?;
     let addr = SocketAddr::new(ip, PORT);
     let (console, client) = find_console(&settings, addr, Timing::default().timeout)?;
     settings.set_address(console, addr)?;

@@ -2,7 +2,9 @@
 //! reached.
 #![windows_subsystem = "windows"]
 
+use std::io;
 use std::mem::size_of;
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -10,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nxbridge::{
-    Autostart, Instance, Overview, Settings, Status, Timing, keep_connected, mount_console, search,
+    Autostart, Instance, Overview, Problem, Settings, Status, Texts, Timing, keep_connected, mount_console,
+    search,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,10 +24,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
+const MANAGER: &str = "nxbridge-app.exe";
 const WM_ICON: u32 = WM_APP;
 const WM_STATUS: u32 = WM_APP + 1;
 const COMMAND_QUIT: usize = 1;
 const COMMAND_AUTOSTART: usize = 2;
+const COMMAND_MANAGE: usize = 3;
 /// Opens the drive with the letter whose code is added.
 const COMMAND_OPEN: usize = 0x100;
 /// How long quitting may wait for a request to the console.
@@ -36,10 +41,8 @@ struct State {
     taskbar_created: u32,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    overview: Overview { problem: String::new(), consoles: Vec::new() },
-    taskbar_created: 0,
-});
+static STATE: Mutex<State> =
+    Mutex::new(State { overview: Overview { problem: None, consoles: Vec::new() }, taskbar_created: 0 });
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -49,7 +52,7 @@ fn wide(text: &str) -> Vec<u16> {
 fn statuses() -> Vec<Status> {
     let overview = STATE.lock().unwrap().overview.clone();
     if overview.consoles.is_empty() {
-        return vec![Status::Waiting(overview.problem)];
+        return vec![Status::Waiting(overview.problem.unwrap_or(Problem::Starting))];
     }
     let mut statuses: Vec<_> = overview.consoles.into_iter().map(|(_, status)| status).collect();
     statuses.sort_by_key(|s| match s {
@@ -59,12 +62,9 @@ fn statuses() -> Vec<Status> {
     statuses
 }
 
-fn describe(status: &Status) -> String {
-    match status {
-        Status::Connected(place) => format!("Connected: {place}"),
-        Status::Waiting(why) if why.is_empty() => "Connecting".into(),
-        Status::Waiting(why) => format!("Not connected: {why}"),
-    }
+/// In the language that is chosen now.
+fn texts() -> Texts {
+    Settings::open().map_or_else(|_| Texts::for_names([]), |settings| Texts::new(&settings))
 }
 
 fn show_error(text: &str) {
@@ -81,7 +81,8 @@ fn update_icon(window: HWND, action: u32) {
         hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
         ..Default::default()
     };
-    let lines: Vec<_> = statuses().iter().map(describe).collect();
+    let texts = texts();
+    let lines: Vec<_> = statuses().iter().map(|status| texts.status(status)).collect();
     let text = format!("NX Bridge\n{}", lines.join("\n"));
     // The last unit stays 0.
     let room = data.szTip.len() - 1;
@@ -114,33 +115,48 @@ fn first_drive() -> Option<usize> {
     statuses().first().and_then(command_of)
 }
 
+fn autostart() -> io::Result<Autostart> {
+    Autostart::new("NX Bridge", &std::env::current_exe()?)
+}
+
+/// Opens the window with the consoles.
+fn manage() {
+    let result = std::env::current_exe().and_then(|exe| Command::new(exe.with_file_name(MANAGER)).spawn());
+    if let Err(e) = result {
+        show_error(&texts().with("problem", &e.to_string()));
+    }
+}
+
 fn is_autostart_enabled() -> bool {
-    Autostart::new("NX Bridge").and_then(|a| a.is_enabled()).unwrap_or(false)
+    autostart().and_then(|a| a.is_enabled()).unwrap_or(false)
 }
 
 fn toggle_autostart() {
-    let result =
-        Autostart::new("NX Bridge").and_then(|a| if a.is_enabled()? { a.disable() } else { a.enable() });
+    let result = autostart().and_then(|a| if a.is_enabled()? { a.disable() } else { a.enable() });
     if let Err(e) = result {
-        show_error(&format!("The setting cannot be changed: {e}"));
+        show_error(&texts().with("problem", &e.to_string()));
     }
 }
 
 fn show_menu(window: HWND) {
+    let texts = texts();
     let autostart = if is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
         let menu = CreatePopupMenu();
         for status in statuses() {
             let (flags, command, text) = match (command_of(&status), &status) {
-                (Some(command), Status::Connected(place)) => (MF_ENABLED, command, format!("Open {place}")),
-                _ => (MF_GRAYED, 0, describe(&status)),
+                (Some(command), Status::Connected(place)) => {
+                    (MF_ENABLED, command, format!("{} {place}", texts.get("open")))
+                }
+                _ => (MF_GRAYED, 0, texts.status(&status)),
             };
             // "&" would underline the next letter.
             AppendMenuW(menu, MF_STRING | flags, command, wide(&text.replace('&', "&&")).as_ptr());
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING | autostart, COMMAND_AUTOSTART, w!("Start with Windows"));
-        AppendMenuW(menu, MF_STRING, COMMAND_QUIT, w!("Quit"));
+        AppendMenuW(menu, MF_STRING, COMMAND_MANAGE, wide(texts.get("manage")).as_ptr());
+        AppendMenuW(menu, MF_STRING | autostart, COMMAND_AUTOSTART, wide(texts.get("autostart")).as_ptr());
+        AppendMenuW(menu, MF_STRING, COMMAND_QUIT, wide(texts.get("quit")).as_ptr());
         if let Some(command) = first_drive() {
             SetMenuDefaultItem(menu, command as u32, 0);
         }
@@ -163,6 +179,7 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: L
         WM_STATUS => update_icon(window, NIM_MODIFY),
         WM_COMMAND => match w & 0xFFFF {
             COMMAND_AUTOSTART => toggle_autostart(),
+            COMMAND_MANAGE => manage(),
             COMMAND_QUIT => unsafe {
                 DestroyWindow(window);
             },
@@ -231,6 +248,8 @@ fn main() {
     let worker = thread::spawn(move || {
         let mount = |console, client| mount_console(&settings, console, client, None);
         keep_connected(&settings, &Timing::default(), &stopped, search, mount, |overview| {
+            // Without it, only the window with the consoles is not up to date.
+            let _ = settings.set_overview(overview);
             STATE.lock().unwrap().overview = overview.clone();
             unsafe { PostMessageW(target as HWND, WM_STATUS, 0, 0) };
         });

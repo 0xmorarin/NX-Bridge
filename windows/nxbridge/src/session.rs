@@ -140,12 +140,48 @@ impl<C: Connect> Remote for Shared<C> {
     }
 }
 
+/// Why there is no drive. Each program says it in the user's language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// Nothing is known yet.
+    Starting,
+    NothingPaired,
+    NotFound,
+    Unreachable,
+    Refused,
+    NoWinFsp,
+    NoLetter,
+    Other(String),
+}
+
+impl From<ConnectError> for Problem {
+    fn from(e: ConnectError) -> Self {
+        match e {
+            ConnectError::NothingPaired => Self::NothingPaired,
+            ConnectError::NotFound => Self::NotFound,
+            ConnectError::Unreachable => Self::Unreachable,
+            ConnectError::Refused(_) => Self::Refused,
+            ConnectError::Local(e) => Self::Other(e.to_string()),
+        }
+    }
+}
+
+impl From<MountError> for Problem {
+    fn from(e: MountError) -> Self {
+        match e {
+            MountError::NotInstalled => Self::NoWinFsp,
+            MountError::LetterUnavailable => Self::NoLetter,
+            e => Self::Other(e.to_string()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// The drive is at this place, such as `X:`.
     Connected(String),
     /// There is no drive, for this reason. It is tried again.
-    Waiting(String),
+    Waiting(Problem),
 }
 
 pub struct Timing {
@@ -175,8 +211,8 @@ impl Default for Timing {
 /// What [`keep_connected`] is doing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overview {
-    /// Why there are no consoles to connect to, or empty.
-    pub problem: String,
+    /// Why there are no consoles to connect to.
+    pub problem: Option<Problem>,
     /// All paired consoles, always in the same order.
     pub consoles: Vec<(Fingerprint, Status)>,
 }
@@ -242,9 +278,9 @@ pub fn keep_connected<D>(
         loop {
             // Read again each time, since pairing happens in another program.
             let (mut consoles, problem) = match settings.consoles() {
-                Ok(consoles) if consoles.is_empty() => (consoles, ConnectError::NothingPaired.to_string()),
-                Ok(consoles) => (consoles, String::new()),
-                Err(e) => (Vec::new(), e.to_string()),
+                Ok(consoles) if consoles.is_empty() => (consoles, Some(Problem::NothingPaired)),
+                Ok(consoles) => (consoles, None),
+                Err(e) => (Vec::new(), Some(Problem::Other(e.to_string()))),
             };
             consoles.sort_by_key(|c| c.0);
             running.retain(|console, (_, thread)| consoles.contains(console) && !thread.is_finished());
@@ -252,7 +288,7 @@ pub fn keep_connected<D>(
                 overview.problem.clone_from(&problem);
                 let status = |c: &Fingerprint| {
                     let known = overview.consoles.iter().find(|(console, _)| console == c);
-                    known.map_or(Status::Waiting(String::new()), |(_, status)| status.clone())
+                    known.map_or(Status::Waiting(Problem::Starting), |(_, status)| status.clone())
                 };
                 overview.consoles = consoles.iter().map(|c| (*c, status(c))).collect();
             });
@@ -279,6 +315,12 @@ pub fn keep_connected<D>(
     });
 }
 
+/// What a console is called until the user gives it a name.
+pub fn default_name(console: Fingerprint) -> String {
+    // The same as the start of the name in the folder with the settings.
+    format!("NX Bridge {:.4}", format!("{console:?}"))
+}
+
 /// Shows a console as a drive. Unless `letter` is given, it gets the one it had
 /// last time if possible.
 pub fn mount_console(
@@ -291,9 +333,10 @@ pub fn mount_console(
     let preferred = settings.letter(console).unwrap_or_default();
     let several = settings.consoles().is_ok_and(|c| c.len() > 1);
     let mut options = MountOptions { letter, preferred, ..MountOptions::default() };
-    if several {
-        // The same as the start of the name in the folder with the settings.
-        options.label = format!("NX Bridge {:.4}", format!("{console:?}"));
+    if let Ok(Some(name)) = settings.name(console) {
+        options.label = name;
+    } else if several {
+        options.label = default_name(console);
     }
     let drive = Drive::mount(client, options)?;
     let place = drive.mount_point();
@@ -365,11 +408,11 @@ where
         let mut others = HashMap::new();
         loop {
             match self.connect(console, &mut others) {
-                Err(e) => report(Status::Waiting(e.to_string())),
+                Err(e) => report(Status::Waiting(e.into())),
                 Ok((client, _claim)) => {
                     let client = Shared(Arc::new(Mutex::new(client)));
                     match (self.mount)(console, client.clone()) {
-                        Err(e) => report(Status::Waiting(e.to_string())),
+                        Err(e) => report(Status::Waiting(e.into())),
                         Ok((drive, place)) => {
                             report(Status::Connected(place));
                             let mut lost: Option<Instant> = None;
@@ -383,7 +426,7 @@ where
                                 lost = if client.is_alive() { None } else { lost.or(Some(start)) };
                             }
                             drop(drive);
-                            report(Status::Waiting(ConnectError::Unreachable.to_string()));
+                            report(Status::Waiting(Problem::Unreachable));
                         }
                     }
                 }
