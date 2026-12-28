@@ -1,0 +1,291 @@
+//! Describes a backup, as text that people can read as well.
+
+use std::fmt::Write as _;
+
+use nxbridge_core::Digest;
+use nxbridge_core::tls::Fingerprint;
+use sha2::{Digest as _, Sha256};
+
+use crate::names::is_stored;
+
+const FIRST_LINE: &str = "NX Bridge backup 1";
+
+/// Which of a console's systems a save belongs to. They have separate saves,
+/// even of the same title and user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Environment {
+    /// The one in the console's own memory.
+    SysMmc,
+    /// One on the SD card, with the id it has there.
+    EmuMmc(u32),
+}
+
+/// Kinds of saves that can be backed up. There are none for those of the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Account,
+    Device,
+    Bcat,
+    Cache,
+}
+
+const KINDS: [(&str, Kind); 4] =
+    [("account", Kind::Account), ("device", Kind::Device), ("bcat", Kind::Bcat), ("cache", Kind::Cache)];
+
+/// Tells a save apart from all others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Save {
+    /// The console, known by the key it was paired with.
+    pub console: Fingerprint,
+    pub environment: Environment,
+    pub title: u64,
+    pub kind: Kind,
+    /// The user's id on the console, or 0 if the save belongs to all of them.
+    pub user: u128,
+    /// Tells several caches of a title apart, otherwise 0.
+    pub index: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    /// Where it is in the save, starting with `/`.
+    pub path: String,
+    /// Where it is in the backup, below the folder with the files.
+    pub stored: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    pub path: String,
+    pub stored: String,
+    pub len: u64,
+    pub sha256: Digest,
+}
+
+/// What a backup contains.
+///
+/// It does not say that a save is fit to be restored: that all files arrived as
+/// they were read does not prove that the game had finished writing them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub save: Save,
+    /// When the backup was made, in seconds since 1970.
+    pub created: u64,
+    /// The console's number for this version of the save. It was the same before
+    /// and after reading. `None` if the console did not tell it.
+    pub revision: Option<u64>,
+    /// Those that contain others come first.
+    pub folders: Vec<Folder>,
+    pub files: Vec<File>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
+}
+
+/// Reads digits as they were written, without signs or other lengths.
+fn from_hex(text: &str) -> Option<[u8; 32]> {
+    let is_hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if text.len() != 64 || !text.bytes().all(is_hex) {
+        return None;
+    }
+    let mut bytes = [0; 32];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// Makes a path fit into one field of a line.
+fn escape(path: &str) -> String {
+    path.chars().fold(String::new(), |mut text, c| {
+        match c {
+            '\0'..='\x1f' | '\x7f' | '%' => drop(write!(text, "%{:02x}", c as u32)),
+            _ => text.push(c),
+        }
+        text
+    })
+}
+
+fn unescape(text: &str) -> Option<String> {
+    let mut parts = text.split('%');
+    let mut path = String::from(parts.next()?);
+    for part in parts {
+        let code = u8::from_str_radix(part.get(..2)?, 16).ok()?;
+        path.push(code.is_ascii().then_some(code.into())?);
+        path += &part[2..];
+    }
+    Some(path)
+}
+
+/// Whether a path from a manifest stays inside the folder with the files.
+fn is_inside(stored: &str) -> bool {
+    stored.split('/').all(is_stored)
+}
+
+impl Manifest {
+    /// Number of bytes in all files.
+    pub fn len(&self) -> u64 {
+        self.files.iter().map(|f| f.len).fold(0, u64::saturating_add)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.folders.is_empty()
+    }
+
+    pub fn write(&self) -> String {
+        let save = &self.save;
+        let environment = match save.environment {
+            Environment::SysMmc => "sysmmc".into(),
+            Environment::EmuMmc(id) => format!("emummc {id:08x}"),
+        };
+        let (kind, _) = KINDS.iter().find(|(_, k)| *k == save.kind).expect("all kinds are listed");
+        let revision = self.revision.map_or("unknown".into(), |r| format!("{r:016x}"));
+        let mut text = format!(
+            "{FIRST_LINE}\nconsole {}\nenvironment {environment}\ntitle {:016x}\nkind {kind}\n\
+             user {:032x}\nindex {}\ncreated {}\nrevision {revision}\n\
+             consistency unverified\n",
+            hex(&save.console.0),
+            save.title,
+            save.user,
+            save.index,
+            self.created,
+        );
+        for f in &self.folders {
+            let _ = writeln!(text, "folder\t{}\t{}", escape(&f.stored), escape(&f.path));
+        }
+        for f in &self.files {
+            let (stored, path) = (escape(&f.stored), escape(&f.path));
+            let _ = writeln!(text, "file\t{}\t{}\t{stored}\t{path}", f.len, hex(&f.sha256));
+        }
+        let digest = Sha256::digest(&text);
+        let _ = writeln!(text, "sha256 {}", hex(&digest));
+        text
+    }
+
+    /// Returns `None` if the text is damaged in any way.
+    pub fn read(text: &str) -> Option<Self> {
+        let end = text.strip_suffix('\n')?.rfind('\n')? + 1;
+        let (content, last) = text.split_at(end);
+        if from_hex(last.strip_suffix('\n')?.strip_prefix("sha256 ")?)?
+            != Digest::from(Sha256::digest(content))
+        {
+            return None;
+        }
+        let mut lines = content.lines();
+        if lines.next()? != FIRST_LINE {
+            return None;
+        }
+        let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix(' ');
+        let console = Fingerprint(from_hex(field("console")?)?);
+        let environment = match field("environment")? {
+            "sysmmc" => Environment::SysMmc,
+            other => Environment::EmuMmc(u32::from_str_radix(other.strip_prefix("emummc ")?, 16).ok()?),
+        };
+        let title = u64::from_str_radix(field("title")?, 16).ok()?;
+        let kind = field("kind")?;
+        let kind = KINDS.iter().find(|(word, _)| *word == kind)?.1;
+        let user = u128::from_str_radix(field("user")?, 16).ok()?;
+        let index = field("index")?.parse().ok()?;
+        let created = field("created")?.parse().ok()?;
+        let revision = match field("revision")? {
+            "unknown" => None,
+            number => Some(u64::from_str_radix(number, 16).ok()?),
+        };
+        if field("consistency")? != "unverified" {
+            return None;
+        }
+        let save = Save { console, environment, title, kind, user, index };
+        let mut manifest = Self { save, created, revision, folders: Vec::new(), files: Vec::new() };
+        for line in lines {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let (stored, path) = match fields[..] {
+                ["folder", stored, path] | ["file", _, _, stored, path] => {
+                    (unescape(stored)?, unescape(path)?)
+                }
+                _ => return None,
+            };
+            if !is_inside(&stored) {
+                return None;
+            }
+            match fields[..] {
+                ["file", len, sha256, ..] => {
+                    let (len, sha256) = (len.parse().ok()?, from_hex(sha256)?);
+                    manifest.files.push(File { path, stored, len, sha256 });
+                }
+                _ => manifest.folders.push(Folder { path, stored }),
+            }
+        }
+        Some(manifest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example() -> Manifest {
+        let save = Save {
+            console: Fingerprint([0xa5; 32]),
+            environment: Environment::EmuMmc(0x1234),
+            title: 0x0100_0000_0001_0000,
+            kind: Kind::Account,
+            user: 7 << 100,
+            index: 0,
+        };
+        Manifest {
+            save,
+            created: 1_700_000_000,
+            revision: Some(u64::MAX),
+            folders: vec![Folder { path: "/a\tb".into(), stored: "%1".into() }],
+            files: vec![File {
+                path: "/a\tb/100%\nセーブ".into(),
+                stored: "%1/セーブ x".into(),
+                len: 5,
+                sha256: [9; 32],
+            }],
+        }
+    }
+
+    #[test]
+    fn everything_is_read_as_it_was_written() {
+        let mut m = example();
+        assert_eq!(Manifest::read(&m.write()), Some(m.clone()));
+        for (_, kind) in KINDS {
+            m.save.kind = kind;
+            assert_eq!(Manifest::read(&m.write()), Some(m.clone()));
+        }
+        m.save.environment = Environment::SysMmc;
+        m.revision = None;
+        m.folders.clear();
+        m.files.clear();
+        assert_eq!(Manifest::read(&m.write()), Some(m));
+    }
+
+    #[test]
+    fn any_damage_is_noticed() {
+        let text = example().write();
+        for i in (0..text.len()).filter(|i| text.is_char_boundary(*i)) {
+            assert_eq!(Manifest::read(&text[..i]), None, "cut at {i}");
+            let mut bytes = text.clone().into_bytes();
+            bytes[i] ^= 1;
+            if let Ok(changed) = String::from_utf8(bytes) {
+                assert_eq!(Manifest::read(&changed), None, "changed at {i}");
+            }
+        }
+        assert_eq!(Manifest::read(&(text + "\n")), None);
+    }
+
+    /// The checksum does not protect from those who can write one.
+    #[test]
+    fn paths_that_lead_outside_are_refused() {
+        for stored in ["../x", "a/../../x", "/x", "C:/x", "a\\..\\x", "", "a//b", "nul", "x:y"] {
+            let mut m = example();
+            m.files[0].stored = stored.into();
+            assert_eq!(Manifest::read(&m.write()), None, "{stored}");
+        }
+    }
+}

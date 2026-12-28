@@ -1708,6 +1708,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxbridge-backup"
+version = "0.0.0"
+dependencies = [
+ "nxbridge-core",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nxbridge-core"
 version = "0.0.0"
 dependencies = [

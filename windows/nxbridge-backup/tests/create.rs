@@ -1,0 +1,464 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use nxbridge_backup::{
+    BackupError, Damage, Environment, Folders, Kind, Manifest, Options, Save, SaveSource, check,
+};
+use nxbridge_core::tls::Fingerprint;
+use nxbridge_core::{Entry, Meta, Page, Remote, RemoteError, Volume};
+use tempfile::TempDir;
+
+const SAVE: Save = Save {
+    console: Fingerprint([0xa5; 32]),
+    environment: Environment::SysMmc,
+    title: 0x0100_0000_0001_0000,
+    kind: Kind::Account,
+    user: 1,
+    index: 0,
+};
+
+/// What happens to the save when a call is made.
+type Event = Box<dyn FnMut(usize, &mut Source)>;
+
+/// A save in memory. Folders have no content.
+#[derive(Default)]
+struct Source {
+    items: BTreeMap<String, Option<Vec<u8>>>,
+    revision: Option<u64>,
+    version: u64,
+    calls: usize,
+    is_connected: bool,
+    can_reconnect: bool,
+    /// Announces files as longer than they are.
+    extra_len: u64,
+    on_call: Option<Event>,
+}
+
+impl Source {
+    fn new(items: &[(&str, Option<&[u8]>)]) -> Self {
+        let items = items.iter().map(|(path, data)| ((*path).into(), data.map(<[u8]>::to_vec))).collect();
+        Self { items, revision: Some(1), is_connected: true, can_reconnect: true, ..Self::default() }
+    }
+
+    fn example() -> Self {
+        Self::new(&[
+            ("/save.dat", Some(&[7; 300_000])),
+            ("/empty", Some(b"")),
+            ("/folder", None),
+            ("/folder/セーブ", Some(b"abc")),
+            ("/folder/none", None),
+            ("/A", Some(b"upper")),
+            ("/a", Some(b"lower")),
+            ("/con", Some(b"device")),
+            ("/x:y", Some(b"stream")),
+            ("/..\\up", Some(b"outside")),
+        ])
+    }
+
+    fn call(&mut self) -> Result<(), RemoteError> {
+        self.calls += 1;
+        if let Some(mut event) = self.on_call.take() {
+            event(self.calls, self);
+            self.on_call = Some(event);
+        }
+        if self.is_connected { Ok(()) } else { Err(RemoteError::Disconnected) }
+    }
+
+    fn meta(&self, path: &str) -> Result<Meta, RemoteError> {
+        let data = self.items.get(path).ok_or(RemoteError::NotFound)?;
+        let len = data.as_ref().map_or(0, |d| d.len() as u64 + self.extra_len);
+        Ok(Meta { len, version: self.version, modified: 0 })
+    }
+}
+
+impl Remote for Source {
+    fn stat(&mut self, path: &str) -> Result<Meta, RemoteError> {
+        self.call()?;
+        self.meta(path)
+    }
+
+    fn read_at(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
+        self.call()?;
+        if version != self.version {
+            return Err(RemoteError::Changed);
+        }
+        let data = self.items.get(path).and_then(Option::as_ref).ok_or(RemoteError::NotFound)?;
+        let rest = &data[(offset as usize).min(data.len())..];
+        let n = rest.len().min(buf.len()).min(100_000);
+        buf[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
+    }
+
+    fn volume(&mut self) -> Result<Volume, RemoteError> {
+        unimplemented!()
+    }
+
+    fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError> {
+        self.call()?;
+        let prefix = if path == "/" { "/".into() } else { format!("{path}/") };
+        let inside = |p: &&String| p.strip_prefix(&prefix).is_some_and(|name| !name.contains('/'));
+        let all: Vec<_> = self.items.keys().filter(inside).collect();
+        let entry = |p: &&String| Entry {
+            name: p[prefix.len()..].into(),
+            is_dir: self.items[*p].is_none(),
+            meta: self.meta(p).unwrap(),
+        };
+        // Small pages.
+        let entries = all.iter().skip(first as usize).take(2).map(entry).collect();
+        Ok(Page { total: all.len() as u32, entries })
+    }
+
+    fn reconnect(&mut self) -> Result<(), RemoteError> {
+        self.is_connected = self.can_reconnect;
+        if self.is_connected { Ok(()) } else { Err(RemoteError::Disconnected) }
+    }
+}
+
+impl SaveSource for Source {
+    fn revision(&mut self) -> Result<Option<u64>, RemoteError> {
+        self.call()?;
+        Ok(self.revision)
+    }
+}
+
+fn options() -> Options {
+    let mut options = Options::default();
+    options.transfer.max_retries = 1;
+    options
+}
+
+fn create(folders: &Folders, source: &mut Source) -> Result<(PathBuf, Manifest), BackupError> {
+    folders.create(SAVE, source, options(), |_, _| true)
+}
+
+/// Everything below a folder, with the content of files.
+fn contents(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut waiting = vec![root.to_path_buf()];
+    while let Some(folder) = waiting.pop() {
+        for entry in fs::read_dir(folder).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                waiting.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let data = fs::read(&path).unwrap();
+                found.insert(path, Some(data));
+            }
+        }
+    }
+    found
+}
+
+fn assert_nothing_new(folders: &Folders, backups: usize) {
+    assert_eq!(folders.list().unwrap().len(), backups);
+    assert_eq!(contents(&folders.root().join(".incomplete")), BTreeMap::new());
+}
+
+#[test]
+fn everything_is_stored_and_described() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().join("new").join("backups"));
+    let mut source = Source::example();
+    let mut last = (0, 0);
+    let (folder, manifest) = folders
+        .create(SAVE, &mut source, options(), |done, total| {
+            last = (done, total);
+            true
+        })
+        .unwrap();
+    assert_eq!(manifest.save, SAVE);
+    assert_eq!(manifest.revision, Some(1));
+    assert_eq!(last, (manifest.len(), manifest.len()));
+    assert_eq!(check(&folder).unwrap(), manifest);
+    assert_eq!(manifest.files.len() + manifest.folders.len(), source.items.len());
+    for f in &manifest.files {
+        assert_eq!(Some(fs::read(folder.join("files").join(&f.stored)).unwrap()), source.items[&f.path]);
+    }
+    for f in &manifest.folders {
+        assert!(folder.join("files").join(&f.stored).is_dir());
+        assert_eq!(source.items[&f.path], None);
+    }
+    let backups = folders.list().unwrap();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(backups[0].folder, folder);
+    assert_eq!(backups[0].content.as_ref().unwrap(), &manifest);
+    assert_nothing_new(&folders, 1);
+}
+
+#[test]
+fn an_empty_save_and_an_unknown_revision_are_fine() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut source = Source::new(&[]);
+    source.revision = None;
+    let (folder, manifest) = create(&folders, &mut source).unwrap();
+    assert!(manifest.is_empty() && manifest.revision.is_none());
+    assert_eq!(check(&folder).unwrap(), manifest);
+}
+
+#[test]
+fn older_backups_stay_as_they_are() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut source = Source::example();
+    let mut made = Vec::new();
+    // Several in the same second.
+    for i in 0..4 {
+        let before = contents(dir.path());
+        source.items.insert("/save.dat".into(), Some(vec![i; 10]));
+        made.push(create(&folders, &mut source).unwrap().0);
+        let after = contents(dir.path());
+        assert!(before.iter().all(|(path, data)| after.get(path) == Some(data)));
+    }
+    made.sort();
+    made.dedup();
+    assert_eq!(made.len(), 4);
+    assert!(made.iter().all(|folder| check(folder).is_ok()));
+    assert_nothing_new(&folders, 4);
+}
+
+#[test]
+fn consoles_systems_and_users_are_told_apart() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let saves = [
+        SAVE,
+        Save { console: Fingerprint([1; 32]), ..SAVE },
+        Save { environment: Environment::EmuMmc(1), ..SAVE },
+        Save { environment: Environment::EmuMmc(2), ..SAVE },
+        Save { user: 2, ..SAVE },
+        Save { kind: Kind::Device, user: 0, ..SAVE },
+        Save { title: 5, ..SAVE },
+    ];
+    for save in saves {
+        folders.create(save, &mut Source::example(), options(), |_, _| true).unwrap();
+    }
+    let found: Vec<_> = folders.list().unwrap().into_iter().map(|b| b.content.unwrap().save).collect();
+    assert_eq!(found.len(), saves.len());
+    assert!(saves.iter().all(|save| found.contains(save)));
+}
+
+/// Cuts the connection at each call in turn.
+#[test]
+fn a_lost_connection_is_survived_or_leaves_nothing() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut whole = Source::example();
+    let expected = create(&folders, &mut whole).unwrap().1;
+    for cut in 1..=whole.calls {
+        let cutting = |can_reconnect| {
+            let mut source = Source::example();
+            source.can_reconnect = can_reconnect;
+            source.on_call = Some(Box::new(move |n, source| source.is_connected &= n != cut));
+            source
+        };
+        let count = folders.list().unwrap().len();
+        let result = create(&folders, &mut cutting(false));
+        assert!(matches!(result, Err(BackupError::Remote(RemoteError::Disconnected))), "call {cut}");
+        assert_nothing_new(&folders, count);
+
+        let (folder, manifest) = create(&folders, &mut cutting(true)).unwrap();
+        assert_eq!(manifest.files, expected.files, "call {cut}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+}
+
+/// Changes the save at each call in turn. What is stored must be from one moment.
+#[test]
+fn a_save_that_changes_is_read_again() {
+    type Change = fn(&mut Source);
+    let changes: [Change; 5] = [
+        |s| drop(s.items.insert("/save.dat".into(), Some(vec![8; 300_000]))),
+        |s| drop(s.items.insert("/new".into(), Some(b"new".to_vec()))),
+        |s| drop(s.items.remove("/folder/セーブ")),
+        |s| drop(s.items.insert("/empty".into(), Some(b"not".to_vec()))),
+        |s| drop(s.items.insert("/save.dat".into(), Some(b"short".to_vec()))),
+    ];
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut whole = Source::example();
+    create(&folders, &mut whole).unwrap();
+    for change in changes {
+        for at in 1..=whole.calls {
+            let mut source = Source::example();
+            source.on_call = Some(Box::new(move |n, source| {
+                if n == at {
+                    change(source);
+                    source.revision = Some(2);
+                }
+            }));
+            let (folder, manifest) = create(&folders, &mut source).unwrap();
+            let stored = |path: &str| {
+                let f = manifest.files.iter().find(|f| f.path == path)?;
+                Some(fs::read(folder.join("files").join(&f.stored)).unwrap())
+            };
+            // The change comes with the last call at the latest, before it is answered.
+            for (path, data) in &source.items {
+                assert_eq!(&stored(path), data, "{path} at {at}");
+            }
+            assert_eq!(manifest.revision, Some(2));
+            assert_eq!(manifest.files.len() + manifest.folders.len(), source.items.len());
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_save_that_never_rests_is_given_up() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut source = Source::example();
+    source.on_call = Some(Box::new(|n, source| source.revision = Some(n as u64)));
+    assert!(matches!(create(&folders, &mut source), Err(BackupError::KeepsChanging)));
+    assert_nothing_new(&folders, 0);
+}
+
+#[test]
+fn it_can_be_cancelled_at_any_time() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut reports = 0;
+    let count = |_, _| {
+        reports += 1;
+        true
+    };
+    folders.create(SAVE, &mut Source::example(), options(), count).unwrap();
+    for stop in 1..=reports {
+        let mut n = 0;
+        let result = folders.create(SAVE, &mut Source::example(), options(), |_, _| {
+            n += 1;
+            n != stop
+        });
+        assert!(matches!(result, Err(BackupError::Cancelled)), "report {stop}");
+        assert_eq!(n, stop, "nothing goes on after that");
+        assert_nothing_new(&folders, 1);
+    }
+}
+
+#[test]
+fn too_little_space_is_noticed_before_reading() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut source = Source::example();
+    // The second one makes the sum overflow.
+    for extra in [1 << 50, u64::MAX / 2] {
+        source.extra_len = extra;
+        let progress = |done, _| {
+            assert_eq!(done, 0);
+            true
+        };
+        let result = folders.create(SAVE, &mut source, options(), progress);
+        assert!(matches!(result, Err(BackupError::NoSpace)));
+        assert_nothing_new(&folders, 0);
+    }
+}
+
+#[test]
+fn impossible_saves_are_refused() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut deep = Source::new(&[]);
+    for n in 1..=40 {
+        deep.items.insert("/d".repeat(n), None);
+    }
+    assert!(matches!(create(&folders, &mut deep), Err(BackupError::Unsupported)));
+    for name in ["/..", "/."] {
+        let mut source = Source::new(&[(name, Some(b"x"))]);
+        assert!(matches!(create(&folders, &mut source), Err(BackupError::Unsupported)), "{name}");
+    }
+    assert_nothing_new(&folders, 0);
+}
+
+#[test]
+fn damage_is_found() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let (folder, _) = create(&folders, &mut Source::example()).unwrap();
+    let files = folder.join("files");
+    let original = fs::read(files.join("save.dat")).unwrap();
+
+    let mut changed = original.clone();
+    changed[200_000] ^= 1;
+    fs::write(files.join("save.dat"), &changed).unwrap();
+    assert!(matches!(check(&folder), Err(Damage::Different(p)) if p == "/save.dat"));
+    fs::write(files.join("save.dat"), &original[1..]).unwrap();
+    assert!(matches!(check(&folder), Err(Damage::Different(_))));
+    fs::remove_file(files.join("save.dat")).unwrap();
+    assert!(matches!(check(&folder), Err(Damage::Missing(p)) if p == "/save.dat"));
+    fs::create_dir(files.join("save.dat")).unwrap();
+    assert!(matches!(check(&folder), Err(Damage::Extra(_))));
+    fs::remove_dir(files.join("save.dat")).unwrap();
+    fs::write(files.join("save.dat"), &original).unwrap();
+    check(&folder).unwrap();
+
+    fs::write(files.join("folder").join("more"), b"").unwrap();
+    assert!(matches!(check(&folder), Err(Damage::Extra(_))));
+    fs::remove_file(files.join("folder").join("more")).unwrap();
+    fs::remove_dir(files.join("folder").join("none")).unwrap();
+    assert!(matches!(check(&folder), Err(Damage::Missing(p)) if p == "/folder/none"));
+
+    let text = fs::read_to_string(folder.join("manifest.txt")).unwrap();
+    fs::write(folder.join("manifest.txt"), text.replace("index 0", "index 1")).unwrap();
+    assert!(matches!(check(&folder), Err(Damage::Manifest)));
+    // It is still listed, so that the user learns of it.
+    assert!(matches!(folders.list().unwrap()[0].content, Err(Damage::Manifest)));
+}
+
+/// What a killed program leaves, and what a running one is working on.
+#[test]
+fn only_interrupted_backups_are_removed() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    create(&folders, &mut Source::example()).unwrap();
+    let incomplete = dir.path().join(".incomplete");
+    for (name, has_lock) in [("a", true), ("b", false)] {
+        fs::create_dir_all(incomplete.join(name).join("files")).unwrap();
+        fs::write(incomplete.join(name).join("files").join("x"), b"x").unwrap();
+        if has_lock {
+            fs::write(incomplete.join(format!("{name}.lock")), b"").unwrap();
+        }
+    }
+    assert_eq!(folders.list().unwrap().len(), 1);
+    let mut removed = Vec::new();
+    folders
+        .create(SAVE, &mut Source::example(), options(), |_, _| {
+            removed.push(folders.remove_interrupted().unwrap());
+            true
+        })
+        .unwrap();
+    assert_eq!(removed[0], 2);
+    assert_eq!(removed.iter().sum::<usize>(), 2);
+    assert_nothing_new(&folders, 2);
+}
+
+/// Links could lead the files to anywhere, or show others as part of a backup.
+#[test]
+fn links_are_not_followed() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let junction = |from: &Path, to: &Path| {
+        let command = ["/c", "mklink", "/j"].map(std::ffi::OsStr::new);
+        let status = std::process::Command::new("cmd").args(command).arg(from).arg(to).output().unwrap();
+        assert!(status.status.success());
+    };
+    junction(&dir.path().join("a5".repeat(8)), outside.path());
+    assert!(matches!(create(&folders, &mut Source::example()), Err(BackupError::Local(_))));
+    assert_eq!(contents(outside.path()), BTreeMap::new());
+    assert_nothing_new(&folders, 0);
+
+    fs::remove_dir(dir.path().join("a5".repeat(8))).unwrap();
+    let (folder, _) = create(&folders, &mut Source::example()).unwrap();
+    let none = folder.join("files").join("folder").join("none");
+    fs::remove_dir(&none).unwrap();
+    junction(&none, outside.path());
+    assert!(matches!(check(&folder), Err(Damage::Extra(_))));
+}
