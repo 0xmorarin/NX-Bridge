@@ -365,7 +365,8 @@ static NxbFsResult trash_load(NxbServer *s, uint64_t id, char *reason, size_t *p
     char why = (char)s->record[RECORD_PATH - 1];
     if (memcmp(digest, s->record, NXB_DIGEST_LEN) != 0 || get_le(s->record + NXB_DIGEST_LEN, 8) != id ||
         (why != 'D' && why != 'R') ||
-        nxb_path_check((const char *)s->record + RECORD_PATH, got - RECORD_PATH) != NxbPath_Ok) {
+        nxb_path_check((const char *)s->record + RECORD_PATH, got - RECORD_PATH) != NxbPath_Ok ||
+        nxb_path_is_root((const char *)s->record + RECORD_PATH, got - RECORD_PATH)) {
         s->record[RECORD_PATH] = '\0';
         return NxbFs_Ok;
     }
@@ -440,7 +441,7 @@ static void recover(NxbServer *s)
             trash_forget(s, id);
         } else if (r != NxbFs_Ok || trash_load(s, id, &reason, &len) != NxbFs_Ok) {
             return;
-        } else if (reason == 'R' && !info.is_dir && !nxb_path_is_root(path, len) && !is_internal(path) &&
+        } else if (reason == 'R' && !info.is_dir && !is_internal(path) &&
                    !nxb_path_is_system(path, len)) {
             r = p->rename(p->ctx, item.text, path);
             if (r == NxbFs_Ok)
@@ -653,9 +654,15 @@ static bool handle_purge(NxbServer *s)
         return fail_fs(s, NxbFs_Failed);
     dir_end(s);
     TrashPath gone = trash_path(id, "/gone");
+    // First what an interrupted attempt has left, as its name is needed again.
+    NxbFsResult rest = p->remove_tree(p->ctx, gone.text);
+    if (rest != NxbFs_Ok && rest != NxbFs_NotFound)
+        return fail_fs(s, rest);
     NxbFsResult r = p->rename(p->ctx, trash_path(id, "/item").text, gone.text);
-    if (r == NxbFs_Ok || r == NxbFs_NotFound)
+    if (r == NxbFs_Ok)
         r = p->remove_tree(p->ctx, gone.text);
+    else if (r == NxbFs_NotFound)
+        r = rest;
     if (r != NxbFs_Ok)
         return fail_fs(s, r);
     trash_forget(s, id);
