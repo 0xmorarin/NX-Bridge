@@ -142,7 +142,8 @@ function Set-Example {
         Set-Content $file 'x'
     }
 }
-Remove-Item "$app\nxbridge-left-over.txt"
+# With the folder, as the uninstaller only removes one that the installer made.
+Remove-Item $app -Recurse
 Assert ((Invoke-Program $Setup $silent) -eq 0) 'it is installed again'
 Wait-For { (Get-Tray).Count -eq 1 }
 Set-Example
