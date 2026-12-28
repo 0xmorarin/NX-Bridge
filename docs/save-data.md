@@ -1,0 +1,71 @@
+# Save data
+
+[日本語](#セーブデータ)
+
+> Backing up save data is being tested and is not part of any release yet.
+
+## What can be backed up
+
+NX Bridge copies the save data of games to a folder on your computer: that of users and of the console, data a game received (BCAT), and caches. It never offers save data of the system.
+
+- **The game must not be running.** That includes games that are suspended while you are in the HOME menu. If NX Bridge cannot tell whether the game is running, it does not touch its save data.
+- Other games do not matter. You can play one game while the save data of another is backed up.
+- If you start the game during its backup, the backup ends and nothing incomplete is kept. Back it up again after you have closed the game.
+- NX Bridge never closes a game.
+- Backups cannot be restored with NX Bridge yet.
+
+sysMMC and emuMMC have separate save data. NX Bridge shows the save data of the one that is running, and notes in each backup where it came from.
+
+## How it is separated
+
+The right to read all save data is, on this system, also the right to change it. So a second, small system module has it, and the one that talks to your network does not.
+
+| | `42004E5842524700` | `42004E5842524701` |
+|---|---|---|
+| Purpose | network, SD card | reading save data |
+| Access to save data | no | yes |
+| Access to the network | yes | no |
+
+The second module contains no functions for writing save data, and accepts only requests for listing and reading.
+
+**This limits the damage of ordinary mistakes. It is not a guarantee against attackers.** A program that has taken over the first module, or any other program with enough rights on the console, may be able to pretend to be someone else. A program that can write to the SD card can replace any module on it.
+
+## Turning it off
+
+The second module is a folder of its own on the SD card, `atmosphere/contents/42004E5842524701`. Without it, everything else works as before, and NX Bridge says that the console does not offer its save data. To remove it, turn the console off, delete this folder and turn the console on again.
+
+---
+
+# セーブデータ
+
+> セーブデータのバックアップは試験中で、まだどのリリースにも含まれていません。
+
+## バックアップできるもの
+
+NX Bridgeは、ゲームのセーブデータをPCのフォルダーへコピーします。対象は、ユーザーのセーブデータ、本体のセーブデータ、ゲームが受信したデータ（BCAT）、キャッシュです。システムのセーブデータは扱いません。
+
+- **対象のゲームが起動していないことが条件です。** HOMEメニューに戻って中断しているゲームも対象外です。起動しているかどうかを確認できない場合も、セーブデータには触れません。
+- ほかのゲームは起動していてもかまいません。あるゲームを遊びながら、別のゲームのセーブデータをバックアップできます。
+- バックアップ中に対象のゲームを起動すると、バックアップは中止され、途中のデータは残りません。ゲームを終了してから、もう一度行ってください。
+- NX Bridgeがゲームを終了させることはありません。
+- NX Bridgeでの復元には、まだ対応していません。
+
+sysMMCとemuMMCのセーブデータは別のものです。NX Bridgeは起動しているほうのセーブデータを表示し、どちらのものかをバックアップに記録します。
+
+## 分離のしくみ
+
+このシステムでは、すべてのセーブデータを読む権限は、書き換える権限も兼ねています。そのため、この権限は小さな2つ目のシステムモジュールだけに持たせ、ネットワークと通信するモジュールには持たせていません。
+
+| | `42004E5842524700` | `42004E5842524701` |
+|---|---|---|
+| 役割 | 通信、SDカード | セーブデータの読み取り |
+| セーブデータへのアクセス | なし | あり |
+| ネットワークの使用 | あり | なし |
+
+2つ目のモジュールには、セーブデータへ書き込む関数が含まれておらず、一覧と読み取りの要求だけを受け付けます。
+
+**これは通常の不具合による被害を抑えるためのもので、攻撃に対する保証ではありません。** 1つ目のモジュールを乗っ取ったプログラムや、本体で十分な権限を持つほかのプログラムは、別のプログラムになりすませる可能性があります。SDカードに書き込めるプログラムは、カード上のどのモジュールも差し替えられます。
+
+## 無効にする方法
+
+2つ目のモジュールは、SDカードの独立したフォルダー `atmosphere/contents/42004E5842524701` に入っています。このフォルダーがなくても、ほかの機能はそのまま使えます。その場合、NX Bridgeはセーブデータを読み取れないと表示します。取り除くには、本体の電源を切り、このフォルダーを削除してから電源を入れてください。

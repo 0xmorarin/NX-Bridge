@@ -23,7 +23,8 @@ fn main() {
     assert!(Path::new(MBEDTLS).exists(), "mbedTLS is missing; get it by running: sh switch/mbedtls/fetch.sh");
     let common = "../../switch/common";
     let tls = "../../switch/tls";
-    for path in [common, tls, "../../switch/mbedtls", "src/shim.c"] {
+    let reader = "../../switch/savereader/source";
+    for path in [common, tls, reader, "../../switch/mbedtls", "src/shim.c"] {
         println!("cargo::rerun-if-changed={path}");
     }
 
@@ -31,8 +32,10 @@ fn main() {
     mbedtls_settings(&mut ours);
     ours.include(format!("{common}/include"))
         .include(tls)
+        .include(reader)
         .file(format!("{common}/source/nxb_path.c"))
         .file(format!("{common}/source/nxb_server.c"))
+        .file(format!("{reader}/reader.c"))
         .file(format!("{tls}/nxb_tls.c"))
         .file("src/shim.c")
         .warnings_into_errors(true)

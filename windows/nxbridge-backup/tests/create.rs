@@ -232,8 +232,8 @@ fn consoles_systems_and_users_are_told_apart() {
     let saves = [
         SAVE,
         Save { console: Fingerprint([1; 32]), ..SAVE },
-        Save { environment: Environment::EmuMmc(1), ..SAVE },
-        Save { environment: Environment::EmuMmc(2), ..SAVE },
+        Save { environment: Environment::EmuMmc(Some(1)), ..SAVE },
+        Save { environment: Environment::EmuMmc(Some(2)), ..SAVE },
         Save { user: 2, ..SAVE },
         Save { kind: Kind::Device, user: 0, ..SAVE },
         Save { title: 5, ..SAVE },

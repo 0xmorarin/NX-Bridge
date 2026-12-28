@@ -28,7 +28,7 @@ static void close_save(NxbSaveReader *r)
 // Whether the save is one that may be read at all.
 static bool is_allowed(const NxbSaveId *id)
 {
-    static const uint8_t ZERO[sizeof(id->user)];
+    static const uint8_t ZERO[sizeof(id->user)] = {0};
     bool has_user = memcmp(id->user, ZERO, sizeof(ZERO)) != 0;
     bool is_cache = id->kind == NxbSaveKind_Cache || id->kind == NxbSaveKind_CacheOnSd;
 

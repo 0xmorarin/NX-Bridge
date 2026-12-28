@@ -32,7 +32,7 @@ fn problem_of(words: &str) -> Problem {
     )
 }
 
-fn fingerprint_of(hex: &str) -> Option<Fingerprint> {
+pub fn fingerprint_of(hex: &str) -> Option<Fingerprint> {
     let mut bytes = [0; 32];
     if hex.len() != 64 || !hex.is_ascii() {
         return None;

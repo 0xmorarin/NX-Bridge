@@ -8,7 +8,9 @@ use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use nxbridge_core::tls::{Fingerprint, Identity, TlsConnector};
-use nxbridge_core::{Client, Connect, Meta, Page, Remote, RemoteError, Volume};
+use nxbridge_core::{
+    Client, Connect, Entry, Environment, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, Saves, Volume,
+};
 use nxbridge_drive::{Drive, MountError, MountOptions};
 
 use crate::Settings;
@@ -80,7 +82,7 @@ pub fn find_console(
     result
 }
 
-/// A connection used by both the drive and [`keep_connected`].
+/// A connection used by the drive, for backups and by [`keep_connected`].
 pub struct Shared<C: Connect>(Arc<Mutex<Client<C>>>);
 
 impl<C: Connect> Clone for Shared<C> {
@@ -137,6 +139,38 @@ impl<C: Connect> Remote for Shared<C> {
 
     fn reconnect(&mut self) -> Result<(), RemoteError> {
         self.lock().reconnect()
+    }
+}
+
+impl<C: Connect> Saves for Shared<C> {
+    fn environment(&mut self) -> Result<Environment, RemoteError> {
+        self.lock().environment()
+    }
+
+    fn saves(&mut self) -> Result<Vec<SaveInfo>, RemoteError> {
+        self.lock().saves()
+    }
+
+    fn open_save(&mut self, save: &SaveId) -> Result<u64, RemoteError> {
+        self.lock().open_save(save)
+    }
+
+    fn save_folder(&mut self, path: &str, revision: u64) -> Result<Vec<Entry>, RemoteError> {
+        self.lock().save_folder(path, revision)
+    }
+
+    fn read_save(
+        &mut self,
+        path: &str,
+        revision: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
+        self.lock().read_save(path, revision, offset, buf)
+    }
+
+    fn close_save(&mut self) -> Result<(), RemoteError> {
+        self.lock().close_save()
     }
 }
 

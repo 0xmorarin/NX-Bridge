@@ -2,6 +2,7 @@
 #include <stdlib.h>
 
 #include "nxb_tls.h"
+#include "reader.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -21,11 +22,41 @@ bool nxb_random(void *buf, size_t len)
 }
 #endif
 
-NxbServer *sim_server_new(const NxbPlatform *platform, uint64_t first_id)
+// Takes the place of the connection between the two modules.
+typedef struct {
+    NxbSavesPort port;
+    NxbSaveReader reader;
+} SimSaves;
+
+static bool saves_call(void *ctx, const NxbSavesRequest *request, void *data, NxbSavesReply *reply)
+{
+    SimSaves *saves = ctx;
+    nxb_reader_call(&saves->reader, request, sizeof(*request), data, NXB_SAVES_MAX_DATA, reply);
+    return true;
+}
+
+static void saves_close(void *ctx)
+{
+    SimSaves *saves = ctx;
+    nxb_reader_end(&saves->reader);
+}
+
+// Without a backend, the console does not offer saves.
+NxbServer *sim_server_new(const NxbPlatform *platform, uint64_t first_id, const NxbSavesBackend *backend)
 {
     NxbServer *s = malloc(sizeof(*s));
-    if (s != NULL)
-        nxb_server_init(s, platform, first_id);
+    if (s == NULL)
+        return NULL;
+    nxb_server_init(s, platform, first_id);
+    if (backend != NULL) {
+        SimSaves *saves = malloc(sizeof(*saves));
+        if (saves == NULL)
+            abort();
+        nxb_reader_init(&saves->reader, backend);
+        saves->port = (NxbSavesPort){
+            .ctx = saves, .call = saves_call, .close = saves_close, .emummc_id_known = true, .emummc_id = 0x5AFE};
+        s->saves = &saves->port;
+    }
     return s;
 }
 

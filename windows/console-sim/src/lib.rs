@@ -1,18 +1,22 @@
 //! Runs the console's protocol code, written in C, against a folder on this
 //! computer. Only for tests.
 
+mod saves;
+
 use std::ffi::{CStr, c_char, c_int};
 use std::fs::{self, File, ReadDir};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
+
+pub use saves::{SimSave, SimSaves};
 
 const TEMP_PATH: &str = "nxbridge/incoming.tmp";
 const NAME_MAX: usize = 255 * 3;
@@ -111,7 +115,7 @@ struct Tls {
 // The code in C only passes these pointers on.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn sim_server_new(platform: *const Platform, first_id: u64) -> *mut Server;
+    fn sim_server_new(platform: *const Platform, first_id: u64, saves: *const saves::Backend) -> *mut Server;
     fn sim_tls_new(
         cert: *const u8,
         cert_len: usize,
@@ -411,23 +415,33 @@ pub struct Console {
 impl Console {
     /// Accepts anyone, without encryption.
     pub fn start(root: &Path, first_id: u64) -> io::Result<Self> {
-        Self::run(root, first_id, None, true, u64::MAX)
+        Self::run(root, first_id, None, true, u64::MAX, None)
     }
 
     /// Like `start`, but stores nothing.
     pub fn start_read_only(root: &Path) -> io::Result<Self> {
-        Self::run(root, 1, None, false, u64::MAX)
+        Self::run(root, 1, None, false, u64::MAX, None)
+    }
+
+    /// Like `start_read_only`, but also offers saves, only to paired computers if
+    /// there is a pairing.
+    pub fn start_with_saves(
+        root: &Path,
+        pairing: Option<Pairing>,
+        saves: Arc<Mutex<SimSaves>>,
+    ) -> io::Result<Self> {
+        Self::run(root, 1, pairing, false, u64::MAX, Some(saves))
     }
 
     /// Like `start`, but the power fails after a number of changes to the
     /// storage.
     pub fn start_with(root: &Path, first_id: u64, changes: u64) -> io::Result<Self> {
-        Self::run(root, first_id, None, true, changes)
+        Self::run(root, first_id, None, true, changes, None)
     }
 
     /// Accepts only paired computers.
     pub fn start_paired(root: &Path, first_id: u64, pairing: Pairing) -> io::Result<Self> {
-        Self::run(root, first_id, Some(pairing), true, u64::MAX)
+        Self::run(root, first_id, Some(pairing), true, u64::MAX, None)
     }
 
     fn run(
@@ -436,6 +450,7 @@ impl Console {
         pairing: Option<Pairing>,
         writable: bool,
         changes: u64,
+        saves: Option<Arc<Mutex<SimSaves>>>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
@@ -447,7 +462,7 @@ impl Console {
         let host =
             Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };
         let (started, is_started) = mpsc::channel();
-        thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref(), writable, &started));
+        thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref(), writable, saves, &started));
         // What it does to the storage at the start must not meet what the caller
         // does next, or another console that is started with the same storage.
         is_started.recv().map_err(io::Error::other)?;
@@ -461,6 +476,7 @@ fn serve(
     first_id: u64,
     pairing: Option<&Pairing>,
     writable: bool,
+    saves: Option<Arc<Mutex<SimSaves>>>,
     started: &mpsc::Sender<()>,
 ) {
     let platform = Platform {
@@ -486,7 +502,10 @@ fn serve(
         hash_update,
         hash_end,
     };
-    let server = unsafe { sim_server_new(&platform, first_id) };
+    let mut saves = saves.map(saves::Host::new);
+    let backend = saves.as_mut().map(saves::backend);
+    let backend_ptr = backend.as_ref().map_or(null(), |b| &raw const *b);
+    let server = unsafe { sim_server_new(&platform, first_id, backend_ptr) };
     assert!(!server.is_null());
     let tls = pairing.map(|p| unsafe {
         let (cert, key, peers) = (&p.cert, &p.key, &p.peers);

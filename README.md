@@ -6,6 +6,10 @@ Seamless integration between Nintendo Switch and Windows with a virtual drive, w
 
 NX Bridge は開発初期段階です。利用できるリリースはまだありません。
 
+## Documentation
+
+- [Save data: what can be backed up, and how it is protected](docs/save-data.md) ([日本語](docs/save-data.md#セーブデータ))
+
 ## Building from source
 
 ### Switch system module

@@ -6,14 +6,13 @@ use std::io;
 use std::mem::size_of;
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nxbridge::{
-    Autostart, Instance, Overview, Problem, Settings, Status, Texts, Timing, keep_connected, mount_console,
-    search,
+    Autostart, BackupService, Instance, Overview, Problem, Settings, Shared, Status, Texts, Timing,
+    keep_connected, mount_console, search,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -234,7 +233,7 @@ fn main() {
         Err(e) => return show_error(&e.to_string()),
     };
     let settings = match Settings::open() {
-        Ok(settings) => settings,
+        Ok(settings) => Arc::new(settings),
         Err(e) => return show_error(&format!("The settings cannot be opened: {e}")),
     };
     let window = create_window();
@@ -243,10 +242,17 @@ fn main() {
     }
     update_icon(window, NIM_ADD);
 
+    let backups = BackupService::new(settings.clone());
+    // Without it there are drives, and the window says that it cannot make backups.
+    let _ = backups.start();
+
     let (stop, stopped) = mpsc::channel();
     let target = window as usize;
     let worker = thread::spawn(move || {
-        let mount = |console, client| mount_console(&settings, console, client, None);
+        let mount = |console, client: Shared<_>| {
+            let (drive, place) = mount_console(&settings, console, client.clone(), None)?;
+            Ok(((drive, backups.offer(console, client)), place))
+        };
         keep_connected(&settings, &Timing::default(), &stopped, search, mount, |overview| {
             // Without it, only the window with the consoles is not up to date.
             let _ = settings.set_overview(overview);

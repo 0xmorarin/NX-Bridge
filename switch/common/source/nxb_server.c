@@ -28,7 +28,8 @@ enum {
     Kind_SaveOpen = 23,
     Kind_SaveDir = 24,
     Kind_SaveRead = 25,
-    Kind_Last = Kind_SaveRead,
+    Kind_SaveClose = 26,
+    Kind_Last = Kind_SaveClose,
 };
 
 typedef enum {
@@ -1051,6 +1052,14 @@ static bool handle_save_read(NxbServer *s)
     return ok(s, NXB_DIGEST_LEN + r.len);
 }
 
+static bool handle_save_close(NxbServer *s)
+{
+    NxbSavesReply r;
+
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    return ask_saves(s, NxbSavesOp_Close, body(s), &r) && ok(s, 0);
+}
+
 static const struct {
     bool (*handle)(NxbServer *s);
     uint32_t min_len;
@@ -1080,6 +1089,7 @@ static const struct {
     [Kind_SaveOpen] = {handle_save_open, 27, 27},
     [Kind_SaveDir] = {handle_save_dir, 4, NXB_MAX_PAYLOAD},
     [Kind_SaveRead] = {handle_save_read, 20, NXB_MAX_PAYLOAD},
+    [Kind_SaveClose] = {handle_save_close, 0, 0},
 };
 
 // Receives a request. Returns its kind, or 0 if the connection must end.

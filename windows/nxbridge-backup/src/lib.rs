@@ -4,13 +4,16 @@
 //! appears only when complete and checked, and is never changed afterwards.
 #![cfg(windows)]
 
+mod console;
 mod create;
 mod manifest;
 mod names;
 mod store;
 mod system;
 
+pub use console::ConsoleSave;
 pub use create::{BackupError, Options, SaveSource};
-pub use manifest::{Environment, File, Folder, Kind, Manifest, Save};
+pub use manifest::{File, Folder, Manifest, Save, environment_of, environment_words, kind_of, kind_word};
+pub use nxbridge_core::{Environment, SaveKind as Kind};
 pub use store::{Backup, Damage, Folders, check};
 pub use system::local_time;

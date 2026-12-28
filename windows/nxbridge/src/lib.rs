@@ -2,18 +2,21 @@
 #![cfg(windows)]
 
 mod autostart;
+mod backups;
 mod cards;
 mod discovery;
 mod files;
 mod instance;
 mod language;
 mod pairing;
+mod pipe;
 mod protect;
 mod session;
 mod settings;
 mod status_file;
 
 pub use autostart::Autostart;
+pub use backups::{BackupClient, BackupService, Offer, SaveProblem};
 pub use cards::cards;
 pub use discovery::{ask, search};
 pub use instance::{Instance, is_running};

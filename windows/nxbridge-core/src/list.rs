@@ -10,13 +10,14 @@ pub const MAX_ENTRIES: u32 = 65_536;
 ///
 /// A folder that changes meanwhile is listed again from the start. Only
 /// changes that alter the number of entries or repeat a name are noticed.
+/// Fails with [`RemoteError::Changed`] if it never stays the same.
 pub fn list<R: Remote>(remote: &mut R, path: &str, max_retries: u32) -> Result<Vec<Entry>, RemoteError> {
     for _ in 0..=max_retries {
         if let Some(entries) = list_once(remote, path, max_retries)? {
             return Ok(entries);
         }
     }
-    Err(RemoteError::Failed("the folder keeps changing".into()))
+    Err(RemoteError::Changed)
 }
 
 /// Returns `None` if the folder changed between pages.

@@ -1692,6 +1692,7 @@ name = "nxbridge"
 version = "0.0.0"
 dependencies = [
  "console-sim",
+ "nxbridge-backup",
  "nxbridge-core",
  "nxbridge-drive",
  "tempfile",
@@ -1713,6 +1714,7 @@ dependencies = [
 name = "nxbridge-backup"
 version = "0.0.0"
 dependencies = [
+ "console-sim",
  "nxbridge-core",
  "sha2",
  "tempfile",

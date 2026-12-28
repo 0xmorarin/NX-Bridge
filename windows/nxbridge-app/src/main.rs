@@ -4,6 +4,7 @@
 mod backups;
 mod folder_dialog;
 mod fonts;
+mod saves;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -20,6 +21,7 @@ use nxbridge::{
     Autostart, LANGUAGES, Overview, Problem, Settings, Status, Texts, cards, default_name, is_running, pair,
 };
 use nxbridge_core::tls::Fingerprint;
+use saves::AllSaves;
 
 const TRAY: &str = "nxbridge-tray.exe";
 const WINFSP: &str = "https://winfsp.dev/rel/";
@@ -52,6 +54,7 @@ struct App {
     /// The console that the user is asked about.
     removing: Option<Fingerprint>,
     backups: Backups,
+    saves: AllSaves,
     fonts: Vec<&'static str>,
     is_language_open: bool,
     problem: Option<String>,
@@ -111,6 +114,7 @@ impl App {
         let texts = Texts::new(&settings);
         Self {
             backups: Backups::new(settings.clone(), context),
+            saves: AllSaves::default(),
             settings,
             texts,
             shared,
@@ -217,6 +221,9 @@ impl App {
             {
                 result = Some(open(WINFSP));
             }
+        }
+        if is_running && matches!(status, Status::Connected(_)) {
+            self.saves.show(ui, &self.texts, console);
         }
         if let Some(result) = result {
             self.check(result);

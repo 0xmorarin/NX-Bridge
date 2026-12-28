@@ -73,6 +73,10 @@ pub enum RemoteError {
     NotFound,
     AlreadyExists,
     NoSpace,
+    /// The title of the save is running or suspended, or something uses the save.
+    Busy,
+    /// The console does not offer its saves.
+    NoSaves,
     /// The console refused the request or failed to carry it out.
     Failed(String),
 }
@@ -86,6 +90,8 @@ impl fmt::Display for RemoteError {
             Self::NotFound => f.write_str("the file does not exist on the console"),
             Self::AlreadyExists => f.write_str("the file already exists on the console"),
             Self::NoSpace => f.write_str("the console has no space left"),
+            Self::Busy => f.write_str("the title of this save is running or suspended"),
+            Self::NoSaves => f.write_str("the console does not offer its saves"),
             Self::Failed(why) => write!(f, "the console reported an error: {why}"),
         }
     }

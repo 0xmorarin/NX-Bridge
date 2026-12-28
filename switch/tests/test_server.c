@@ -360,7 +360,7 @@ static void saves_close(void *ctx)
 
 static void make_request(Peer *p)
 {
-    unsigned kind = p->greeted ? 2 + rnd(24) : 1;
+    unsigned kind = p->greeted ? 2 + rnd(25) : 1;
     p->len = NXB_HEADER_LEN;
     p->pos = 0;
     uint64_t id = rnd(20) == 0 ? rnd(5) : p->id;

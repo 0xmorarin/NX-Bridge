@@ -247,7 +247,7 @@ fn rejects_another_protocol_version() {
 
 #[test]
 fn error_text_from_the_console_is_bounded_and_printable() {
-    let payload = [&9u16.to_le_bytes()[..], b"\x1b[31mbad\n", &[b'x'; 5000]].concat();
+    let payload = [&7u16.to_le_bytes()[..], b"\x1b[31mbad\n", &[b'x'; 5000]].concat();
     let mut client =
         console(move |n| if n == 0 { Act::Answer } else { Act::Raw(reply(2, Kind::Ping, payload.clone())) });
     client.reconnect().unwrap();
@@ -331,7 +331,7 @@ fn starts_over_when_the_folder_changes() {
     let repeated = [some[0].clone(), some[0].clone()];
     assert_eq!(list_pages(vec![page(2, &repeated)]), Ok(entries(1050)));
     let restless = (0..8).map(|i| page(3 + i % 2, &some[..1])).collect();
-    assert!(matches!(list_pages(restless), Err(RemoteError::Failed(_))));
+    assert_eq!(list_pages(restless), Err(RemoteError::Changed));
 }
 
 #[test]

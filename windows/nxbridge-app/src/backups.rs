@@ -30,6 +30,7 @@ struct About {
     time: String,
     title: u64,
     kind: Kind,
+    user: u128,
     environment: Environment,
     len: u64,
 }
@@ -66,6 +67,7 @@ fn about(settings: &Settings, manifest: &Manifest) -> About {
         time: local_time(manifest.created).unwrap_or_default().replace('.', ":"),
         title: save.title,
         kind: save.kind,
+        user: save.user,
         environment: save.environment,
         len: manifest.len(),
     }
@@ -84,7 +86,7 @@ fn refresh(settings: &Settings, state: &Mutex<State>) -> bool {
     is_new
 }
 
-fn size(len: u64) -> String {
+pub fn size(len: u64) -> String {
     match len as f64 {
         n if n < 1e6 => format!("{:.0} KB", (n / 1e3).ceil()),
         n if n < 1e9 => format!("{:.1} MB", n / 1e6),
@@ -92,17 +94,27 @@ fn size(len: u64) -> String {
     }
 }
 
-fn describe(texts: &Texts, about: &About) -> String {
-    let kind = texts.get(match about.kind {
+/// Whose data it is. Of the user's id, a part is enough to tell a few users apart.
+pub fn kind(texts: &Texts, kind: Kind, user: u128) -> String {
+    let text = texts.get(match kind {
         Kind::Account => "kind_account",
         Kind::Device => "kind_device",
         Kind::Bcat => "kind_bcat",
-        Kind::Cache => "kind_cache",
+        Kind::Cache | Kind::CacheOnSd => "kind_cache",
     });
-    let environment = match about.environment {
+    if user == 0 { text.into() } else { format!("{text} {:08X}", user as u32) }
+}
+
+pub fn environment(environment: Environment) -> String {
+    match environment {
         Environment::SysMmc => "sysMMC".into(),
-        Environment::EmuMmc(id) => format!("emuMMC {id:08X}"),
-    };
+        Environment::EmuMmc(None) => "emuMMC".into(),
+        Environment::EmuMmc(Some(id)) => format!("emuMMC {id:04X}"),
+    }
+}
+
+fn describe(texts: &Texts, about: &About) -> String {
+    let (kind, environment) = (kind(texts, about.kind, about.user), environment(about.environment));
     let title = texts.with("title_id", &format!("{:016X}", about.title));
     format!("{title}\n{kind} · {} · {environment} · {}", about.console, size(about.len))
 }
@@ -154,8 +166,7 @@ impl Backups {
         lock(&self.state).problem.take()
     }
 
-    /// Returns whether there was anything to show. Without backups there is not,
-    /// as consoles do not offer their saves yet.
+    /// Returns whether there was anything to show.
     pub fn show(&self, ui: &mut egui::Ui, texts: &Texts) -> bool {
         let mut state = lock(&self.state);
         if state.list.is_empty() && !state.is_chosen {
@@ -171,7 +182,7 @@ impl Backups {
             }
         });
         if state.list.iter().any(|b| b.about.is_some()) {
-            ui.label(texts.get("unverified"));
+            ui.label(texts.get("not_restorable"));
         }
         let State { list, checks, problem, .. } = &mut *state;
         for backup in list {

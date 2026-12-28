@@ -2,35 +2,48 @@
 
 use std::fmt::Write as _;
 
-use nxbridge_core::Digest;
 use nxbridge_core::tls::Fingerprint;
+use nxbridge_core::{Digest, Environment, SaveKind as Kind};
 use sha2::{Digest as _, Sha256};
 
 use crate::names::is_stored;
 
 const FIRST_LINE: &str = "NX Bridge backup 1";
 
-/// Which of a console's systems a save belongs to. They have separate saves,
-/// even of the same title and user.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Environment {
-    /// The one in the console's own memory.
-    SysMmc,
-    /// One on the SD card, with the id it has there.
-    EmuMmc(u32),
+const KINDS: [(&str, Kind); 5] = [
+    ("account", Kind::Account),
+    ("device", Kind::Device),
+    ("bcat", Kind::Bcat),
+    ("cache", Kind::Cache),
+    ("cache-on-sd", Kind::CacheOnSd),
+];
+
+pub fn kind_word(kind: Kind) -> &'static str {
+    KINDS.iter().find(|(_, k)| *k == kind).expect("all kinds are listed").0
 }
 
-/// Kinds of saves that can be backed up. There are none for those of the system.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
-    Account,
-    Device,
-    Bcat,
-    Cache,
+pub fn kind_of(word: &str) -> Option<Kind> {
+    KINDS.iter().find(|(w, _)| *w == word).map(|(_, kind)| *kind)
 }
 
-const KINDS: [(&str, Kind); 4] =
-    [("account", Kind::Account), ("device", Kind::Device), ("bcat", Kind::Bcat), ("cache", Kind::Cache)];
+pub fn environment_words(environment: Environment) -> String {
+    match environment {
+        Environment::SysMmc => "sysmmc".into(),
+        Environment::EmuMmc(None) => "emummc unknown".into(),
+        Environment::EmuMmc(Some(id)) => format!("emummc {id:08x}"),
+    }
+}
+
+pub fn environment_of(words: &str) -> Option<Environment> {
+    match words {
+        "sysmmc" => Some(Environment::SysMmc),
+        "emummc unknown" => Some(Environment::EmuMmc(None)),
+        other => {
+            let id = u32::from_str_radix(other.strip_prefix("emummc ")?, 16).ok()?;
+            Some(Environment::EmuMmc(Some(id)))
+        }
+    }
+}
 
 /// Tells a save apart from all others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,11 +151,8 @@ impl Manifest {
 
     pub fn write(&self) -> String {
         let save = &self.save;
-        let environment = match save.environment {
-            Environment::SysMmc => "sysmmc".into(),
-            Environment::EmuMmc(id) => format!("emummc {id:08x}"),
-        };
-        let (kind, _) = KINDS.iter().find(|(_, k)| *k == save.kind).expect("all kinds are listed");
+        let environment = environment_words(save.environment);
+        let kind = kind_word(save.kind);
         let revision = self.revision.map_or("unknown".into(), |r| format!("{r:016x}"));
         let mut text = format!(
             "{FIRST_LINE}\nconsole {}\nenvironment {environment}\ntitle {:016x}\nkind {kind}\n\
@@ -181,13 +191,9 @@ impl Manifest {
         }
         let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix(' ');
         let console = Fingerprint(from_hex(field("console")?)?);
-        let environment = match field("environment")? {
-            "sysmmc" => Environment::SysMmc,
-            other => Environment::EmuMmc(u32::from_str_radix(other.strip_prefix("emummc ")?, 16).ok()?),
-        };
+        let environment = environment_of(field("environment")?)?;
         let title = u64::from_str_radix(field("title")?, 16).ok()?;
-        let kind = field("kind")?;
-        let kind = KINDS.iter().find(|(word, _)| *word == kind)?.1;
+        let kind = kind_of(field("kind")?)?;
         let user = u128::from_str_radix(field("user")?, 16).ok()?;
         let index = field("index")?.parse().ok()?;
         let created = field("created")?.parse().ok()?;
@@ -230,7 +236,7 @@ mod tests {
     fn example() -> Manifest {
         let save = Save {
             console: Fingerprint([0xa5; 32]),
-            environment: Environment::EmuMmc(0x1234),
+            environment: Environment::EmuMmc(Some(0x1234)),
             title: 0x0100_0000_0001_0000,
             kind: Kind::Account,
             user: 7 << 100,
