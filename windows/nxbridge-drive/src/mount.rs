@@ -207,7 +207,8 @@ fn status_of(e: &RemoteError) -> NTSTATUS {
         RemoteError::Corrupt => STATUS_CRC_ERROR,
         RemoteError::Changed => STATUS_FILE_INVALID,
         RemoteError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
-        RemoteError::Failed(_) => STATUS_IO_DEVICE_ERROR,
+        // The last two cannot happen while only reading.
+        RemoteError::Failed(_) | RemoteError::AlreadyExists | RemoteError::NoSpace => STATUS_IO_DEVICE_ERROR,
     }
 }
 
