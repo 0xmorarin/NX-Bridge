@@ -3,8 +3,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nxbridge::{Instance, PORT, Settings, Timing, find_console, pair, remove_others, reset, unpair};
-use nxbridge_drive::{Drive, MountOptions};
+use nxbridge::{
+    Instance, PORT, Settings, Timing, find_console, mount_console, pair, remove_others, reset, unpair,
+};
 
 const USAGE: &str = "\
 usage:
@@ -87,10 +88,10 @@ fn connect(address: &str, letter: Option<&str>) -> Result<(), Box<dyn Error>> {
     let _instance = Instance::acquire()?.ok_or("NX Bridge is running already, quit it first")?;
     let settings = Settings::open()?;
     let addr = SocketAddr::new(ip, PORT);
-    let client = find_console(&settings, addr, Timing::default().timeout)?;
-    settings.set_address(addr)?;
-    let drive = Drive::mount(client, MountOptions { letter, ..Default::default() })?;
-    println!("The SD card is at {}. Press Enter to disconnect.", drive.mount_point());
+    let (console, client) = find_console(&settings, addr, Timing::default().timeout)?;
+    settings.set_address(console, addr)?;
+    let (_drive, place) = mount_console(&settings, console, client, letter)?;
+    println!("The SD card is at {place}. Press Enter to disconnect.");
     std::io::stdin().read_line(&mut String::new())?;
     Ok(())
 }

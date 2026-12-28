@@ -14,5 +14,7 @@ pub use autostart::Autostart;
 pub use discovery::{ask, search};
 pub use instance::Instance;
 pub use pairing::{PairError, pair, remove_others, reset, unpair};
-pub use session::{ConnectError, PORT, Shared, Status, Timing, find_console, keep_connected};
+pub use session::{
+    ConnectError, Overview, PORT, Shared, Status, Timing, find_console, keep_connected, mount_console,
+};
 pub use settings::Settings;

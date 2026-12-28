@@ -3,16 +3,19 @@
 use std::fs;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use console_sim::{Console, Pairing};
-use nxbridge::{Settings, Status, Timing, ask, keep_connected, pair};
+use nxbridge::{Overview, Settings, Status, Timing, ask, keep_connected, mount_console, pair, unpair};
 use nxbridge_core::Remote;
-use nxbridge_drive::{Drive, MountError, MountOptions};
+use nxbridge_core::tls::Fingerprint;
+use nxbridge_drive::MountError;
 use tempfile::TempDir;
 
 const TIMING: Timing = Timing {
@@ -78,6 +81,7 @@ struct Fixture {
     _turn: MutexGuard<'static, ()>,
     _dirs: (TempDir, TempDir),
     settings: Arc<Settings>,
+    id: Fingerprint,
     cable: Cable,
 }
 
@@ -87,15 +91,81 @@ fn paired() -> Fixture {
     fs::create_dir(sd.path().join("atmosphere")).unwrap();
     fs::write(sd.path().join("hello.txt"), b"hello").unwrap();
     let settings = Settings::open_in(home.path().into()).unwrap();
-    pair(&settings, sd.path()).unwrap();
-    let dir = sd.path().join("nxbridge");
+    let id = pair(&settings, sd.path()).unwrap();
+    let cable = Cable::new(start_console(sd.path()));
+    Fixture { _turn: turn, _dirs: (sd, home), settings: Arc::new(settings), id, cable }
+}
+
+/// Starts the console with this SD card.
+fn start_console(sd: &Path) -> SocketAddr {
+    let dir = sd.join("nxbridge");
     let pairing = Pairing {
         cert: fs::read(dir.join("console.crt")).unwrap(),
         key: fs::read(dir.join("console.key")).unwrap(),
         peers: fs::read(dir.join("paired.bin")).unwrap().as_chunks().0.to_vec(),
     };
-    let console = Console::start_paired(sd.path(), 1, pairing).unwrap();
-    Fixture { _turn: turn, _dirs: (sd, home), settings: Arc::new(settings), cable: Cable::new(console.addr) }
+    Console::start_paired(sd, 1, pairing).unwrap().addr
+}
+
+/// A console in a process of its own.
+struct OtherConsole {
+    process: Child,
+    sd: TempDir,
+}
+
+const OTHER_SD: &str = "TEST_CONSOLE_SD";
+
+impl OtherConsole {
+    fn paired(settings: &Settings) -> (Self, Fingerprint, SocketAddr) {
+        let sd = TempDir::new().unwrap();
+        fs::create_dir(sd.path().join("atmosphere")).unwrap();
+        fs::write(sd.path().join("hello.txt"), b"hello, too").unwrap();
+        let id = pair(settings, sd.path()).unwrap();
+        let process = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "run_the_other_console"])
+            .env(OTHER_SD, sd.path())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let other = Self { process, sd };
+        let start = Instant::now();
+        loop {
+            let text = fs::read_to_string(other.sd.path().join("address")).unwrap_or_default();
+            if let Ok(addr) = text.parse() {
+                return (other, id, addr);
+            }
+            assert!(start.elapsed() < PATIENCE);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for OtherConsole {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+#[ignore = "only a helper of other tests"]
+fn run_the_other_console() {
+    let Some(sd) = std::env::var_os(OTHER_SD).map(PathBuf::from) else { return };
+    let addr = start_console(&sd);
+    // Renamed, so that it is never read half written.
+    fs::write(sd.join("address.new"), addr.to_string()).unwrap();
+    fs::rename(sd.join("address.new"), sd.join("address")).unwrap();
+    // Normally it is ended long before that.
+    thread::sleep(PATIENCE * 3);
+}
+
+/// The status of the only console, or why there is none.
+fn only(overview: &Overview) -> Status {
+    match &overview.consoles[..] {
+        [] => Status::Waiting(overview.problem.clone()),
+        [(_, status)] => status.clone(),
+        _ => panic!("several consoles"),
+    }
 }
 
 /// Says when it is dropped, like a drive that is removed.
@@ -107,8 +177,14 @@ impl Drop for FakeDrive {
     }
 }
 
+/// The next status, except that nothing is known yet.
 fn next(statuses: &Receiver<Status>) -> Status {
-    statuses.recv_timeout(PATIENCE).unwrap()
+    loop {
+        let status = statuses.recv_timeout(PATIENCE).unwrap();
+        if status != Status::Waiting(String::new()) {
+            return status;
+        }
+    }
 }
 
 fn is_waiting(status: Status, reason: &str) -> bool {
@@ -123,15 +199,15 @@ fn the_drive_follows_the_console() {
     let (events, drives) = channel();
     let settings = f.settings.clone();
     let worker = thread::spawn(move || {
-        let mount = |mut client: nxbridge::Shared<_>| {
+        let mount = |_, mut client: nxbridge::Shared<_>| {
             assert_eq!(client.stat("/hello.txt").unwrap().len, 5);
             Ok((FakeDrive(events.clone()), "X:".to_string()))
         };
-        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |o| report.send(only(o)).unwrap());
     });
 
     assert!(is_waiting(next(&statuses), "no console was found"));
-    f.settings.set_address(f.cable.addr).unwrap();
+    f.settings.set_address(f.id, f.cable.addr).unwrap();
     assert_eq!(next(&statuses), Status::Connected("X:".into()));
     // It stays while nothing happens.
     thread::sleep(TIMING.check * 5);
@@ -151,14 +227,14 @@ fn the_drive_follows_the_console() {
 #[test]
 fn a_short_interruption_keeps_the_drive() {
     let f = paired();
-    f.settings.set_address(f.cable.addr).unwrap();
+    f.settings.set_address(f.id, f.cable.addr).unwrap();
     let (stop, stopped) = channel();
     let (report, statuses) = channel();
     let (events, drives) = channel();
     let settings = f.settings.clone();
     let worker = thread::spawn(move || {
-        let mount = |_| Ok((FakeDrive(events.clone()), "X:".to_string()));
-        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
+        let mount = |_, _| Ok((FakeDrive(events.clone()), "X:".to_string()));
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |o| report.send(only(o)).unwrap());
     });
     assert_eq!(next(&statuses), Status::Connected("X:".into()));
     for _ in 0..3 {
@@ -181,20 +257,93 @@ fn a_console_that_moved_is_found() {
     let impostor = TcpListener::bind("127.0.0.1:0").unwrap();
     let places = vec![impostor.local_addr().unwrap(), f.cable.addr];
     thread::spawn(move || impostor.incoming().for_each(drop));
-    f.settings.set_address(nobody).unwrap();
+    f.settings.set_address(f.id, nobody).unwrap();
 
     let (stop, stopped) = channel();
     let (report, statuses) = channel();
     let settings = f.settings.clone();
     let worker = thread::spawn(move || {
-        let mount = |_| Ok(((), "X:".to_string()));
+        let mount = |_, _| Ok(((), "X:".to_string()));
         let search = || places.clone();
-        keep_connected(&settings, &TIMING, &stopped, search, mount, |s| report.send(s.clone()).unwrap());
+        keep_connected(&settings, &TIMING, &stopped, search, mount, |o| report.send(only(o)).unwrap());
     });
     assert_eq!(next(&statuses), Status::Connected("X:".into()));
-    assert_eq!(f.settings.address().unwrap(), Some(f.cable.addr));
+    assert_eq!(f.settings.address(f.id).unwrap(), Some(f.cable.addr));
     drop(stop);
     worker.join().unwrap();
+}
+
+/// Waits until both consoles have these statuses.
+fn wait_for(overviews: &Receiver<Overview>, expected: [(Fingerprint, &str); 2]) {
+    let is_expected = |o: &Overview| {
+        expected.iter().all(|(id, place)| {
+            o.consoles.iter().any(|(c, status)| {
+                c == id
+                    && match status {
+                        Status::Connected(p) => p == place,
+                        Status::Waiting(why) => place.is_empty() && !why.is_empty(),
+                    }
+            })
+        })
+    };
+    let start = Instant::now();
+    while !is_expected(&overviews.recv_timeout(PATIENCE).unwrap()) {
+        assert!(start.elapsed() < PATIENCE);
+    }
+}
+
+#[test]
+fn several_consoles_have_drives_at_the_same_time() {
+    let f = paired();
+    let (other, other_id, other_addr) = OtherConsole::paired(&f.settings);
+    let places = [other_addr, f.cable.addr];
+    let (stop, stopped) = channel();
+    let (report, overviews) = channel();
+    let (settings, id) = (f.settings.clone(), f.id);
+    let worker = thread::spawn(move || {
+        // Each drive has to show the console that it is said to be of.
+        let mount = |console, mut client: nxbridge::Shared<_>| {
+            let (len, place) = if console == id { (5, "N:") } else { (10, "X:") };
+            assert_eq!(client.stat("/hello.txt").unwrap().len, len);
+            Ok(((), place.to_string()))
+        };
+        let search = || places.to_vec();
+        keep_connected(&settings, &TIMING, &stopped, search, mount, |o| report.send(o.clone()).unwrap());
+    });
+    wait_for(&overviews, [(f.id, "N:"), (other_id, "X:")]);
+    assert_eq!(f.settings.address(f.id).unwrap(), Some(f.cable.addr));
+    assert_eq!(f.settings.address(other_id).unwrap(), Some(other_addr));
+
+    // One that goes away does not disturb the other.
+    f.cable.pull();
+    wait_for(&overviews, [(f.id, ""), (other_id, "X:")]);
+    f.cable.plug_in();
+    wait_for(&overviews, [(f.id, "N:"), (other_id, "X:")]);
+
+    // One that is no longer paired disappears.
+    unpair(&f.settings, other.sd.path()).unwrap();
+    let start = Instant::now();
+    while overviews.recv_timeout(PATIENCE).unwrap().consoles.len() != 1 {
+        assert!(start.elapsed() < PATIENCE);
+    }
+    drop(stop);
+    worker.join().unwrap();
+}
+
+#[test]
+fn notes_are_kept_for_each_console() {
+    let home = TempDir::new().unwrap();
+    let settings = Settings::open_in(home.path().into()).unwrap();
+    let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
+    settings.add_console(a).unwrap();
+    settings.add_console(b).unwrap();
+    settings.set_letter(a, 'N').unwrap();
+    settings.set_letter(b, 'X').unwrap();
+    assert_eq!(settings.letter(a).unwrap(), Some('N'));
+    settings.remove_console(a).unwrap();
+    assert_eq!(settings.letter(a).unwrap(), None);
+    assert_eq!(settings.letter(b).unwrap(), Some('X'));
+    assert_eq!(settings.consoles().unwrap(), [b]);
 }
 
 #[test]
@@ -224,8 +373,8 @@ fn problems_are_reported_once() {
     let (stop, stopped) = channel::<()>();
     let (report, statuses) = channel();
     let worker = thread::spawn(move || {
-        let mount = |_| -> Result<((), String), MountError> { unreachable!() };
-        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
+        let mount = |_, _| -> Result<((), String), MountError> { unreachable!() };
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |o| report.send(only(o)).unwrap());
     });
     assert!(is_waiting(next(&statuses), "no console is paired"));
     thread::sleep(TIMING.retry * 5);
@@ -238,17 +387,13 @@ fn problems_are_reported_once() {
 #[ignore = "needs WinFsp"]
 fn a_real_drive_comes_and_goes() {
     let f = paired();
-    f.settings.set_address(f.cable.addr).unwrap();
+    f.settings.set_address(f.id, f.cable.addr).unwrap();
     let (stop, stopped) = channel();
     let (report, statuses) = channel();
     let settings = f.settings.clone();
     let worker = thread::spawn(move || {
-        let mount = |client| {
-            let drive = Drive::mount(client, MountOptions::default())?;
-            let place = drive.mount_point();
-            Ok((drive, place))
-        };
-        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
+        let mount = |id, client| mount_console(&settings, id, client, None);
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |o| report.send(only(o)).unwrap());
     });
     for _ in 0..2 {
         let Status::Connected(place) = next(&statuses) else { panic!("not connected") };
