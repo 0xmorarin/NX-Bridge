@@ -3,8 +3,9 @@
 //! The number of its last change tells whether there is a backup of a save as it
 //! is now, and that backup must be undamaged. For a system on the SD card, which
 //! can be another one than last time, the number only counts after the save was
-//! compared with the backup once since the console was started. A save whose title is running cannot be read. It is looked at more
-//! often from then on, so that it is backed up soon after the title has ended.
+//! compared with the backup once since the console was started. A save whose title
+//! is running cannot be read. It is looked at more often from then on, so that it
+//! is backed up soon after the title has ended.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -16,7 +17,7 @@ use nxbridge_core::tls::Fingerprint;
 use nxbridge_core::{RemoteError, SaveId, Saves, System};
 
 use crate::backups::{Connected, ask, lock};
-use crate::{BackupService, SaveProblem, Shared};
+use crate::{BackupService, Event, SaveProblem, Shared};
 
 /// Automatic backups that are kept of each save.
 pub const KEPT: usize = 20;
@@ -91,7 +92,13 @@ impl BackupService {
             match self.look_at(console, &mut connection, watch, is_full, pace.gap) {
                 // Tried again as soon as there is a connection.
                 Err(SaveProblem::Disconnected | SaveProblem::Cancelled) => continue,
-                Err(problem) => drop(lock(&self.failures).insert(console, problem)),
+                Err(problem) => {
+                    let before = lock(&self.failures).insert(console, problem.clone());
+                    // Not each time it is tried again.
+                    if before.as_ref() != Some(&problem) {
+                        self.remember(console, Event::Failed { save: None, why: problem });
+                    }
+                }
                 // The others may still have a problem.
                 Ok(()) if is_full => drop(lock(&self.failures).remove(&console)),
                 Ok(()) => {}
@@ -185,6 +192,7 @@ impl BackupService {
         let options = Options { is_automatic: true, ..Options::default() };
         let made = self.back_up(console, client, id, options, |_, _| is_wanted())?;
         if environment == Environment::SysMmc {
+            self.remember(console, Event::BackedUp { save: id, is_automatic: true });
             folders.thin(&save, KEPT, &made)?;
             return Ok(());
         }
@@ -194,6 +202,8 @@ impl BackupService {
         };
         if folders.find_sound(&new.save, is_again)?.is_some() {
             folders.delete(&made)?;
+        } else {
+            self.remember(console, Event::BackedUp { save: id, is_automatic: true });
         }
         if new.revision == Some(revision) {
             compared.insert(id, (run, revision));

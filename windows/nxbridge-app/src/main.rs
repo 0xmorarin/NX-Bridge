@@ -1,6 +1,7 @@
 //! The window for pairing consoles, naming them and seeing their state.
 #![windows_subsystem = "windows"]
 
+mod activity;
 mod backups;
 mod folder_dialog;
 mod fonts;
@@ -44,6 +45,7 @@ struct Outside {
     is_autostart: bool,
     /// Only of consoles with which something is transferred.
     speeds: Vec<(Fingerprint, Traffic)>,
+    recent: activity::Recent,
 }
 
 #[derive(Default)]
@@ -105,7 +107,14 @@ fn look_outside(settings: &Settings) -> Outside {
     }
     overview.consoles.sort_by_key(|(c, _)| c.0);
     let is_autostart = autostart().and_then(|a| a.is_enabled()).unwrap_or(false);
-    Outside { is_running, overview, cards: cards(), is_autostart, speeds: Vec::new() }
+    Outside {
+        is_running,
+        overview,
+        cards: cards(),
+        is_autostart,
+        speeds: Vec::new(),
+        recent: activity::recent(settings),
+    }
 }
 
 /// What was last known of each console, to find out how fast it transfers.
@@ -186,6 +195,7 @@ impl App {
     fn update_fonts(&mut self, context: &egui::Context) {
         let mut text: String = self.names.values().map(String::as_str).collect();
         text += &self.backups.names();
+        text += &activity::names(&self.texts, &lock(&self.shared).outside.recent);
         #[cfg(feature = "writing")]
         {
             text += &self.trash.names();
@@ -403,6 +413,7 @@ impl eframe::App for App {
                 if self.backups.show(ui, &self.texts, self.saves.are_offered()) {
                     ui.add_space(16.0);
                 }
+                activity::show(ui, &self.texts, &outside.recent);
                 ui.separator();
                 self.show_settings(ui, &outside);
                 ui.add_space(16.0);

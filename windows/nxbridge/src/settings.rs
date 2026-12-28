@@ -7,7 +7,7 @@ use std::str::FromStr;
 use nxbridge_core::tls::{Fingerprint, Identity};
 
 use crate::protect::{protect, unprotect};
-use crate::{Overview, files, status_file};
+use crate::{Activity, Overview, activity, files, status_file};
 
 /// Most that the name of a drive can hold, in UTF-16 units.
 const NAME_LEN: usize = 32;
@@ -157,6 +157,16 @@ impl Settings {
         Ok(status_file::read(&String::from_utf8_lossy(&data)))
     }
 
+    /// Remembers what has happened, so that the user can look it up.
+    pub fn add_activity(&self, new: &[Activity]) -> io::Result<()> {
+        activity::add(&self.dir.join("activity"), new)
+    }
+
+    /// What has happened lately, the oldest first.
+    pub fn activity(&self) -> io::Result<Vec<Activity>> {
+        activity::read(&self.dir.join("activity"))
+    }
+
     /// Remembers a paired console.
     pub fn add_console(&self, console: Fingerprint) -> io::Result<()> {
         files::write(&self.dir.join("consoles").join(format!("{console:?}")), &console.0)
@@ -206,6 +216,7 @@ mod tests {
         settings.set_language(Some("en")).unwrap();
         settings.set_backup_folder("C:\\x").unwrap();
         settings.set_overview(&Overview::default()).unwrap();
+        settings.add_activity(&[Activity::now(console, crate::Event::Connected)]).unwrap();
 
         let installer = include_str!("../../installer/nx-bridge.iss");
         let known = |name: &str| -> Vec<&str> {

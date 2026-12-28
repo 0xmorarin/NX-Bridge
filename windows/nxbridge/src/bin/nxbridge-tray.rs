@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use nxbridge::mount_console;
 use nxbridge::{
     Autostart, BackupService, Instance, Overview, Pace, Problem, Settings, Shared, Status, Texts, Timing,
-    keep_connected, search,
+    changes, keep_connected, search,
 };
 #[cfg(feature = "writing")]
 use nxbridge::{UnsavedFiles, mount_writable};
@@ -328,7 +328,8 @@ fn main() {
         keep_connected(&settings, &Timing::default(), &stopped, search, mount, |overview| {
             // Without it, only the window with the consoles is not up to date.
             let _ = settings.set_overview(overview);
-            STATE.lock().unwrap().overview = overview.clone();
+            let before = std::mem::replace(&mut STATE.lock().unwrap().overview, overview.clone());
+            let _ = settings.add_activity(&changes(&before, overview));
             unsafe { PostMessageW(target as HWND, WM_STATUS, 0, 0) };
         });
     });

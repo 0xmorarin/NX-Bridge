@@ -30,7 +30,7 @@ use nxbridge_core::{Connect, RemoteError, SaveId, SaveInfo, Saves, retrying};
 
 use crate::pipe::{self, Listener};
 use crate::status_file::fingerprint_of;
-use crate::{Settings, Shared, Traffic};
+use crate::{Activity, Event, Settings, Shared, Traffic};
 
 const NAME: &str = "NX Bridge backups";
 /// Longer than any line, which bounds the memory used.
@@ -84,7 +84,7 @@ const WORDS: [(&str, SaveProblem); 14] = [
 ];
 
 impl SaveProblem {
-    fn words(&self) -> String {
+    pub(crate) fn words(&self) -> String {
         match (WORDS.iter().find(|(_, p)| p == self), self) {
             (Some((word, _)), _) => (*word).into(),
             (None, Self::Other(why)) => format!("other {}", why.replace(['\r', '\n'], " ")),
@@ -92,7 +92,7 @@ impl SaveProblem {
         }
     }
 
-    fn of(words: &str) -> Self {
+    pub(crate) fn of(words: &str) -> Self {
         let known = WORDS.iter().find(|(word, _)| *word == words);
         known.map_or_else(
             || Self::Other(words.strip_prefix("other ").unwrap_or(words).into()),
@@ -140,7 +140,7 @@ impl From<io::Error> for SaveProblem {
 }
 
 /// Writes a save as words.
-struct Words<'a>(&'a SaveId);
+pub(crate) struct Words<'a>(pub &'a SaveId);
 
 impl fmt::Display for Words<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -150,7 +150,7 @@ impl fmt::Display for Words<'_> {
 }
 
 /// Reads what [`Words`] wrote, and leaves what follows.
-fn save_of<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<SaveId> {
+pub(crate) fn save_of<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<SaveId> {
     let title = u64::from_str_radix(words.next()?, 16).ok()?;
     let kind = kind_of(words.next()?)?;
     let user = u128::from_str_radix(words.next()?, 16).ok()?;
@@ -323,12 +323,23 @@ impl BackupService {
                     // Fails if the other program is gone.
                     writeln!(out, "progress {done} {total}").and_then(|()| out.flush()).is_ok()
                 };
-                let folder = self.back_up(console, &mut client, id, Options::default(), progress)?;
+                let result = self.back_up(console, &mut client, id, Options::default(), progress);
+                match &result {
+                    Ok(_) => self.remember(console, Event::BackedUp { save: id, is_automatic: false }),
+                    Err(SaveProblem::Cancelled) => {}
+                    Err(why) => self.remember(console, Event::Failed { save: Some(id), why: why.clone() }),
+                }
+                let folder = result?;
                 writeln!(out, "done {}", folder.display())?;
             }
             _ => return Err(nonsense()),
         }
         Ok(())
+    }
+
+    /// A backup is as good without it.
+    pub(crate) fn remember(&self, console: Fingerprint, event: Event) {
+        let _ = self.settings.add_activity(&[Activity::now(console, event)]);
     }
 
     pub(crate) fn back_up(

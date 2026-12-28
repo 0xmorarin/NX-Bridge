@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use console_sim::{Console, Pairing, SimSave, SimSaves};
 use nxbridge::{
-    BackupClient, BackupService, KEPT, Pace, SaveProblem, Settings, Shared, Timing, Traffic, keep_connected,
-    pair,
+    BackupClient, BackupService, Event, KEPT, Pace, SaveProblem, Settings, Shared, Timing, Traffic,
+    keep_connected, pair,
 };
 use nxbridge_backup::{Environment, Folders, Kind, check};
 use nxbridge_core::tls::Fingerprint;
@@ -110,6 +110,10 @@ impl Setup {
         assert_eq!(folders.list().unwrap().len(), count);
     }
 
+    fn events(&self) -> Vec<Event> {
+        self.settings.activity().unwrap().into_iter().map(|a| a.event).collect()
+    }
+
     fn backups(&self) -> Vec<PathBuf> {
         let root = self.dir.path().join("backups");
         let left = fs::read_dir(root.join(".incomplete"));
@@ -138,6 +142,7 @@ fn another_program_gets_a_backup() {
         let folder = folder.unwrap();
         assert!(!told.is_empty() && told.is_sorted(), "{told:?}");
         assert_eq!(setup.backups(), std::slice::from_ref(&folder));
+        assert_eq!(setup.events(), [Event::BackedUp { save: SAVE, is_automatic: false }]);
         let manifest = check(&folder).unwrap();
         assert_eq!((manifest.save.console, manifest.save.title), (setup.id, GAME));
         // The drive uses the same connection.
@@ -165,6 +170,14 @@ fn the_reason_of_a_failure_is_told() {
         setup.saves.lock().unwrap().on_call = Some(Box::new(|_, saves| saves.saves[0].revision += 1));
         assert_eq!(back_up(&SAVE), Err(SaveProblem::KeepsChanging));
         assert!(setup.backups().is_empty());
+        let failed = |save, why| Event::Failed { save: Some(save), why };
+        let other = SaveId { user: 8, ..SAVE };
+        let all = [
+            failed(SAVE, SaveProblem::Running),
+            failed(other, SaveProblem::NotFound),
+            failed(SAVE, SaveProblem::KeepsChanging),
+        ];
+        assert_eq!(setup.events(), all);
     });
 }
 
@@ -179,6 +192,7 @@ fn leaving_cancels_the_backup() {
         client.saves(setup.id).unwrap();
         assert!(setup.backups().is_empty());
         assert!(setup.saves.lock().unwrap().open.is_none());
+        assert_eq!(setup.events(), [], "the user knows");
         setup.saves.lock().unwrap().on_call = None;
         client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
         assert_eq!(setup.backups().len(), 1);
@@ -231,6 +245,9 @@ fn changed_saves_are_backed_up_automatically() {
         setup.wait_for_backups(4);
         let made = setup.backups().iter().map(|b| check(b).unwrap().is_automatic).collect::<Vec<_>>();
         assert_eq!(made.iter().filter(|a| **a).count(), 3);
+        // Waiting for the title to end is no failure.
+        let event = |is_automatic| Event::BackedUp { save: SAVE, is_automatic };
+        assert_eq!(setup.events(), [true, true, true, false].map(event));
     });
 }
 
@@ -335,6 +352,8 @@ fn systems_on_the_sd_card_are_compared_after_each_start() {
         }
         setup.wait_for_backups(2 + KEPT);
         assert_eq!(client.automatic(setup.id), Ok(()));
+        // Those that turned out to be needless do not count.
+        assert_eq!(setup.events().len(), 2 + KEPT);
     });
 }
 
@@ -363,6 +382,10 @@ fn failures_of_automatic_backups_are_told() {
             assert!(start.elapsed() < Duration::from_secs(20));
             thread::sleep(Duration::from_millis(5));
         }
+        // It is tried again and again, but told once.
+        thread::sleep(5 * PACE.all);
+        let events = setup.events();
+        assert!(matches!(events[..], [Event::Failed { save: None, .. }]), "{events:?}");
         fs::remove_file(&folder).unwrap();
         setup.wait_for_backups(1);
         assert_eq!(client.automatic(setup.id), Ok(()));
