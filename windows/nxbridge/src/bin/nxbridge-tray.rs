@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::w;
+use windows_sys::core::{PCWSTR, w};
 
 const MANAGER: &str = "nxbridge-app.exe";
 const WM_ICON: u32 = WM_APP;
@@ -70,6 +70,16 @@ fn show_error(text: &str) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), w!("NX Bridge"), MB_ICONERROR) };
 }
 
+/// The icon of this program, in the size of the notification area.
+fn icon() -> HICON {
+    unsafe {
+        let (width, height) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+        // The first and only one of the program. Windows keeps it, so that
+        // asking again takes no more memory.
+        LoadImageW(GetModuleHandleW(null()), 1 as PCWSTR, IMAGE_ICON, width, height, LR_SHARED)
+    }
+}
+
 fn update_icon(window: HWND, action: u32) {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -77,7 +87,7 @@ fn update_icon(window: HWND, action: u32) {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_ICON,
-        hIcon: unsafe { LoadIconW(null_mut(), IDI_APPLICATION) },
+        hIcon: icon(),
         ..Default::default()
     };
     let texts = texts();

@@ -32,3 +32,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 console-sim = { path = "../console-sim" }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

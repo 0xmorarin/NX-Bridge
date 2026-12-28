@@ -337,8 +337,10 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../icon/nx-bridge.png"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon.expect("it is a proper image"))
             .with_inner_size([620.0, 520.0])
             .with_min_inner_size([420.0, 320.0]),
         ..Default::default()
