@@ -60,12 +60,12 @@ struct Platform {
     dir_open: unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult,
     dir_next: unsafe extern "C" fn(&mut Host, *mut u8, &mut bool) -> FsResult,
     dir_close: unsafe extern "C" fn(&mut Host),
-    temp_create: unsafe extern "C" fn(&mut Host, u64) -> FsResult,
-    temp_write: unsafe extern "C" fn(&mut Host, u64, *const u8, usize) -> FsResult,
-    temp_flush: unsafe extern "C" fn(&mut Host) -> FsResult,
-    temp_read: unsafe extern "C" fn(&mut Host, u64, *mut u8, usize) -> FsResult,
-    temp_commit: unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult,
-    temp_discard: unsafe extern "C" fn(&mut Host),
+    temp_create: Option<unsafe extern "C" fn(&mut Host, u64) -> FsResult>,
+    temp_write: Option<unsafe extern "C" fn(&mut Host, u64, *const u8, usize) -> FsResult>,
+    temp_flush: Option<unsafe extern "C" fn(&mut Host) -> FsResult>,
+    temp_read: Option<unsafe extern "C" fn(&mut Host, u64, *mut u8, usize) -> FsResult>,
+    temp_commit: Option<unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult>,
+    temp_discard: Option<unsafe extern "C" fn(&mut Host)>,
     hash_begin: unsafe extern "C" fn(&mut Host),
     hash_update: unsafe extern "C" fn(&mut Host, *const u8, usize),
     hash_end: unsafe extern "C" fn(&mut Host, &mut [u8; 32]),
@@ -331,26 +331,31 @@ pub struct Console {
 impl Console {
     /// Accepts anyone, without encryption.
     pub fn start(root: &Path, first_id: u64) -> io::Result<Self> {
-        Self::run(root, first_id, None)
+        Self::run(root, first_id, None, true)
+    }
+
+    /// Like `start`, but stores nothing.
+    pub fn start_read_only(root: &Path) -> io::Result<Self> {
+        Self::run(root, 1, None, false)
     }
 
     /// Accepts only paired computers.
     pub fn start_paired(root: &Path, first_id: u64, pairing: Pairing) -> io::Result<Self> {
-        Self::run(root, first_id, Some(pairing))
+        Self::run(root, first_id, Some(pairing), true)
     }
 
-    fn run(root: &Path, first_id: u64, pairing: Option<Pairing>) -> io::Result<Self> {
+    fn run(root: &Path, first_id: u64, pairing: Option<Pairing>, writable: bool) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let knobs = Arc::new(Knobs { free: AtomicU64::new(32 << 30), decay: AtomicBool::new(false) });
         let host =
             Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };
-        thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref()));
+        thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref(), writable));
         Ok(Self { addr, knobs })
     }
 }
 
-fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<&Pairing>) {
+fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<&Pairing>, writable: bool) {
     let platform = Platform {
         ctx: &raw mut host,
         stat,
@@ -359,12 +364,12 @@ fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<
         dir_open,
         dir_next,
         dir_close,
-        temp_create,
-        temp_write,
-        temp_flush,
-        temp_read,
-        temp_commit,
-        temp_discard,
+        temp_create: writable.then_some(temp_create),
+        temp_write: writable.then_some(temp_write),
+        temp_flush: writable.then_some(temp_flush),
+        temp_read: writable.then_some(temp_read),
+        temp_commit: writable.then_some(temp_commit),
+        temp_discard: writable.then_some(temp_discard),
         hash_begin,
         hash_update,
         hash_end,

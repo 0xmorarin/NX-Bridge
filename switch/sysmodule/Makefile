@@ -39,9 +39,13 @@ include $(DEVKITPRO)/libnx/switch_rules
 #---------------------------------------------------------------------------------
 TARGET		:=	nx-bridge
 BUILD		:=	build
-SOURCES		:=	source
+MBEDTLS		:=	../mbedtls/mbedtls-4.1.2
+MBEDCRYPTO	:=	$(MBEDTLS)/tf-psa-crypto
+SOURCES		:=	source ../common/source ../tls $(MBEDTLS)/library \
+			$(addprefix $(MBEDCRYPTO)/,core dispatch extras platform utilities drivers/builtin/src)
 DATA		:=	data
-INCLUDES	:=	include
+INCLUDES	:=	../common/include ../tls ../mbedtls $(MBEDTLS)/include $(MBEDTLS)/library $(MBEDCRYPTO)/include \
+			$(addprefix $(MBEDCRYPTO)/,core dispatch extras platform utilities drivers/builtin/include drivers/builtin/src)
 #ROMFS	:=	romfs
 
 #---------------------------------------------------------------------------------
@@ -52,12 +56,13 @@ ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS	:=	-g -Wall -Wextra -Werror -O2 -ffunction-sections \
 			$(ARCH) $(DEFINES)
 
-CFLAGS	+=	$(INCLUDE) -D__SWITCH__
+CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -fdata-sections \
+			-DMBEDTLS_CONFIG_FILE='"nxb_tls_config.h"' -DTF_PSA_CRYPTO_CONFIG_FILE='"nxb_crypto_config.h"'
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
 LIBS	:= -lnx
 

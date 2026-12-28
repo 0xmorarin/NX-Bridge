@@ -299,6 +299,24 @@ fn incomplete_or_damaged_files_never_appear() {
 }
 
 #[test]
+fn a_read_only_console_stores_nothing() {
+    let sd = TempDir::new().unwrap();
+    fs::create_dir(sd.path().join("nxbridge")).unwrap();
+    fs::write(sd.path().join("nxbridge/incoming.tmp"), b"not ours to delete").unwrap();
+    let console = Console::start_read_only(sd.path()).unwrap();
+    let mut c = Client::new(Cutting { addr: console.addr, budgets: vec![usize::MAX], next: 0 });
+    c.reconnect().unwrap();
+    assert!(matches!(c.begin("/new", 1, 0), Err(RemoteError::Failed(why)) if why.contains("turned off")));
+    for id in [0, 1] {
+        assert_eq!(c.append(id, 0, b"x"), Err(RemoteError::NotFound));
+        assert_eq!(c.commit(id), Err(RemoteError::NotFound));
+        c.abort(id).unwrap();
+    }
+    assert_eq!(names(&mut c, "/"), HashSet::new());
+    assert!(sd.path().join("nxbridge/incoming.tmp").exists());
+}
+
+#[test]
 fn a_restart_cleans_up() {
     let sd = TempDir::new().unwrap();
     let temp = sd.path().join("nxbridge/incoming.tmp");

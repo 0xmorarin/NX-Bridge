@@ -1,0 +1,191 @@
+#include "sd.h"
+
+#include <string.h>
+
+#define DIR_BATCH 4
+
+static FsFileSystem g_sd;
+static bool g_sd_open;
+
+static FsDir g_dir;
+static FsDirectoryEntry g_entries[DIR_BATCH];
+static s64 g_entry_count;
+static s64 g_entry_next;
+
+static Sha256Context g_hash;
+
+FsFileSystem *sd_get(void)
+{
+    if (!g_sd_open)
+        g_sd_open = R_SUCCEEDED(fsOpenSdCardFileSystem(&g_sd));
+    return g_sd_open ? &g_sd : NULL;
+}
+
+static NxbFsResult to_result(Result rc)
+{
+    if (R_SUCCEEDED(rc))
+        return NxbFs_Ok;
+    // 2002-0001: the path does not exist.
+    if (R_MODULE(rc) == 2 && R_DESCRIPTION(rc) == 1)
+        return NxbFs_NotFound;
+    return NxbFs_Failed;
+}
+
+// Reads up to len bytes at offset, fewer only at the end of the file.
+static Result read_at(const char *path, u64 offset, void *buf, size_t len, size_t *got)
+{
+    FsFile file;
+    s64 size = 0;
+    u64 done = 0;
+
+    *got = 0;
+    Result rc = fsFsOpenFile(&g_sd, path, FsOpenMode_Read, &file);
+    if (R_FAILED(rc))
+        return rc;
+    rc = fsFileGetSize(&file, &size);
+    // Reading past the end is an error to the system.
+    if (R_SUCCEEDED(rc) && offset < (u64)size)
+        rc = fsFileRead(&file, (s64)offset, buf, len, FsReadOption_None, &done);
+    fsFileClose(&file);
+    if (R_SUCCEEDED(rc))
+        *got = done;
+    return rc;
+}
+
+size_t sd_load(const char *path, void *buf, size_t size)
+{
+    size_t got = 0;
+    u8 extra;
+    size_t more = 0;
+
+    if (sd_get() == NULL || R_FAILED(read_at(path, 0, buf, size, &got)))
+        return 0;
+    if (got == size && (R_FAILED(read_at(path, size, &extra, 1, &more)) || more != 0))
+        return 0;
+    return got;
+}
+
+static NxbFsResult sd_stat(void *ctx, const char *path, NxbFileInfo *out)
+{
+    (void)ctx;
+    FsDirEntryType type;
+    FsFile file;
+    FsTimeStampRaw time = {0};
+    s64 size = 0;
+
+    if (sd_get() == NULL)
+        return NxbFs_Failed;
+    Result rc = fsFsGetEntryType(&g_sd, path, &type);
+    if (R_FAILED(rc))
+        return to_result(rc);
+    memset(out, 0, sizeof(*out));
+    out->is_dir = type == FsDirEntryType_Dir;
+    if (out->is_dir)
+        return NxbFs_Ok;
+
+    rc = fsFsOpenFile(&g_sd, path, FsOpenMode_Read, &file);
+    if (R_FAILED(rc))
+        return to_result(rc);
+    rc = fsFileGetSize(&file, &size);
+    fsFileClose(&file);
+    if (R_FAILED(rc))
+        return to_result(rc);
+    if (R_SUCCEEDED(fsFsGetFileTimeStampRaw(&g_sd, path, &time)) && time.is_valid)
+        out->modified = time.modified;
+    out->len = (u64)size;
+    // Any odd factor spreads the time so that the length cannot cancel it out.
+    out->version = out->modified * 0x9E3779B97F4A7C15UL + out->len;
+    return NxbFs_Ok;
+}
+
+static NxbFsResult sd_volume(void *ctx, uint64_t *total, uint64_t *free)
+{
+    (void)ctx;
+    s64 total_size = 0, free_size = 0;
+
+    if (sd_get() == NULL)
+        return NxbFs_Failed;
+    Result rc = fsFsGetTotalSpace(&g_sd, "/", &total_size);
+    if (R_SUCCEEDED(rc))
+        rc = fsFsGetFreeSpace(&g_sd, "/", &free_size);
+    *total = (u64)total_size;
+    *free = (u64)free_size;
+    return to_result(rc);
+}
+
+static NxbFsResult sd_read(void *ctx, const char *path, uint64_t offset, void *buf, size_t len, size_t *got)
+{
+    (void)ctx;
+    return sd_get() == NULL ? NxbFs_Failed : to_result(read_at(path, offset, buf, len, got));
+}
+
+static NxbFsResult sd_dir_open(void *ctx, const char *path)
+{
+    (void)ctx;
+    if (sd_get() == NULL)
+        return NxbFs_Failed;
+    g_entry_count = g_entry_next = 0;
+    return to_result(fsFsOpenDirectory(
+        &g_sd, path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles | FsDirOpenMode_NoFileSize, &g_dir));
+}
+
+static NxbFsResult sd_dir_next(void *ctx, char name[NXB_NAME_MAX + 1], bool *is_dir)
+{
+    (void)ctx;
+    for (;;) {
+        if (g_entry_next == g_entry_count) {
+            g_entry_count = g_entry_next = 0;
+            Result rc = fsDirRead(&g_dir, &g_entry_count, DIR_BATCH, g_entries);
+            if (R_FAILED(rc))
+                return NxbFs_Failed;
+            if (g_entry_count == 0)
+                return NxbFs_NotFound;
+        }
+        const FsDirectoryEntry *e = &g_entries[g_entry_next++];
+        size_t len = strnlen(e->name, sizeof(e->name));
+        // Longer names than the file systems allow would be refused anyway.
+        if (len > NXB_NAME_MAX)
+            continue;
+        memcpy(name, e->name, len);
+        name[len] = '\0';
+        *is_dir = e->type == FsDirEntryType_Dir;
+        return NxbFs_Ok;
+    }
+}
+
+static void sd_dir_close(void *ctx)
+{
+    (void)ctx;
+    fsDirClose(&g_dir);
+}
+
+static void sd_hash_begin(void *ctx)
+{
+    (void)ctx;
+    sha256ContextCreate(&g_hash);
+}
+
+static void sd_hash_update(void *ctx, const void *data, size_t len)
+{
+    (void)ctx;
+    sha256ContextUpdate(&g_hash, data, len);
+}
+
+static void sd_hash_end(void *ctx, uint8_t out[NXB_DIGEST_LEN])
+{
+    (void)ctx;
+    sha256ContextGetHash(&g_hash, out);
+}
+
+// The functions for storing files are left out on purpose.
+const NxbPlatform SD_PLATFORM = {
+    .stat = sd_stat,
+    .volume = sd_volume,
+    .read = sd_read,
+    .dir_open = sd_dir_open,
+    .dir_next = sd_dir_next,
+    .dir_close = sd_dir_close,
+    .hash_begin = sd_hash_begin,
+    .hash_update = sd_hash_update,
+    .hash_end = sd_hash_end,
+};
