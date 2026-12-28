@@ -8,8 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use nxbridge_core::frame::{Frame, HEADER_LEN, Kind, MAGIC, MAX_PAYLOAD, VERSION, read_frame, write_frame};
-use nxbridge_core::{Client, Connect, DownloadError, Options, Remote, RemoteError, download};
+use nxbridge_core::frame::{
+    Frame, HEADER_LEN, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame,
+};
+use nxbridge_core::{
+    Client, Connect, DownloadError, Entry, MAX_ENTRIES, Meta, Options, Remote, RemoteError, download, list,
+};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
@@ -34,6 +38,36 @@ fn ok(body: &[u8]) -> Vec<u8> {
     [&0u16.to_le_bytes(), body].concat()
 }
 
+fn checked(data: &[u8]) -> Vec<u8> {
+    ok(&[&Sha256::digest(data)[..], data].concat())
+}
+
+fn entries(n: usize) -> Vec<Entry> {
+    (0..n)
+        .map(|i| Entry {
+            name: format!("項目 {i}"),
+            is_dir: i % 3 == 0,
+            meta: Meta { len: i as u64 * 1000, version: 5 },
+        })
+        .collect()
+}
+
+fn encode(e: &Entry) -> Vec<u8> {
+    let mut out = vec![e.is_dir as u8];
+    out.extend(e.meta.len.to_le_bytes());
+    out.extend(e.meta.version.to_le_bytes());
+    out.extend((e.name.len() as u16).to_le_bytes());
+    out.extend(e.name.as_bytes());
+    out
+}
+
+fn page(total: u32, entries: &[Entry]) -> Vec<u8> {
+    ok(&[total.to_le_bytes().to_vec(), entries.iter().flat_map(encode).collect()].concat())
+}
+
+/// Number of entries the stand-in console puts in one page.
+const PAGE: usize = 100;
+
 fn answer(req: &Frame, data: &[u8]) -> Vec<u8> {
     let exists = |path: &[u8]| path == b"/file.bin";
     let missing = 1u16.to_le_bytes().to_vec();
@@ -43,11 +77,15 @@ fn answer(req: &Frame, data: &[u8]) -> Vec<u8> {
         Kind::Stat if exists(&req.payload) => {
             ok(&[(data.len() as u64).to_le_bytes(), 7u64.to_le_bytes()].concat())
         }
-        Kind::Sha256 if exists(&req.payload) => ok(&Sha256::digest(data)),
+        Kind::List if &req.payload[4..] == b"/dir" => {
+            let first = u32::from_le_bytes(req.payload[..4].try_into().unwrap()) as usize;
+            let all = entries(1050);
+            page(all.len() as u32, &all[first..(first + PAGE).min(all.len())])
+        }
         Kind::Read if exists(&req.payload[12..]) => {
             let offset = u64::from_le_bytes(req.payload[..8].try_into().unwrap()) as usize;
             let want = u32::from_le_bytes(req.payload[8..12].try_into().unwrap()) as usize;
-            ok(&data[offset.min(data.len())..(offset + want).min(data.len())])
+            checked(&data[offset.min(data.len())..(offset + want).min(data.len())])
         }
         _ => missing,
     }
@@ -188,7 +226,7 @@ fn rejects_malformed_replies_and_drops_the_connection() {
 #[test]
 fn rejects_more_data_than_requested() {
     let mut client =
-        console(|n| if n == 0 { Act::Answer } else { Act::Raw(reply(2, Kind::Read, ok(&[0; 11]))) });
+        console(|n| if n == 0 { Act::Answer } else { Act::Raw(reply(2, Kind::Read, checked(&[0; 11]))) });
     client.reconnect().unwrap();
     assert!(matches!(client.read_at("/file.bin", 0, &mut [0; 10]), Err(RemoteError::Failed(_))));
 }
@@ -232,4 +270,88 @@ fn random_bytes_never_break_the_frame_reader() {
             assert!(f.payload.len() <= bytes.len() - HEADER_LEN && f.payload.len() <= MAX_PAYLOAD);
         }
     }
+}
+
+#[test]
+fn a_full_size_read_fits_in_one_reply() {
+    let mut client = console(|_| Act::Answer);
+    client.reconnect().unwrap();
+    let mut buf = vec![0; MAX_READ + 1];
+    assert_eq!(client.read_at("/file.bin", 0, &mut buf), Ok(MAX_READ));
+    assert_eq!(buf[..MAX_READ], sample()[..MAX_READ]);
+}
+
+#[test]
+fn damaged_data_is_noticed_and_read_again() {
+    // Request 2 is the first read.
+    let mut damaged = checked(b"data");
+    *damaged.last_mut().unwrap() ^= 1;
+    let bad = reply(3, Kind::Read, damaged);
+    let mut client = console(move |n| if n == 2 { Act::Raw(bad.clone()) } else { Act::Answer });
+    client.reconnect().unwrap();
+    client.ping().unwrap();
+    assert_eq!(client.read_at("/file.bin", 0, &mut [0; 4]), Err(RemoteError::Corrupt));
+    let mut buf = [0; 4];
+    assert_eq!(client.read_at("/file.bin", 0, &mut buf), Ok(4));
+    assert_eq!(buf, sample()[..4]);
+}
+
+#[test]
+fn lists_a_folder_across_pages_and_disconnects() {
+    let mut client = console(|n| match n % 7 {
+        3 => Act::Drop,
+        5 => Act::Truncate(HEADER_LEN + 9),
+        _ => Act::Answer,
+    });
+    assert_eq!(list(&mut client, "/dir", 3).unwrap(), entries(1050));
+    assert_eq!(list(&mut client, "/none", 3), Err(RemoteError::NotFound));
+}
+
+/// Lists a folder from a console that sends `pages` and then keeps answering
+/// normally.
+fn list_pages(pages: Vec<Vec<u8>>) -> Result<Vec<Entry>, RemoteError> {
+    let mut client = console(move |n| match n.checked_sub(1).and_then(|i| pages.get(i)) {
+        Some(p) => Act::Raw(reply(n as u32 + 1, Kind::List, p.clone())),
+        None => Act::Answer,
+    });
+    client.reconnect().unwrap();
+    list(&mut client, "/dir", 3)
+}
+
+#[test]
+fn starts_over_when_the_folder_changes() {
+    let some = entries(3);
+    assert_eq!(list_pages(vec![page(3, &some[..1]), page(4, &some[1..2])]), Ok(entries(1050)));
+    let repeated = [some[0].clone(), some[0].clone()];
+    assert_eq!(list_pages(vec![page(2, &repeated)]), Ok(entries(1050)));
+    let restless = (0..8).map(|i| page(3 + i % 2, &some[..1])).collect();
+    assert!(matches!(list_pages(restless), Err(RemoteError::Failed(_))));
+}
+
+#[test]
+fn rejects_malformed_listings() {
+    let named = |name: &str| page(1, &[Entry { name: name.into(), ..entries(1).remove(0) }]);
+    let mut bad_flags = page(1, &entries(1));
+    bad_flags[6] = 2;
+    let mut bad_utf8 = page(1, &entries(1));
+    *bad_utf8.last_mut().unwrap() = 0xff;
+    let mut short = page(1, &entries(1));
+    short.pop();
+    let mut cases = vec![
+        ("no entries", page(1, &[])),
+        ("too many entries", page(1, &entries(2))),
+        ("huge folder", page(MAX_ENTRIES + 1, &entries(1))),
+        ("flags", bad_flags),
+        ("text", bad_utf8),
+        ("cut short", short),
+        ("long name", named(&"x".repeat(256))),
+    ];
+    for name in ["", ".", "..", "a/b", "a\\b", "..\\x", "C:", "file:stream", "nul\0"] {
+        cases.push((name, named(name)));
+    }
+    for (name, bytes) in cases {
+        assert!(matches!(list_pages(vec![bytes]), Err(RemoteError::Failed(_))), "{name:?}");
+    }
+    assert_eq!(list_pages(vec![named(&"あ".repeat(255))]).unwrap().len(), 1);
+    assert_eq!(list_pages(vec![page(0, &[])]).unwrap(), []);
 }

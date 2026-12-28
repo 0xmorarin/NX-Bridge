@@ -1,8 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use nxbridge_core::{Digest, DownloadError, Meta, Options, Remote, RemoteError, download};
-use sha2::{Digest as _, Sha256};
+use nxbridge_core::{DownloadError, Meta, Options, Page, Remote, RemoteError, download};
 use tempfile::TempDir;
 
 const PATH: &str = "/file.bin";
@@ -16,8 +15,8 @@ struct Mock {
     /// Drop the connection on every n-th call.
     drop_every: Option<usize>,
     can_reconnect: bool,
-    /// Flip a bit in the read covering this offset.
-    corrupt_at: Option<u64>,
+    /// Report this many reads as damaged.
+    damaged_reads: usize,
     /// Modify the file once reading reaches this offset.
     modify_at: Option<u64>,
     max_read: usize,
@@ -33,7 +32,7 @@ impl Mock {
             calls: 0,
             drop_every: None,
             can_reconnect: true,
-            corrupt_at: None,
+            damaged_reads: 0,
             modify_at: None,
             max_read: usize::MAX,
             read_offsets: Vec::new(),
@@ -66,19 +65,19 @@ impl Remote for Mock {
             self.data[0] ^= 1;
             self.version += 1;
         }
+        if self.damaged_reads > 0 {
+            self.damaged_reads -= 1;
+            return Err(RemoteError::Corrupt);
+        }
         self.read_offsets.push(offset);
         let start = offset as usize;
         let n = buf.len().min(self.max_read).min(self.data.len() - start);
         buf[..n].copy_from_slice(&self.data[start..start + n]);
-        if let Some(at) = self.corrupt_at.filter(|at| (offset..offset + n as u64).contains(at)) {
-            buf[(at - offset) as usize] ^= 1;
-        }
         Ok(n)
     }
 
-    fn sha256(&mut self, path: &str) -> Result<Digest, RemoteError> {
-        self.call(path)?;
-        Ok(Sha256::digest(&self.data).into())
+    fn list_page(&mut self, _: &str, _: u32) -> Result<Page, RemoteError> {
+        unimplemented!()
     }
 
     fn reconnect(&mut self) -> Result<(), RemoteError> {
@@ -154,10 +153,20 @@ fn gives_up_when_the_console_stays_away() {
 }
 
 #[test]
-fn detects_corruption() {
+fn repeats_damaged_reads() {
+    let dir = TempDir::new().unwrap();
+    let dest = dir.path().join("out");
     let mut mock = Mock::new(sample(5000));
-    mock.corrupt_at = Some(4999);
-    assert!(matches!(fails(mock), DownloadError::Corrupt));
+    mock.damaged_reads = 3;
+    download(&mut mock, PATH, &dest, options()).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), mock.data);
+}
+
+#[test]
+fn gives_up_when_data_stays_damaged() {
+    let mut mock = Mock::new(sample(5000));
+    mock.damaged_reads = usize::MAX;
+    assert!(matches!(fails(mock), DownloadError::Remote(RemoteError::Corrupt)));
 }
 
 #[test]

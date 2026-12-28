@@ -14,9 +14,10 @@
 use std::io::{self, Read, Write};
 
 pub const HEADER_LEN: usize = 12;
-pub const MAX_PAYLOAD: usize = 64 * 1024;
-/// Largest read whose reply, including its status, fits in one frame.
-pub const MAX_READ: usize = MAX_PAYLOAD - 2;
+/// Most file data in one reply. A power of two keeps reads aligned.
+pub const MAX_READ: usize = 64 * 1024;
+/// Leaves room for the status and checksum that accompany file data.
+pub const MAX_PAYLOAD: usize = MAX_READ + 64;
 pub const MAGIC: [u8; 4] = *b"NXBR";
 pub const VERSION: u16 = 1;
 
@@ -26,12 +27,12 @@ pub enum Kind {
     Ping = 2,
     Stat = 3,
     Read = 4,
-    Sha256 = 5,
+    List = 5,
 }
 
 impl Kind {
     fn from_byte(b: u8) -> Option<Self> {
-        [Self::Hello, Self::Ping, Self::Stat, Self::Read, Self::Sha256].into_iter().find(|k| *k as u8 == b)
+        [Self::Hello, Self::Ping, Self::Stat, Self::Read, Self::List].into_iter().find(|k| *k as u8 == b)
     }
 }
 

@@ -10,10 +10,29 @@ pub struct Meta {
     pub version: u64,
 }
 
+/// A file or folder inside a listed folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// One path component, never empty, `.` or `..`.
+    pub name: String,
+    pub is_dir: bool,
+    pub meta: Meta,
+}
+
+/// Part of a folder's listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Number of entries in the whole folder.
+    pub total: u32,
+    pub entries: Vec<Entry>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteError {
     /// The connection was lost; the request may succeed after reconnecting.
     Disconnected,
+    /// Data was damaged on the way; reading it again may succeed.
+    Corrupt,
     NotFound,
     /// The console refused the request or failed to carry it out.
     Failed(String),
@@ -23,6 +42,7 @@ impl fmt::Display for RemoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Disconnected => f.write_str("the console disconnected"),
+            Self::Corrupt => f.write_str("the received data does not match the file on the console"),
             Self::NotFound => f.write_str("the file does not exist on the console"),
             Self::Failed(why) => write!(f, "the console reported an error: {why}"),
         }
@@ -34,9 +54,10 @@ impl std::error::Error for RemoteError {}
 /// Files on a connected console.
 pub trait Remote {
     fn stat(&mut self, path: &str) -> Result<Meta, RemoteError>;
-    /// Reads at `offset`, returning the number of bytes placed in `buf`.
+    /// Reads at `offset`, returning the number of bytes placed in `buf`. The
+    /// data has been checked against the console's checksum.
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError>;
-    /// SHA-256 of the file, computed on the console.
-    fn sha256(&mut self, path: &str) -> Result<Digest, RemoteError>;
+    /// Lists a folder, starting at the entry with index `first`.
+    fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError>;
     fn reconnect(&mut self) -> Result<(), RemoteError>;
 }

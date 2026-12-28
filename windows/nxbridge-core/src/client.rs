@@ -1,11 +1,16 @@
 use std::io::{self, Read, Write};
 
-use crate::frame::{Frame, Kind, MAGIC, MAX_READ, VERSION, read_frame, write_frame};
-use crate::{Digest, Meta, Remote, RemoteError};
+use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame};
+use sha2::{Digest as _, Sha256};
+
+use crate::{Digest, Entry, Meta, Page, Remote, RemoteError};
 
 const STATUS_OK: u16 = 0;
 const STATUS_NOT_FOUND: u16 = 1;
 const MAX_MESSAGE: usize = 256;
+const DIGEST_LEN: usize = size_of::<Digest>();
+/// Longest name in UTF-16 units on FAT32 and exFAT.
+const MAX_NAME_UTF16: usize = 255;
 
 /// Opens authenticated connections to one console.
 ///
@@ -33,6 +38,43 @@ fn from_io(e: io::Error) -> RemoteError {
         io::ErrorKind::InvalidData => protocol_error(&e.to_string()),
         _ => RemoteError::Disconnected,
     }
+}
+
+/// Splits `n` bytes off the front of `body`.
+fn take<'a>(body: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (head, tail) = body.split_at_checked(n)?;
+    *body = tail;
+    Some(head)
+}
+
+fn take_u64(body: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(take(body, 8)?.try_into().unwrap()))
+}
+
+/// A name must stay inside its folder whatever it is joined to.
+fn is_safe_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', ':', '\0'])
+        && name.encode_utf16().count() <= MAX_NAME_UTF16
+}
+
+/// Decodes one entry: flags (bit 0 set for a folder), length, version, name
+/// length as `u16`, name in UTF-8.
+fn take_entry(body: &mut &[u8]) -> Option<Entry> {
+    let flags = take(body, 1)?[0];
+    let meta = Meta { len: take_u64(body)?, version: take_u64(body)? };
+    let name_len = u16::from_le_bytes(take(body, 2)?.try_into().unwrap());
+    let name = std::str::from_utf8(take(body, name_len.into())?).ok()?;
+    (flags <= 1 && is_safe_name(name)).then(|| Entry { name: name.into(), is_dir: flags == 1, meta })
+}
+
+fn decode_page(mut body: &[u8]) -> Option<Page> {
+    let total = u32::from_le_bytes(take(&mut body, 4)?.try_into().unwrap());
+    let mut entries = Vec::new();
+    while !body.is_empty() {
+        entries.push(take_entry(&mut body)?);
+    }
+    Some(Page { total, entries })
 }
 
 impl<C: Connect> Client<C> {
@@ -107,14 +149,22 @@ impl<C: Connect> Remote for Client<C> {
         let mut payload = offset.to_le_bytes().to_vec();
         payload.extend_from_slice(&(want as u32).to_le_bytes());
         payload.extend_from_slice(path.as_bytes());
-        let body = self.request(Kind::Read, payload, 0..=want)?;
-        buf[..body.len()].copy_from_slice(&body);
-        Ok(body.len())
+        let body = self.request(Kind::Read, payload, DIGEST_LEN..=DIGEST_LEN + want)?;
+        let (digest, data) = body.split_at(DIGEST_LEN);
+        if Sha256::digest(data)[..] != *digest {
+            return Err(RemoteError::Corrupt);
+        }
+        buf[..data.len()].copy_from_slice(data);
+        Ok(data.len())
     }
 
-    fn sha256(&mut self, path: &str) -> Result<Digest, RemoteError> {
-        let body = self.request(Kind::Sha256, path.into(), 32..=32)?;
-        Ok(body.try_into().unwrap())
+    fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError> {
+        let payload = [&first.to_le_bytes(), path.as_bytes()].concat();
+        let body = self.request(Kind::List, payload, 4..=MAX_PAYLOAD)?;
+        decode_page(&body).ok_or_else(|| {
+            self.stream = None;
+            protocol_error("bad folder listing")
+        })
     }
 
     fn reconnect(&mut self) -> Result<(), RemoteError> {

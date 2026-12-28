@@ -11,7 +11,7 @@ use crate::{Digest, Meta, Remote, RemoteError};
 pub struct Options {
     /// Size of the only transfer buffer.
     pub chunk_len: usize,
-    /// Consecutive disconnects tolerated without any progress.
+    /// Consecutive failures tolerated without any progress.
     pub max_retries: u32,
 }
 
@@ -35,7 +35,7 @@ pub enum DownloadError {
     DestinationExists,
     /// The file changed on the console during the transfer.
     SourceChanged,
-    /// The received data does not match the file on the console.
+    /// The stored file does not match the received data.
     Corrupt,
 }
 
@@ -46,7 +46,7 @@ impl fmt::Display for DownloadError {
             Self::Local(e) => write!(f, "could not write the file: {e}"),
             Self::DestinationExists => f.write_str("the destination already exists"),
             Self::SourceChanged => f.write_str("the file changed on the console during the transfer"),
-            Self::Corrupt => f.write_str("the received data does not match the file on the console"),
+            Self::Corrupt => f.write_str("the stored file does not match the received data"),
         }
     }
 }
@@ -65,8 +65,8 @@ impl From<io::Error> for DownloadError {
     }
 }
 
-/// Repeats `op` across disconnects, up to `max_retries` reconnects.
-fn retrying<R: Remote, T>(
+/// Repeats `op` after disconnects and damaged replies, up to `max_retries` times.
+pub(crate) fn retrying<R: Remote, T>(
     remote: &mut R,
     max_retries: u32,
     mut op: impl FnMut(&mut R) -> Result<T, RemoteError>,
@@ -75,6 +75,7 @@ fn retrying<R: Remote, T>(
     for _ in 0..max_retries {
         match result {
             Err(RemoteError::Disconnected) => result = remote.reconnect().and_then(|()| op(remote)),
+            Err(RemoteError::Corrupt) => result = op(remote),
             _ => break,
         }
     }
@@ -118,27 +119,28 @@ pub fn download<R: Remote>(
     let mut temp = tempfile::Builder::new().prefix(".nxbridge-").tempfile_in(dir)?;
     let mut buf = vec![0u8; options.chunk_len];
     let mut offset = 0u64;
+    let mut received = Sha256::new();
 
     while offset < before.len {
         let want = (before.len - offset).min(buf.len() as u64) as usize;
         let n = retrying(remote, retries, |r| r.read_at(path, offset, &mut buf[..want]))?;
-        if n == 0 || n > want {
-            // Shorter than announced, or a reply that makes no sense.
-            return Err(if n == 0 { DownloadError::SourceChanged } else { DownloadError::Corrupt });
+        if n == 0 {
+            // Shorter than announced.
+            return Err(DownloadError::SourceChanged);
         }
+        received.update(&buf[..n]);
         temp.write_all(&buf[..n])?;
         offset += n as u64;
     }
 
-    let expected = retrying(remote, retries, |r| r.sha256(path))?;
     if retrying(remote, retries, |r| r.stat(path))? != before {
         return Err(DownloadError::SourceChanged);
     }
 
-    // Hash what was stored rather than what was received.
+    // Every read was checked on arrival; this checks what was stored.
     temp.as_file().sync_all()?;
     let actual = hash_file(temp.as_file_mut(), &mut buf)?;
-    if actual != expected {
+    if actual != Digest::from(received.finalize()) {
         return Err(DownloadError::Corrupt);
     }
 
