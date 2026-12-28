@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use nxbridge_backup::{
-    BackupError, Environment, Folders, Kind, Options, RestoreError, Restored, Room, Save, SaveSource,
+    BackupError, Environment, Folders, Kind, Opened, Options, RestoreError, Restored, Room, Save, SaveSource,
     SaveTarget, check,
 };
 use nxbridge_core::tls::Fingerprint;
@@ -38,6 +38,10 @@ enum Event {
     Fails,
     /// The console does what it was asked for, but the answer is lost.
     AnswerLost,
+    /// The console does it, but says that it failed.
+    FailsLate,
+    /// The console starts again.
+    Restarts,
     /// A byte arrives wrong.
     Damages,
     /// The title ran for a moment and wrote its save.
@@ -48,6 +52,8 @@ struct Console {
     kept: Items,
     /// With changes that are not committed.
     open: Option<Items>,
+    save: Save,
+    run: u64,
     revision: Option<u64>,
     room: Room,
     calls: usize,
@@ -56,8 +62,13 @@ struct Console {
     is_connected: bool,
     is_gone: bool,
     answer_lost: bool,
+    fails_late: bool,
     damages: bool,
     commits: usize,
+    /// New sessions cannot be started any more once changes were to be kept, and
+    /// the one with the changes still answers.
+    is_stuck: bool,
+    reopened: usize,
 }
 
 impl Console {
@@ -65,16 +76,21 @@ impl Console {
         Self {
             kept: items.clone(),
             open: None,
+            save: SAVE,
+            run: 1,
             revision: Some(1),
-            room: Room { total: 100 * BLOCK, step: 60 * BLOCK, block: BLOCK },
+            room: Room { total: 100 * BLOCK, step: 60 * BLOCK, block: BLOCK, is_exclusive: true },
             calls: 0,
             event: None,
             is_running: false,
             is_connected: true,
             is_gone: false,
             answer_lost: false,
+            fails_late: false,
             damages: false,
             commits: 0,
+            is_stuck: false,
+            reopened: 0,
         }
     }
 
@@ -92,6 +108,11 @@ impl Console {
                 }
                 Event::Fails => return Err(RemoteError::Failed("test".into())),
                 Event::AnswerLost => self.answer_lost = true,
+                Event::FailsLate => self.fails_late = true,
+                Event::Restarts => {
+                    self.open = None;
+                    self.run += 1;
+                }
                 Event::Damages => self.damages = true,
                 Event::SaveChanges => {
                     self.open = None;
@@ -113,7 +134,15 @@ impl Console {
             self.open = None;
             return Err(RemoteError::Disconnected);
         }
+        if std::mem::take(&mut self.fails_late) {
+            return Err(RemoteError::Failed("test".into()));
+        }
         Ok(value)
+    }
+
+    fn is_as_expected(&self, expected: &Opened) -> Result<(), RemoteError> {
+        let now = Opened { save: self.save, run: self.run, revision: self.revision.unwrap() };
+        if now == *expected { Ok(()) } else { Err(RemoteError::Changed) }
     }
 
     fn items(&self) -> &Items {
@@ -188,11 +217,26 @@ impl SaveSource for Console {
 }
 
 impl SaveTarget for Console {
-    fn begin(&mut self, revision: u64) -> Result<Room, RemoteError> {
+    fn opened(&mut self) -> Result<Opened, RemoteError> {
         self.call()?;
-        if self.revision != Some(revision) {
-            return Err(RemoteError::Changed);
+        let revision = self.revision.unwrap();
+        self.answer(Opened { save: self.save, run: self.run, revision })
+    }
+
+    fn reopen(&mut self) -> Result<(), RemoteError> {
+        if self.is_stuck && self.open.is_some() {
+            return Err(RemoteError::Failed("stuck".into()));
         }
+        self.open = None;
+        self.is_connected = !self.is_gone;
+        self.call()?;
+        self.reopened += 1;
+        self.answer(())
+    }
+
+    fn begin(&mut self, expected: &Opened) -> Result<Room, RemoteError> {
+        self.call()?;
+        self.is_as_expected(expected)?;
         self.open = Some(self.kept.clone());
         let room = self.room;
         self.answer(room)
@@ -239,8 +283,12 @@ impl SaveTarget for Console {
         self.answer(digest)
     }
 
-    fn commit(&mut self) -> Result<(), RemoteError> {
+    fn commit(&mut self, expected: &Opened) -> Result<(), RemoteError> {
         self.call()?;
+        self.is_as_expected(expected)?;
+        if self.is_stuck {
+            return Err(RemoteError::Failed("stuck".into()));
+        }
         self.kept = self.open.take().ok_or(RemoteError::Failed("not open for changes".into()))?;
         self.revision = self.revision.map(|r| r + 1);
         self.commits += 1;
@@ -392,8 +440,16 @@ fn it_is_all_or_nothing() {
         }
         (unknown, damaged)
     };
-    let events =
-        [Event::Cut, Event::CutForGood, Event::TitleStarts, Event::Fails, Event::AnswerLost, Event::Damages];
+    let events = [
+        Event::Cut,
+        Event::CutForGood,
+        Event::TitleStarts,
+        Event::Fails,
+        Event::FailsLate,
+        Event::AnswerLost,
+        Event::Restarts,
+        Event::Damages,
+    ];
     let counts = std::thread::scope(|scope| {
         let runs = events.map(|event| scope.spawn(move || count(event)));
         runs.map(|run| run.join().unwrap())
@@ -492,7 +548,8 @@ fn other_saves_are_refused_before_anything_happens() {
     // The same save, but one that cannot be told apart, or is not meant to be restored.
     let unknown = Save { environment: Environment::EmuMmc(None), ..SAVE };
     let caches = [Kind::Bcat, Kind::Cache, Kind::CacheOnSd].map(|kind| Save { kind, user: 0, ..SAVE });
-    for save in caches.into_iter().chain([unknown]) {
+    let copied = Save { environment: Environment::EmuMmc(Some(1)), ..SAVE };
+    for save in caches.into_iter().chain([unknown, copied]) {
         let backup = s.folders.create(save, &mut Console::new(&old()), options(), |_, _| true).unwrap().0;
         let mut console = Console::new(&new());
         let result = s.folders.restore(save, &mut console, &backup, options(), |_, _| true);
@@ -529,9 +586,9 @@ fn a_backup_that_is_damaged_meanwhile_is_noticed() {
 #[test]
 fn what_does_not_fit_into_one_step_is_refused() {
     let s = setup();
-    for (total, step) in [(100, 5), (5, 100), (0, 0)] {
+    for (total, step) in [(100, 5), (5, 100)] {
         let mut console = Console::new(&new());
-        console.room = Room { total: total * BLOCK, step: step * BLOCK, block: BLOCK };
+        console.room = Room { total: total * BLOCK, step: step * BLOCK, ..console.room };
         assert!(matches!(s.restore(&mut console), Err(RestoreError::TooLarge { .. })));
         assert!(console.kept == new() && console.open.is_none() && console.commits == 0);
     }
@@ -550,4 +607,106 @@ fn without_a_backup_of_the_present_save_nothing_happens() {
     console.revision = None;
     assert!(matches!(s.restore(&mut console), Err(RestoreError::Before(_))));
     assert!(console.kept == new() && console.commits == 0);
+}
+
+#[test]
+fn what_is_not_known_is_never_guessed() {
+    let s = setup();
+    let good = Console::new(&new()).room;
+    let bad = [
+        Room { total: 0, ..good },
+        Room { step: 0, ..good },
+        Room { block: 0, ..good },
+        Room { block: 1, ..good },
+        Room { block: BLOCK + 1, ..good },
+        Room { block: 1 << 40, total: 1 << 50, step: 1 << 50, ..good },
+        Room { total: 0, step: 0, block: 0, ..good },
+    ];
+    for room in bad {
+        let mut console = Console::new(&new());
+        console.room = room;
+        assert!(matches!(s.restore(&mut console), Err(RestoreError::UnknownRoom)), "{room:?}");
+        assert!(console.kept == new() && console.open.is_none() && console.commits == 0);
+    }
+    let mut console = Console::new(&new());
+    console.room.is_exclusive = false;
+    assert!(matches!(s.restore(&mut console), Err(RestoreError::NotExclusive)));
+    assert!(console.kept == new() && console.open.is_none() && console.commits == 0);
+}
+
+/// The console has another save open than it was asked for.
+#[test]
+fn another_open_save_is_never_changed() {
+    let s = setup();
+    let others = [
+        Save { environment: Environment::EmuMmc(Some(1)), ..SAVE },
+        Save { user: 2, ..SAVE },
+        Save { title: 1, ..SAVE },
+    ];
+    for save in others {
+        let mut console = Console::new(&new());
+        console.save = save;
+        assert!(matches!(s.restore(&mut console), Err(RestoreError::OtherSave)), "{save:?}");
+        assert!(console.kept == new() && console.open.is_none() && console.commits == 0);
+    }
+}
+
+/// The session with the changes still shows them, although they were not kept.
+#[test]
+fn changes_that_were_not_kept_are_no_success() {
+    let s = setup();
+    let mut console = Console::new(&new());
+    console.is_stuck = true;
+    let result = s.restore(&mut console);
+    assert!(
+        matches!(&result, Err(RestoreError::Unknown { before, .. }) if stored(before) == new()),
+        "{result:?}"
+    );
+    assert!(console.kept == new() && console.commits == 0 && console.open.is_none());
+}
+
+/// Also after a good answer, the result comes from a session that only reads.
+#[test]
+fn the_result_comes_from_a_new_session() {
+    let s = setup();
+    let mut console = Console::new(&new());
+    s.restore(&mut console).unwrap();
+    assert_eq!(console.reopened, 2);
+}
+
+/// The checksum does not protect from those who can write one.
+#[test]
+fn impossible_paths_are_refused_before_anything_happens() {
+    let change = |change: &dyn Fn(&mut nxbridge_backup::Manifest)| {
+        let s = setup();
+        let mut manifest = check(&s.backup).unwrap();
+        change(&mut manifest);
+        fs::write(s.backup.join("manifest.txt"), manifest.write()).unwrap();
+        assert_eq!(check(&s.backup).unwrap(), manifest);
+        let mut console = Console::new(&new());
+        let result = s.restore(&mut console);
+        assert_eq!(console.calls, 0, "{result:?}");
+        assert!(matches!(result, Err(RestoreError::Damaged(_))), "{result:?}");
+    };
+    let long = format!("/{}", "x".repeat(800));
+    let paths = [
+        "",
+        "same",
+        "/",
+        "//same",
+        "/same/",
+        "/../same",
+        "/./same",
+        "/none/same",
+        "/same\0",
+        "/slot1/",
+        &long,
+    ];
+    for path in paths {
+        change(&|m| m.files.iter_mut().find(|f| f.path == "/same").unwrap().path = path.into());
+    }
+    // Twice, as files, as folders, and as both. One would hide the other.
+    change(&|m| m.files.iter_mut().find(|f| f.path == "/same").unwrap().path = "/save.dat".into());
+    change(&|m| m.files.iter_mut().find(|f| f.path == "/same").unwrap().path = "/slot1".into());
+    change(&|m| m.folders.iter_mut().find(|f| f.path == "/slot1/deep").unwrap().path = "/slot1".into());
 }

@@ -18,6 +18,6 @@ pub use create::{BackupError, Options, SaveSource};
 pub use manifest::{File, Folder, Manifest, Save, environment_of, environment_words, kind_of, kind_word};
 pub use nxbridge_core::{Environment, SaveKind as Kind};
 #[cfg(feature = "restoring")]
-pub use restore::{RestoreError, Restored, Room, SaveTarget};
+pub use restore::{Opened, RestoreError, Restored, Room, SaveTarget};
 pub use store::{Backup, Damage, Folders, check};
 pub use system::local_time;

@@ -12,9 +12,9 @@ use crate::store::{Damage, Folders, Incoming};
 use crate::system::free_space;
 
 /// Most files and folders in one save, which bounds the memory used.
-const MAX_ITEMS: usize = 65_536;
+pub(crate) const MAX_ITEMS: usize = 65_536;
 /// Most folders inside each other.
-const MAX_DEPTH: usize = 32;
+pub(crate) const MAX_DEPTH: usize = 32;
 /// Room that a file can take on this computer in addition to its content.
 const OVERHEAD: u64 = 64 * 1024;
 

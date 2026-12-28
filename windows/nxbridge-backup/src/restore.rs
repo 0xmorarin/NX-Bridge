@@ -7,22 +7,24 @@
 //! This is not part of any program yet. That a console keeps to what
 //! [`SaveTarget`] asks for has not been tried.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use nxbridge_core::{Digest, RemoteError, retrying};
+use nxbridge_core::{Digest, RemoteError};
 
-use crate::create::{BackupError, Options, SaveSource, walk};
+use crate::create::{BackupError, MAX_DEPTH, MAX_ITEMS, Options, SaveSource, walk};
 use crate::manifest::{Manifest, Save};
 use crate::store::{Damage, FILES, Folders, check};
 use crate::{Environment, Kind};
 
 const PIECE: usize = 32 * 1024;
+/// Longest path in a save, in bytes.
+const MAX_PATH: usize = 768;
 
-/// How much a save can take.
+/// How much a save can take, and whether it is safe from its title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
     /// Content of the whole save.
@@ -31,28 +33,60 @@ pub struct Room {
     pub step: u64,
     /// Everything takes a multiple of this.
     pub block: u64,
+    /// Whether it is known that the title cannot use its save as long as it is
+    /// open for changes, and that nothing is kept if it was started all the same.
+    pub is_exclusive: bool,
+}
+
+impl Room {
+    /// Whether the numbers make sense. What is not known must not be guessed.
+    fn is_known(&self) -> bool {
+        self.block.is_power_of_two()
+            && (512..=1 << 24).contains(&self.block)
+            && self.step >= self.block
+            && self.total >= self.block
+    }
+}
+
+/// Which save is open, in which state. All of it has to stay the same from the
+/// backup of what is in the save until its changes are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opened {
+    /// As the console says now, and not what it was asked for.
+    pub save: Save,
+    /// Different after each start of the console.
+    pub run: u64,
+    pub revision: u64,
 }
 
 /// A save that can be changed.
 ///
-/// After [`begin`](Self::begin), reading shows the save with the changes so far.
-/// They are only kept by [`commit`](Self::commit), and lost if the connection, the
-/// console or this program ends before.
+/// There are two kinds of sessions. One can only read, and never sees what is not
+/// kept for good. The other one, from [`begin`](Self::begin) on, sees the save
+/// with its changes. Only [`commit`](Self::commit) keeps them, and they are lost
+/// if the session, the connection, the console or this program ends before.
 pub trait SaveTarget: SaveSource {
-    /// Allows changes. Fails if the title is not certain to be closed, if the save
-    /// is not at this revision any more, or if the console was started again
-    /// since the save was opened.
-    fn begin(&mut self, revision: u64) -> Result<Room, RemoteError>;
+    /// What is open now.
+    fn opened(&mut self) -> Result<Opened, RemoteError>;
+    /// Ends any session with what it did not keep, and starts one that can only
+    /// read.
+    fn reopen(&mut self) -> Result<(), RemoteError>;
+    /// Starts a session for changes. Fails if the title is not certain to be closed,
+    /// or if anything differs from `expected`. Whoever asked calls
+    /// [`abort`](Self::abort) after an error as well, as it may have got half way.
+    fn begin(&mut self, expected: &Opened) -> Result<Room, RemoteError>;
     fn remove(&mut self, path: &str) -> Result<(), RemoteError>;
     fn make_folder(&mut self, path: &str) -> Result<(), RemoteError>;
     fn make_file(&mut self, path: &str, len: u64) -> Result<(), RemoteError>;
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<(), RemoteError>;
-    /// The console's hash of a file as it can be read now.
+    /// The console's hash of a file as this session sees it.
     fn digest(&mut self, path: &str) -> Result<Digest, RemoteError>;
-    /// Keeps all changes at once, unless the title runs. After an error it is not
-    /// known whether it happened.
-    fn commit(&mut self) -> Result<(), RemoteError>;
-    /// Drops the changes, as [`reconnect`](nxbridge_core::Remote::reconnect) does.
+    /// Keeps all changes at once. Fails without keeping any if the title is not
+    /// certain to have been closed all the time, or if anything differs from
+    /// `expected`. Whatever the answer is, only a new session tells what happened.
+    fn commit(&mut self, expected: &Opened) -> Result<(), RemoteError>;
+    /// Ends the session for changes, if there is one, and drops them. If the console
+    /// cannot be reached, it does so by itself.
     fn abort(&mut self);
 }
 
@@ -62,8 +96,13 @@ pub enum RestoreError {
     Damaged(Damage),
     /// The backup is of another console, system, title or user.
     OtherSave,
-    /// It is not certain which system the console runs.
+    /// It is not certain which system the console runs. One on the SD card can
+    /// be a copy, or another one at the same place.
     UnknownSystem,
+    /// It is not certain that the title cannot use the save meanwhile.
+    NotExclusive,
+    /// The console does not tell how much the save can take.
+    UnknownRoom,
     /// Saves of this kind are not restored.
     Unsupported,
     /// What is in the save now could not be backed up.
@@ -92,6 +131,8 @@ impl fmt::Display for RestoreError {
             Self::Damaged(e) => write!(f, "the backup is damaged: {e:?}"),
             Self::OtherSave => f.write_str("the backup is of another save"),
             Self::UnknownSystem => f.write_str("it is not certain which system the console runs"),
+            Self::NotExclusive => f.write_str("the title might use its save meanwhile"),
+            Self::UnknownRoom => f.write_str("it is not known how much the save can take"),
             Self::Unsupported => f.write_str("saves of this kind cannot be restored"),
             Self::Before(e) => write!(f, "the present save could not be backed up: {e}"),
             Self::TooLarge { needed, room } => {
@@ -122,6 +163,50 @@ type Content = BTreeMap<String, Option<(u64, Digest)>>;
 fn content_of(manifest: &Manifest) -> Content {
     let files = manifest.files.iter().map(|f| (f.path.clone(), Some((f.len, f.sha256))));
     files.chain(manifest.folders.iter().map(|f| (f.path.clone(), None))).collect()
+}
+
+/// Whether the save could have been left like this by a console: all is in a
+/// folder that is listed, and nothing is listed twice.
+fn is_possible(manifest: &Manifest) -> bool {
+    let folders: HashSet<_> = manifest.folders.iter().map(|f| f.path.as_str()).collect();
+    let files: HashSet<_> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    let is_place = |path: &str| {
+        let Some((parent, name)) = path.rsplit_once('/') else { return false };
+        !matches!(name, "" | "." | "..")
+            && !path.contains('\0')
+            && path.len() <= MAX_PATH
+            && path.matches('/').count() <= MAX_DEPTH
+            && (parent.is_empty() || folders.contains(parent))
+    };
+    folders.len() + files.len() == manifest.folders.len() + manifest.files.len()
+        && folders.len() + files.len() <= MAX_ITEMS
+        && folders.is_disjoint(&files)
+        && folders.iter().chain(&files).all(|path| is_place(path))
+}
+
+/// What the save contains for good, from a new session that can only read.
+///
+/// Fails rather than telling what a session with changes sees, or what is in
+/// another save.
+fn read_kept<T: SaveTarget>(target: &mut T, was: &Opened, attempts: u32) -> Result<Content, RemoteError> {
+    let mut read = || {
+        // Nothing may be read if this fails.
+        target.reopen()?;
+        let before = target.opened()?;
+        if (before.save, before.run) != (was.save, was.run) {
+            return Err(RemoteError::Failed("the console was restarted".into()));
+        }
+        let content = read_content(target)?;
+        if target.opened()? != before { Err(RemoteError::Changed) } else { Ok(content) }
+    };
+    let mut result = read();
+    for _ in 0..attempts {
+        if result.is_ok() {
+            break;
+        }
+        result = read();
+    }
+    result
 }
 
 fn read_content<T: SaveTarget>(target: &mut T) -> Result<Content, RemoteError> {
@@ -243,13 +328,15 @@ impl Folders {
         mut progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<Restored, RestoreError> {
         let manifest = check(backup).map_err(RestoreError::Damaged)?;
-        if manifest.save.environment == Environment::EmuMmc(None)
-            || save.environment == Environment::EmuMmc(None)
-        {
-            return Err(RestoreError::UnknownSystem);
+        if !is_possible(&manifest) {
+            return Err(RestoreError::Damaged(Damage::Manifest));
         }
         if manifest.save != save {
             return Err(RestoreError::OtherSave);
+        }
+        // Where it is stored does not tell a system on the SD card from its copies.
+        if save.environment != Environment::SysMmc {
+            return Err(RestoreError::UnknownSystem);
         }
         if !matches!(save.kind, Kind::Account | Kind::Device) {
             return Err(RestoreError::Unsupported);
@@ -269,9 +356,25 @@ impl Folders {
             return Ok(Restored { before, is_changed: false });
         }
 
-        let room = target.begin(revision)?;
+        target.reopen()?;
+        let opened = target.opened()?;
+        if opened.save != save {
+            return Err(RestoreError::OtherSave);
+        }
+        // It is what was just backed up.
+        if opened.revision != revision {
+            return Err(RemoteError::Changed.into());
+        }
+        // Ends the session after an error of `begin` as well.
         let mut changes = Changes { target, is_done: false };
-        let block = room.block.max(1);
+        let room = changes.target.begin(&opened)?;
+        if !room.is_exclusive {
+            return Err(RestoreError::NotExclusive);
+        }
+        if !room.is_known() {
+            return Err(RestoreError::UnknownRoom);
+        }
+        let block = room.block;
         let total = wanted
             .values()
             .fold(0u64, |sum, item| sum.saturating_add(item.map_or(block, |(len, _)| space(len, block))));
@@ -300,17 +403,19 @@ impl Folders {
             return Err(RestoreError::Different);
         }
         report(0)?;
+        if changes.target.opened()? != opened {
+            return Err(RemoteError::Changed.into());
+        }
 
-        let committed = changes.target.commit();
+        let committed = changes.target.commit(&opened);
         changes.is_done = true;
         let target = &mut *changes.target;
-        if committed.is_err() {
-            // Drops what is not committed, which would look as if it was. If this
-            // fails, so does reading.
-            let _ = target.reconnect();
+        // This is never tried again, as it may have happened. Whatever the answer
+        // was, only the save itself tells.
+        let found = read_kept(target, &opened, options.transfer.max_retries);
+        if found.is_err() {
+            target.abort();
         }
-        // Whatever the answer was, only the save itself tells.
-        let found = retrying(target, options.transfer.max_retries, read_content);
         match (found, committed) {
             (Ok(found), _) if found == wanted => Ok(Restored { before, is_changed: true }),
             (Ok(found), Err(why)) if found == now => Err(why.into()),
