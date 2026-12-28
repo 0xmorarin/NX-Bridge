@@ -1,11 +1,12 @@
 //! The part of a console with its saves.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use eframe::egui;
-use nxbridge::{BackupClient, SaveProblem, Texts};
+use nxbridge::{BackupClient, SaveProblem, Settings, Texts};
 use nxbridge_backup::Environment;
 use nxbridge_core::tls::Fingerprint;
 use nxbridge_core::{SaveId, SaveInfo};
@@ -30,6 +31,9 @@ type List = Option<Result<(Environment, Vec<SaveInfo>), SaveProblem>>;
 struct Console {
     is_shown: bool,
     list: List,
+    is_automatic: bool,
+    /// What went wrong with the latest automatic backups.
+    failure: Option<SaveProblem>,
     jobs: HashMap<SaveId, Job>,
     waiting: VecDeque<SaveId>,
     /// Whether a thread takes care of those that wait.
@@ -108,17 +112,30 @@ fn work(consoles: &Consoles, console: Fingerprint, context: &egui::Context) {
 }
 
 impl AllSaves {
-    fn load(&self, console: Fingerprint, context: &egui::Context) {
-        let (consoles, context) = (self.consoles.clone(), context.clone());
+    fn load(&self, settings: &Arc<Settings>, console: Fingerprint, context: &egui::Context) {
+        let (consoles, context, settings) = (self.consoles.clone(), context.clone(), settings.clone());
         thread::spawn(move || {
-            let list = BackupClient::default().saves(console);
-            lock(&consoles).entry(console).or_default().list = Some(list);
+            let client = BackupClient::default();
+            let (failure, is_automatic) = (client.automatic(console).err(), settings.is_automatic(console));
+            let list = client.saves(console);
+            {
+                let mut consoles = lock(&consoles);
+                let console = consoles.entry(console).or_default();
+                (console.list, console.failure, console.is_automatic) = (Some(list), failure, is_automatic);
+            }
             context.request_repaint();
         });
     }
 
-    /// Shows the saves of a console that is connected.
-    pub fn show(&self, ui: &mut egui::Ui, texts: &Texts, id: Fingerprint) {
+    /// Shows the saves of a console that is connected. Fails if a setting cannot be
+    /// stored.
+    pub fn show(
+        &self,
+        ui: &mut egui::Ui,
+        texts: &Texts,
+        settings: &Arc<Settings>,
+        id: Fingerprint,
+    ) -> io::Result<()> {
         let mut consoles = lock(&self.consoles);
         let console = consoles.entry(id).or_default();
         if ui.selectable_label(console.is_shown, texts.get("saves")).clicked() {
@@ -126,27 +143,36 @@ impl AllSaves {
             if console.is_shown && !console.is_working {
                 console.list = None;
                 console.jobs.clear();
-                self.load(id, ui.ctx());
+                self.load(settings, id, ui.ctx());
             }
         }
         if !console.is_shown {
-            return;
+            return Ok(());
         }
         let (system, saves) = match &console.list {
             None => {
                 ui.spinner();
-                return;
+                return Ok(());
             }
             Some(Err(why)) => {
                 ui.label(problem(texts, why));
-                return;
+                return Ok(());
             }
             Some(Ok((system, saves))) => (*system, saves.clone()),
         };
         ui.label(texts.get("saves_hint"));
+        let mut result = Ok(());
+        if ui.checkbox(&mut console.is_automatic, texts.get("automatic")).changed() {
+            result = settings.set_automatic(id, console.is_automatic);
+            console.is_automatic = settings.is_automatic(id);
+        }
+        if let Some(why) = console.failure.as_ref().filter(|_| console.is_automatic) {
+            let text = texts.with("automatic_failed", &problem(texts, why));
+            ui.colored_label(ui.visuals().error_fg_color, text);
+        }
         if saves.is_empty() {
             ui.label(texts.get("no_save_data"));
-            return;
+            return result;
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(environment(system));
@@ -171,6 +197,7 @@ impl AllSaves {
             let (consoles, context) = (self.consoles.clone(), ui.ctx().clone());
             thread::spawn(move || work(&consoles, id, &context));
         }
+        result
     }
 }
 

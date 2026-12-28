@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nxbridge::{
-    Autostart, BackupService, Instance, Overview, Problem, Settings, Shared, Status, Texts, Timing,
+    Autostart, BackupService, Instance, Overview, Pace, Problem, Settings, Shared, Status, Texts, Timing,
     keep_connected, mount_console, search,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -255,6 +255,7 @@ fn main() {
     let backups = BackupService::new(settings.clone());
     // Without it there are drives, and the window says that it cannot make backups.
     let _ = backups.start();
+    backups.start_automatic(Pace::default());
 
     let (stop, stopped) = mpsc::channel();
     let target = window as usize;

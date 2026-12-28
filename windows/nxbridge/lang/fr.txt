@@ -67,3 +67,6 @@ stored_wrong = Les fichiers enregistrés diffèrent de ceux de la console. Véri
 unsupported_save = Cette sauvegarde contient trop de fichiers ou des noms inutilisables.
 cancelled = Annulé.
 not_restorable = NX Bridge ne peut pas encore restaurer les copies.
+automatic = Sauvegarder automatiquement les données de jeu modifiées
+automatic_failed = La dernière sauvegarde automatique a échoué : {}
+made_automatically = automatique

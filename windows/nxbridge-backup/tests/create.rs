@@ -462,3 +462,51 @@ fn links_are_not_followed() {
     junction(&none, outside.path());
     assert!(matches!(check(&folder), Err(Damage::Extra(_))));
 }
+
+#[test]
+fn only_old_automatic_backups_of_the_same_save_are_deleted() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let make = |save: Save, is_automatic| {
+        let options = Options { is_automatic, ..options() };
+        folders.create(save, &mut Source::new(&[("/a", Some(b"x"))]), options, |_, _| true).unwrap().0
+    };
+    let other_system = Save { environment: Environment::EmuMmc(Some(1)), ..SAVE };
+    let unknown_system = Save { environment: Environment::EmuMmc(None), ..SAVE };
+    let mut stay = vec![make(SAVE, false)];
+    let mut old: Vec<_> = (0..5).map(|_| make(SAVE, true)).collect();
+    for save in [other_system, unknown_system, Save { user: 2, ..SAVE }, Save { title: 1, ..SAVE }] {
+        stay.extend([make(save, true), make(save, true)]);
+    }
+    let damaged = make(SAVE, true);
+    fs::write(damaged.join("manifest.txt"), "x").unwrap();
+    stay.push(damaged);
+
+    // This one is kept although it is not the last.
+    let newest = old.remove(1);
+    assert_eq!(folders.of_save(&SAVE).unwrap().len(), 6);
+    assert_eq!(folders.thin(&SAVE, 3, &newest).unwrap(), 2);
+    assert_eq!(folders.thin(&SAVE, 3, &newest).unwrap(), 0);
+    assert_eq!(folders.of_save(&SAVE).unwrap().len(), 4);
+    assert!(newest.exists() && old[2].exists() && old[3].exists());
+    assert_eq!(folders.thin(&SAVE, 0, &newest).unwrap(), 2);
+    assert!(newest.exists() && stay.iter().all(|f| f.exists()));
+
+    // An unknown system may be a different one each time.
+    assert!(folders.of_save(&unknown_system).unwrap().is_empty());
+    assert_eq!(folders.thin(&unknown_system, 1, &newest).unwrap(), 0);
+    assert_eq!(fs::read_dir(dir.path().join(".incomplete")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_backup_in_use_is_not_deleted_partly() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let (backup, _) = folders.create(SAVE, &mut Source::example(), options(), |_, _| true).unwrap();
+    let file = fs::File::open(backup.join("manifest.txt")).unwrap();
+    assert!(folders.delete(&backup).is_err());
+    check(&backup).unwrap();
+    drop(file);
+    folders.delete(&backup).unwrap();
+    assert!(folders.list().unwrap().is_empty());
+}

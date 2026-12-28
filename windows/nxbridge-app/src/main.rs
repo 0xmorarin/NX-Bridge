@@ -223,7 +223,8 @@ impl App {
             }
         }
         if is_running && matches!(status, Status::Connected(_)) {
-            self.saves.show(ui, &self.texts, console);
+            let shown = self.saves.show(ui, &self.texts, &self.settings, console);
+            result = result.or(shown.err().map(Err));
         }
         if let Some(result) = result {
             self.check(result);

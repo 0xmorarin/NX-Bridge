@@ -67,3 +67,6 @@ stored_wrong = 保存したファイルがSwitch側と一致しません。保�
 unsupported_save = このセーブデータはファイルが多すぎるか、使えない名前が含まれています。
 cancelled = キャンセルしました。
 not_restorable = NX Bridgeでの復元には、まだ対応していません。
+automatic = セーブデータが変わったら自動でバックアップする
+automatic_failed = 前回の自動バックアップに失敗しました: {}
+made_automatically = 自動

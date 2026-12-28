@@ -5,6 +5,8 @@
 //!   each save, and `end`.
 //! - `back-up <console> <save>` is answered by lines with the progress, and at
 //!   last `done <folder>`. Going away meanwhile cancels it.
+//! - `automatic <console>` is answered by `done` if nothing went wrong with the
+//!   latest automatic backups.
 //!
 //! Either can end with `error <word>` instead.
 
@@ -150,12 +152,14 @@ fn read_line(from: &mut impl BufRead) -> io::Result<String> {
     }
 }
 
-struct Connected {
-    id: u64,
-    client: Shared<TlsConnector>,
+#[derive(Clone)]
+pub(crate) struct Connected {
+    /// Another one after each time the console was offered.
+    pub id: u64,
+    pub client: Shared<TlsConnector>,
     /// Held while something is done with the saves, as a console has one open at
     /// a time.
-    turn: Arc<Mutex<()>>,
+    pub turn: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -168,8 +172,10 @@ struct Consoles {
 /// this one is connected to.
 #[derive(Clone)]
 pub struct BackupService {
-    settings: Arc<Settings>,
+    pub(crate) settings: Arc<Settings>,
     consoles: Arc<Mutex<Consoles>>,
+    /// What went wrong with the latest automatic backups.
+    pub(crate) failures: Arc<Mutex<HashMap<Fingerprint, SaveProblem>>>,
 }
 
 /// Ends the use of a connection for backups when dropped. One that is being
@@ -181,14 +187,14 @@ pub struct Offer {
 }
 
 /// The console may have ended a connection that was not used for a while.
-fn ask<T>(
+pub(crate) fn ask<T>(
     client: &mut Shared<TlsConnector>,
     question: impl FnMut(&mut Shared<TlsConnector>) -> Result<T, RemoteError>,
 ) -> Result<T, RemoteError> {
     retrying(client, Options::default().transfer.max_retries, question)
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -203,7 +209,7 @@ impl Drop for Offer {
 
 impl BackupService {
     pub fn new(settings: Arc<Settings>) -> Self {
-        Self { settings, consoles: Arc::default() }
+        Self { settings, consoles: Arc::default(), failures: Arc::default() }
     }
 
     /// Makes the saves of a console available.
@@ -213,6 +219,10 @@ impl BackupService {
         let id = consoles.count;
         consoles.connected.insert(console, Connected { id, client, turn: Arc::default() });
         Offer { consoles: self.consoles.clone(), console, id }
+    }
+
+    pub(crate) fn connected(&self) -> Vec<(Fingerprint, Connected)> {
+        lock(&self.consoles).connected.iter().map(|(console, c)| (*console, c.clone())).collect()
     }
 
     /// Answers other programs from now on, as long as this one runs.
@@ -259,6 +269,13 @@ impl BackupService {
         let mut words = line.split(' ');
         let request = words.next();
         let console = words.next().and_then(fingerprint_of).ok_or_else(nonsense)?;
+        if request == Some("automatic") {
+            if let Some(failure) = lock(&self.failures).get(&console) {
+                return Err(failure.clone());
+            }
+            writeln!(out, "done")?;
+            return Ok(());
+        }
         let (mut client, turn) = {
             let consoles = lock(&self.consoles);
             let connected = consoles.connected.get(&console).ok_or(SaveProblem::NotConnected)?;
@@ -275,7 +292,16 @@ impl BackupService {
             }
             Some("back-up") => {
                 let id = save_of(&mut words).ok_or_else(nonsense)?;
-                let folder = self.back_up(console, &mut client, id, out)?;
+                let mut told: Option<Instant> = None;
+                let progress = |done, total| {
+                    if told.is_some_and(|t| t.elapsed() < PROGRESS) {
+                        return true;
+                    }
+                    told = Some(Instant::now());
+                    // Fails if the other program is gone.
+                    writeln!(out, "progress {done} {total}").and_then(|()| out.flush()).is_ok()
+                };
+                let folder = self.back_up(console, &mut client, id, Options::default(), progress)?;
                 writeln!(out, "done {}", folder.display())?;
             }
             _ => return Err(nonsense()),
@@ -283,28 +309,20 @@ impl BackupService {
         Ok(())
     }
 
-    fn back_up(
+    pub(crate) fn back_up(
         &self,
         console: Fingerprint,
         client: &mut Shared<TlsConnector>,
         id: SaveId,
-        out: &mut impl Write,
+        options: Options,
+        progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<PathBuf, SaveProblem> {
         let SaveId { title, user, kind, index } = id;
         let system = ask(client, Shared::system)?;
         let save = Save { console, environment: system.environment, title, kind, user, index };
         let (root, _) = self.settings.backup_folder()?;
-        let mut told: Option<Instant> = None;
-        let progress = |done, total| {
-            if told.is_some_and(|t| t.elapsed() < PROGRESS) {
-                return true;
-            }
-            told = Some(Instant::now());
-            // Fails if the other program is gone.
-            writeln!(out, "progress {done} {total}").and_then(|()| out.flush()).is_ok()
-        };
         let mut source = ConsoleSave::new(client, id, system);
-        let (folder, _) = Folders::new(root).create(save, &mut source, Options::default(), progress)?;
+        let (folder, _) = Folders::new(root).create(save, &mut source, options, progress)?;
         Ok(folder)
     }
 }
@@ -357,6 +375,11 @@ impl BackupClient {
             let size = words.next().and_then(|w| w.parse().ok()).ok_or_else(nonsense)?;
             saves.push(SaveInfo { id, size });
         }
+    }
+
+    /// Fails if something went wrong with the latest automatic backups.
+    pub fn automatic(&self, console: Fingerprint) -> Result<(), SaveProblem> {
+        Self::next(&mut self.ask(&format!("automatic {console:?}"))?).map(drop)
     }
 
     /// Makes a backup and returns its folder. `progress` gets the bytes read and

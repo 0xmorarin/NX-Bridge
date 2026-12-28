@@ -84,6 +84,9 @@ pub struct Manifest {
     pub save: Save,
     /// When the backup was made, in seconds since 1970.
     pub created: u64,
+    /// Whether it was made without being asked for. Only those are ever deleted
+    /// without being asked for.
+    pub is_automatic: bool,
     /// The console's number for this version of the save. It was the same before
     /// and after reading. `None` if the console did not tell it.
     pub revision: Option<u64>,
@@ -154,9 +157,10 @@ impl Manifest {
         let environment = environment_words(save.environment);
         let kind = kind_word(save.kind);
         let revision = self.revision.map_or("unknown".into(), |r| format!("{r:016x}"));
+        let made = if self.is_automatic { "automatically" } else { "by-user" };
         let mut text = format!(
             "{FIRST_LINE}\nconsole {}\nenvironment {environment}\ntitle {:016x}\nkind {kind}\n\
-             user {:032x}\nindex {}\ncreated {}\nrevision {revision}\n\
+             user {:032x}\nindex {}\ncreated {}\nmade {made}\nrevision {revision}\n\
              consistency unverified\n",
             hex(&save.console.0),
             save.title,
@@ -197,6 +201,11 @@ impl Manifest {
         let user = u128::from_str_radix(field("user")?, 16).ok()?;
         let index = field("index")?.parse().ok()?;
         let created = field("created")?.parse().ok()?;
+        let is_automatic = match field("made")? {
+            "automatically" => true,
+            "by-user" => false,
+            _ => return None,
+        };
         let revision = match field("revision")? {
             "unknown" => None,
             number => Some(u64::from_str_radix(number, 16).ok()?),
@@ -205,7 +214,8 @@ impl Manifest {
             return None;
         }
         let save = Save { console, environment, title, kind, user, index };
-        let mut manifest = Self { save, created, revision, folders: Vec::new(), files: Vec::new() };
+        let mut manifest =
+            Self { save, created, is_automatic, revision, folders: Vec::new(), files: Vec::new() };
         for line in lines {
             let fields: Vec<&str> = line.split('\t').collect();
             let (stored, path) = match fields[..] {
@@ -245,6 +255,7 @@ mod tests {
         Manifest {
             save,
             created: 1_700_000_000,
+            is_automatic: false,
             revision: Some(u64::MAX),
             folders: vec![Folder { path: "/a\tb".into(), stored: "%1".into() }],
             files: vec![File {
@@ -267,6 +278,7 @@ mod tests {
         m.save.environment = Environment::EmuMmc(None);
         assert_eq!(Manifest::read(&m.write()), Some(m.clone()));
         m.save.environment = Environment::SysMmc;
+        m.is_automatic = true;
         m.revision = None;
         m.folders.clear();
         m.files.clear();

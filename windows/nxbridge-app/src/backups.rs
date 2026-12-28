@@ -28,6 +28,7 @@ struct Listed {
 struct About {
     console: String,
     time: String,
+    is_automatic: bool,
     title: u64,
     kind: Kind,
     user: u128,
@@ -65,6 +66,7 @@ fn about(settings: &Settings, manifest: &Manifest) -> About {
     About {
         console: settings.name(save.console).ok().flatten().unwrap_or_else(|| default_name(save.console)),
         time: local_time(manifest.created).unwrap_or_default().replace('.', ":"),
+        is_automatic: manifest.is_automatic,
         title: save.title,
         kind: save.kind,
         user: save.user,
@@ -116,7 +118,11 @@ pub fn environment(environment: Environment) -> String {
 fn describe(texts: &Texts, about: &About) -> String {
     let (kind, environment) = (kind(texts, about.kind, about.user), environment(about.environment));
     let title = texts.with("title_id", &format!("{:016X}", about.title));
-    format!("{title}\n{kind} · {} · {environment} · {}", about.console, size(about.len))
+    let mut text = format!("{title}\n{kind} · {} · {environment} · {}", about.console, size(about.len));
+    if about.is_automatic {
+        text = format!("{text} · {}", texts.get("made_automatically"));
+    }
+    text
 }
 
 fn damage(texts: &Texts, damage: &Damage) -> String {

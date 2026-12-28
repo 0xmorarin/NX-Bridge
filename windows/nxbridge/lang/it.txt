@@ -67,3 +67,6 @@ stored_wrong = I file salvati sono diversi da quelli sulla console. Controlla l�
 unsupported_save = Questi dati di salvataggio hanno troppi file o nomi non utilizzabili.
 cancelled = Annullato.
 not_restorable = NX Bridge non può ancora ripristinare i backup.
+automatic = Esegui il backup automatico quando i dati di salvataggio cambiano
+automatic_failed = L'ultimo backup automatico non è riuscito: {}
+made_automatically = automatico

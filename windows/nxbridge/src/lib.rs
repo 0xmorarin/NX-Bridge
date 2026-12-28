@@ -1,6 +1,7 @@
 //! Pairs this computer with consoles and keeps it connected to them.
 #![cfg(windows)]
 
+mod automatic;
 mod autostart;
 mod backups;
 mod cards;
@@ -15,6 +16,7 @@ mod session;
 mod settings;
 mod status_file;
 
+pub use automatic::Pace;
 pub use autostart::Autostart;
 pub use backups::{BackupClient, BackupService, Offer, SaveProblem};
 pub use cards::cards;

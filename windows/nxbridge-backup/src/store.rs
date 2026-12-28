@@ -230,17 +230,58 @@ impl Folders {
         &self.root
     }
 
-    /// The folder for the backups of the save's title.
-    fn for_save(&self, save: &Save) -> io::Result<PathBuf> {
+    /// Where the backups of the save's title are, in the folder of its console.
+    fn places(&self, save: &Save) -> (PathBuf, PathBuf) {
         let console = save.console.0[..8].iter().fold(String::new(), |mut name, b| {
             let _ = write!(name, "{b:02x}");
             name
         });
         let console = self.root.join(console);
-        ensure_folder(&console)?;
         let title = console.join(format!("{:016x}", save.title));
+        (console, title)
+    }
+
+    /// The folder for the backups of the save's title.
+    fn for_save(&self, save: &Save) -> io::Result<PathBuf> {
+        let (console, title) = self.places(save);
+        ensure_folder(&console)?;
         ensure_folder(&title)?;
         Ok(title)
+    }
+
+    /// All backups of one save whose description is intact. There are none of a
+    /// save in an unknown system, as those could be from another one.
+    pub fn of_save(&self, save: &Save) -> io::Result<Vec<(PathBuf, Manifest)>> {
+        let mut found = Vec::new();
+        for folder in folders_in(&self.places(save).1)? {
+            let Ok(manifest) = read_manifest(&folder) else { continue };
+            if manifest.save == *save && save.environment.is_same(manifest.save.environment) {
+                found.push((folder, manifest));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Deletes a backup. If that is interrupted, it is gone from the list, and
+    /// [`Self::remove_interrupted`] finds the rest.
+    pub fn delete(&self, backup: &Path) -> io::Result<()> {
+        let bin = self.begin()?;
+        move_new(backup, &bin.folder.join("deleted"))
+    }
+
+    /// Deletes the oldest automatic backups of a save, so that at most `keep` are
+    /// left, and returns their number. `newest` always stays, whatever the clock
+    /// said when the others were made. Those that the user asked for and those
+    /// with a damaged description stay too.
+    pub fn thin(&self, save: &Save, keep: usize, newest: &Path) -> io::Result<usize> {
+        let mut old = self.of_save(save)?;
+        old.retain(|(folder, manifest)| manifest.is_automatic && folder != newest);
+        old.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
+        let surplus = old.split_off(old.len().min(keep.saturating_sub(1)));
+        for (folder, _) in &surplus {
+            self.delete(folder)?;
+        }
+        Ok(surplus.len())
     }
 
     pub(crate) fn begin(&self) -> io::Result<Incoming> {

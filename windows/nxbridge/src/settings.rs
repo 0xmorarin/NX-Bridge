@@ -108,6 +108,15 @@ impl Settings {
         self.set_note("names", console, &clean_name(name))
     }
 
+    /// Whether changed saves of the console are backed up without being asked for.
+    pub fn is_automatic(&self, console: Fingerprint) -> bool {
+        matches!(self.note::<String>("automatic", console), Ok(Some(note)) if note == "on")
+    }
+
+    pub fn set_automatic(&self, console: Fingerprint, is_automatic: bool) -> io::Result<()> {
+        self.set_note("automatic", console, if is_automatic { "on" } else { "off" })
+    }
+
     /// The code of the language the user chose, or `None` for that of Windows.
     pub fn language(&self) -> io::Result<Option<String>> {
         let data = files::read(&self.dir.join("language"))?;
@@ -155,7 +164,7 @@ impl Settings {
 
     /// Forgets a console. It is not an error if it is not known.
     pub fn remove_console(&self, console: Fingerprint) -> io::Result<()> {
-        for folder in ["consoles", "addresses", "letters", "names"] {
+        for folder in ["consoles", "addresses", "letters", "names", "automatic"] {
             match fs::remove_file(self.dir.join(folder).join(format!("{console:?}"))) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}

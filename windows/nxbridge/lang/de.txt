@@ -67,3 +67,6 @@ stored_wrong = Die gespeicherten Dateien weichen von denen auf der Konsole ab. P
 unsupported_save = Diese Speicherdaten haben zu viele Dateien oder nicht verwendbare Namen.
 cancelled = Abgebrochen.
 not_restorable = NX Bridge kann Sicherungen noch nicht wiederherstellen.
+automatic = Geänderte Speicherdaten automatisch sichern
+automatic_failed = Die letzte automatische Sicherung ist fehlgeschlagen: {}
+made_automatically = automatisch

@@ -19,6 +19,16 @@ sysMMC and emuMMC have separate save data. NX Bridge shows the save data of the 
 
 To tell several emuMMCs apart, NX Bridge uses the place that is set in `emuMMC/emummc.ini`. It cannot notice if your boot loader starts another one than this file says, or if you use a copy of the SD card. If the file does not tell, the backup is marked as `emuMMC (?)`.
 
+## Automatic backups
+
+With **Back up automatically when save data has changed**, NX Bridge looks for changes while the console is connected: soon after connecting, and then every 15 minutes. It backs up only what has changed since the last backup, and only save data of users and of the console, not caches or received data.
+
+- If a game is running at that time, NX Bridge waits until it has ended, and then backs it up within about a minute.
+- Of each save data, the newest 20 automatic backups are kept. Backups that you made yourself are never deleted.
+- If the console cannot tell which emuMMC it runs, there are no automatic backups. You can still make them yourself.
+
+This is off until you turn it on, for each console.
+
 ## How it is separated
 
 The right to read all save data is, on this system, also the right to change it. So a second, small system module has it, and the one that talks to your network does not.
@@ -59,6 +69,16 @@ NX Bridgeは、ゲームのセーブデータをPCのフォルダーへコピー
 sysMMCとemuMMCのセーブデータは別のものです。NX Bridgeは起動しているほうのセーブデータを表示し、どちらのものかをバックアップに記録します。
 
 複数のemuMMCは、`emuMMC/emummc.ini` に設定された保存場所で見分けます。ブートローダーがこのファイルと違うemuMMCを起動した場合や、SDカードの複製を使った場合は区別できません。ファイルから分からないときは、バックアップに `emuMMC (?)` と表示します。
+
+## 自動バックアップ
+
+「**セーブデータが変わったら自動でバックアップする**」を有効にすると、Switchとの接続中にセーブデータの変化を確認します。確認するのは、接続した直後と、その後15分ごとです。前回のバックアップから変わったものだけを保存します。対象は、ユーザーと本体のセーブデータです。キャッシュや受信データは含みません。
+
+- 確認したときにゲームが起動中だった場合は、終了を待ち、終了後およそ1分以内にバックアップします。
+- 自動バックアップは、セーブデータごとに新しい20個を残し、古いものから削除します。自分で作成したバックアップを削除することはありません。
+- どのemuMMCが起動しているかを判別できない場合、自動バックアップは行いません。手動でのバックアップはできます。
+
+最初は無効です。Switchごとに有効にできます。
 
 ## 分離のしくみ
 

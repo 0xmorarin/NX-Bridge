@@ -30,11 +30,13 @@ pub struct Options {
     pub transfer: nxbridge_core::Options,
     /// How often to start again if the save changes while it is read.
     pub attempts: u32,
+    /// Whether the backup is made without being asked for.
+    pub is_automatic: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { transfer: nxbridge_core::Options::default(), attempts: 3 }
+        Self { transfer: nxbridge_core::Options::default(), attempts: 3, is_automatic: false }
     }
 }
 
@@ -195,7 +197,9 @@ fn receive<S: SaveSource, F: FnMut(u64, u64) -> bool>(
     }
     (remote.done, remote.total) = (0, total);
     let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let mut manifest = Manifest { save, created, revision, folders: Vec::new(), files: Vec::new() };
+    let is_automatic = options.is_automatic;
+    let mut manifest =
+        Manifest { save, created, is_automatic, revision, folders: Vec::new(), files: Vec::new() };
     for Item { path, stored, is_dir, meta } in &items {
         let (path, stored) = (path.clone(), stored.clone());
         if *is_dir {

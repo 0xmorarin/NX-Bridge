@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use console_sim::{Console, Pairing, SimSave, SimSaves};
-use nxbridge::{BackupClient, BackupService, SaveProblem, Settings, Shared, Timing, keep_connected, pair};
+use nxbridge::{
+    BackupClient, BackupService, Pace, SaveProblem, Settings, Shared, Timing, keep_connected, pair,
+};
 use nxbridge_backup::{Environment, Folders, Kind, check};
 use nxbridge_core::tls::Fingerprint;
 use nxbridge_core::{Remote, SaveId};
@@ -21,6 +23,11 @@ use tempfile::TempDir;
 static ONE_CONSOLE: Mutex<()> = Mutex::new(());
 
 const GAME: u64 = 0x0100_0000_0001_0000;
+const PACE: Pace = Pace {
+    waiting: Duration::from_millis(20),
+    all: Duration::from_millis(100),
+    gap: Duration::from_millis(1),
+};
 const SAVE: SaveId = SaveId { title: GAME, user: 7, kind: Kind::Account, index: 0 };
 
 struct Setup {
@@ -63,6 +70,7 @@ impl Setup {
         let name = format!("NX Bridge test {name} {}", std::process::id());
         let service = BackupService::new(self.settings.clone());
         service.start_as(&name).unwrap();
+        service.start_automatic(PACE);
         let client = BackupClient::of(&name);
         assert_eq!(client.saves(self.id), Err(SaveProblem::NotConnected));
         let ((stop, stopped), (sender, mounted)) = (channel(), channel());
@@ -87,6 +95,18 @@ impl Setup {
             test(BackupClient::of(&name), shared);
         });
         assert_eq!(client.saves(self.id), Err(SaveProblem::NotConnected));
+    }
+
+    /// Waits for a number of automatic backups, and that there are no more.
+    fn wait_for_backups(&self, count: usize) {
+        let folders = Folders::new(self.dir.path().join("backups"));
+        let start = Instant::now();
+        while folders.list().unwrap().len() < count {
+            assert!(start.elapsed() < Duration::from_secs(20), "there are not {count}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(5 * PACE.all);
+        assert_eq!(folders.list().unwrap().len(), count);
     }
 
     fn backups(&self) -> Vec<PathBuf> {
@@ -173,4 +193,68 @@ fn consoles_need_not_offer_saves() {
 fn nobody_may_be_there() {
     let client = BackupClient::of("NX Bridge test of nobody");
     assert_eq!(client.saves(Fingerprint([1; 32])), Err(SaveProblem::NotRunning));
+}
+
+#[test]
+fn changed_saves_are_backed_up_automatically() {
+    let setup = Setup::new(true);
+    setup.run("automatic", |client, _| {
+        // Not without being wanted.
+        setup.wait_for_backups(0);
+        setup.settings.set_automatic(setup.id, true).unwrap();
+        setup.wait_for_backups(1);
+        let change = |running: Vec<u64>| {
+            let mut saves = setup.saves.lock().unwrap();
+            saves.saves[0].revision += 1;
+            saves.running = running;
+        };
+        // Another title does not matter.
+        change(vec![GAME + 0x1_0000]);
+        setup.wait_for_backups(2);
+        // The title itself has to end first.
+        change(vec![GAME]);
+        setup.wait_for_backups(2);
+        assert_eq!(client.automatic(setup.id), Ok(()));
+        setup.saves.lock().unwrap().running.clear();
+        setup.wait_for_backups(3);
+        // One that the user asked for counts, and stays one.
+        setup.settings.set_automatic(setup.id, false).unwrap();
+        change(Vec::new());
+        client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
+        setup.settings.set_automatic(setup.id, true).unwrap();
+        setup.wait_for_backups(4);
+        let made = setup.backups().iter().map(|b| check(b).unwrap().is_automatic).collect::<Vec<_>>();
+        assert_eq!(made.iter().filter(|a| **a).count(), 3);
+    });
+}
+
+#[test]
+fn unknown_systems_are_not_backed_up_automatically() {
+    let setup = Setup::new(true);
+    setup.saves.lock().unwrap().is_emummc = true;
+    setup.settings.set_automatic(setup.id, true).unwrap();
+    setup.run("unknown", |client, _| {
+        setup.wait_for_backups(0);
+        client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
+        setup.wait_for_backups(1);
+    });
+}
+
+#[test]
+fn failures_of_automatic_backups_are_told() {
+    let setup = Setup::new(true);
+    // A file is where the folder should be.
+    let folder = setup.dir.path().join("backups");
+    fs::write(&folder, "").unwrap();
+    setup.settings.set_automatic(setup.id, true).unwrap();
+    setup.run("trouble", |client, _| {
+        let start = Instant::now();
+        while client.automatic(setup.id).is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_file(&folder).unwrap();
+        setup.wait_for_backups(1);
+        assert_eq!(client.automatic(setup.id), Ok(()));
+    });
 }

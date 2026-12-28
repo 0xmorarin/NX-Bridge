@@ -67,3 +67,6 @@ stored_wrong = 保存的文件与主机上的不一致。请检查存放备份�
 unsupported_save = 该存档的文件过多，或包含无法使用的名称。
 cancelled = 已取消。
 not_restorable = NX Bridge目前还不能恢复备份。
+automatic = 存档数据有变化时自动备份
+automatic_failed = 最近一次自动备份失败：{}
+made_automatically = 自动

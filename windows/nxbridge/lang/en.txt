@@ -67,3 +67,6 @@ stored_wrong = The stored files differ from those on the console. Check the driv
 unsupported_save = This save data has too many files or names that cannot be used.
 cancelled = Cancelled.
 not_restorable = NX Bridge cannot restore backups yet.
+automatic = Back up automatically when save data has changed
+automatic_failed = The latest automatic backup failed: {}
+made_automatically = automatic

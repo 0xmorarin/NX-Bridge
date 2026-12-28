@@ -67,3 +67,6 @@ stored_wrong = Los archivos guardados no coinciden con los de la consola. Compru
 unsupported_save = Estos datos de guardado tienen demasiados archivos o nombres no válidos.
 cancelled = Cancelado.
 not_restorable = NX Bridge todavía no puede restaurar copias.
+automatic = Hacer copias de seguridad automáticas cuando cambien los datos de guardado
+automatic_failed = La última copia de seguridad automática falló: {}
+made_automatically = automática
