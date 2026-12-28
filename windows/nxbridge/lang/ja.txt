@@ -70,3 +70,5 @@ not_restorable = NX Bridgeでの復元には、まだ対応していません。
 automatic = セーブデータが変わったら自動でバックアップする
 automatic_failed = 前回の自動バックアップに失敗しました: {}
 made_automatically = 自動
+delete = 削除
+delete_question = このバックアップを削除しますか？元に戻すことはできません。

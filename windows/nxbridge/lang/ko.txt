@@ -70,3 +70,5 @@ not_restorable = NX Bridge에서는 아직 백업을 복원할 수 없습니다.
 automatic = 세이브 데이터가 변경되면 자동으로 백업
 automatic_failed = 최근 자동 백업에 실패했습니다: {}
 made_automatically = 자동
+delete = 삭제
+delete_question = 이 백업을 삭제하시겠습니까? 되돌릴 수 없습니다.

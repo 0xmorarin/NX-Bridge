@@ -70,3 +70,5 @@ not_restorable = NX Bridge kann Sicherungen noch nicht wiederherstellen.
 automatic = Geänderte Speicherdaten automatisch sichern
 automatic_failed = Die letzte automatische Sicherung ist fehlgeschlagen: {}
 made_automatically = automatisch
+delete = Löschen
+delete_question = Diese Sicherung löschen? Das kann nicht rückgängig gemacht werden.

@@ -70,3 +70,5 @@ not_restorable = O NX Bridge ainda não consegue restaurar backups.
 automatic = Fazer backup automático quando os dados salvos mudarem
 automatic_failed = O último backup automático falhou: {}
 made_automatically = automático
+delete = Excluir
+delete_question = Excluir este backup? Não é possível desfazer isso.

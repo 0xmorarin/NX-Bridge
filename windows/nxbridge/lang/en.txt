@@ -70,3 +70,5 @@ not_restorable = NX Bridge cannot restore backups yet.
 automatic = Back up automatically when save data has changed
 automatic_failed = The latest automatic backup failed: {}
 made_automatically = automatic
+delete = Delete
+delete_question = Delete this backup? This cannot be undone.

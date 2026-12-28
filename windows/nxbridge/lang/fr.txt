@@ -70,3 +70,5 @@ not_restorable = NX Bridge ne peut pas encore restaurer les copies.
 automatic = Sauvegarder automatiquement les données de jeu modifiées
 automatic_failed = La dernière sauvegarde automatique a échoué : {}
 made_automatically = automatique
+delete = Supprimer
+delete_question = Supprimer cette sauvegarde ? Cette action est irréversible.

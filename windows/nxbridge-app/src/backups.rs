@@ -48,6 +48,8 @@ struct State {
     is_chosen: bool,
     list: Vec<Listed>,
     checks: HashMap<PathBuf, Check>,
+    /// The backup that the user is asked about.
+    deleting: Option<PathBuf>,
     is_choosing: bool,
     problem: Option<io::Error>,
 }
@@ -190,7 +192,7 @@ impl Backups {
         if state.list.iter().any(|b| b.about.is_some()) {
             ui.label(texts.get("not_restorable"));
         }
-        let State { list, checks, problem, .. } = &mut *state;
+        let State { list, checks, deleting, problem, .. } = &mut *state;
         for backup in list {
             ui.push_id(&backup.folder, |ui| {
                 ui.group(|ui| {
@@ -201,9 +203,24 @@ impl Backups {
                             checks.insert(backup.folder.clone(), Check::Running);
                             self.check(backup.folder.clone(), ui.ctx().clone());
                         }
+                        Some(Action::Delete) => *deleting = Some(backup.folder.clone()),
                         Some(Action::Open) => *problem = crate::open(&backup.folder).err(),
                         None => {}
                     }
+                    if deleting.as_ref() != Some(&backup.folder) {
+                        return;
+                    }
+                    ui.label(texts.get("delete_question"));
+                    ui.horizontal(|ui| {
+                        // First, so that it is not hit by clicking twice.
+                        if ui.button(texts.get("cancel")).clicked() {
+                            *deleting = None;
+                        }
+                        if ui.button(texts.get("delete")).clicked() {
+                            *deleting = None;
+                            self.delete(backup.folder.clone(), ui.ctx().clone());
+                        }
+                    });
                 });
             });
         }
@@ -227,6 +244,9 @@ impl Backups {
             let button = egui::Button::new(texts.get("check"));
             if ui.add_enabled(!matches!(result, Some(Check::Running)), button).clicked() {
                 action = Some(Action::Check);
+            }
+            if ui.button(texts.get("delete")).clicked() {
+                action = Some(Action::Delete);
             }
         });
         let error = ui.visuals().error_fg_color;
@@ -256,6 +276,19 @@ impl Backups {
         });
     }
 
+    fn delete(&self, backup: PathBuf, context: egui::Context) {
+        let (settings, state) = (self.settings.clone(), self.state.clone());
+        thread::spawn(move || {
+            let root = lock(&state).root.clone();
+            let result = Folders::new(root).delete(&backup);
+            refresh(&settings, &state);
+            let mut state = lock(&state);
+            state.checks.remove(&backup);
+            state.problem = result.err();
+            context.request_repaint();
+        });
+    }
+
     fn choose(&self, title: &'static str, context: egui::Context) {
         let (settings, state) = (self.settings.clone(), self.state.clone());
         thread::spawn(move || {
@@ -272,6 +305,7 @@ impl Backups {
 enum Action {
     Open,
     Check,
+    Delete,
 }
 
 #[cfg(test)]

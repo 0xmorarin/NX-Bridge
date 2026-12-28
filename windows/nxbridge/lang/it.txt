@@ -70,3 +70,5 @@ not_restorable = NX Bridge non può ancora ripristinare i backup.
 automatic = Esegui il backup automatico quando i dati di salvataggio cambiano
 automatic_failed = L'ultimo backup automatico non è riuscito: {}
 made_automatically = automatico
+delete = Elimina
+delete_question = Eliminare questo backup? L'operazione non può essere annullata.

@@ -70,3 +70,5 @@ not_restorable = NX Bridge kan back-ups nog niet terugzetten.
 automatic = Automatisch een back-up maken wanneer opslagdata zijn gewijzigd
 automatic_failed = De laatste automatische back-up is mislukt: {}
 made_automatically = automatisch
+delete = Verwijderen
+delete_question = Deze back-up verwijderen? Dit kan niet ongedaan worden gemaakt.

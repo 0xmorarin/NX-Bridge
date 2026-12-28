@@ -70,3 +70,5 @@ not_restorable = NX Bridge目前還不能還原備份。
 automatic = 存檔資料有變更時自動備份
 automatic_failed = 最近一次自動備份失敗：{}
 made_automatically = 自動
+delete = 刪除
+delete_question = 要刪除此備份嗎？此操作無法復原。
