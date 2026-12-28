@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
 use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame};
@@ -11,6 +12,10 @@ const STATUS_CHANGED: u16 = 2;
 const STATUS_ALREADY_EXISTS: u16 = 3;
 const STATUS_NO_SPACE: u16 = 4;
 const STATUS_CORRUPT: u16 = 5;
+/// How many parts of a file are asked for in advance. The console answers one
+/// after the other, so this has to cover only the way there and back. All of
+/// the requests must fit into its receive buffer.
+const MAX_WAITING: usize = 4;
 const MAX_MESSAGE: usize = 256;
 const DIGEST_LEN: usize = size_of::<Digest>();
 /// Longest name in UTF-16 units on FAT32 and exFAT.
@@ -143,11 +148,28 @@ impl<C: Connect> Client<C> {
         payload: Vec<u8>,
         expected: std::ops::RangeInclusive<usize>,
     ) -> Result<Vec<u8>, RemoteError> {
+        let id = self.send(kind, payload)?;
+        self.receive(id, kind, expected)
+    }
+
+    /// Sends a request and returns its id. The replies must be received in the
+    /// order of the requests.
+    fn send(&mut self, kind: Kind, payload: Vec<u8>) -> Result<u32, RemoteError> {
         let mut stream = self.stream.take().ok_or(RemoteError::Disconnected)?;
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-
         write_frame(&mut stream, &Frame { id, kind, reply: false, payload }).map_err(from_io)?;
+        self.stream = Some(stream);
+        Ok(id)
+    }
+
+    fn receive(
+        &mut self,
+        id: u32,
+        kind: Kind,
+        expected: std::ops::RangeInclusive<usize>,
+    ) -> Result<Vec<u8>, RemoteError> {
+        let mut stream = self.stream.take().ok_or(RemoteError::Disconnected)?;
         let mut reply = read_frame(&mut stream).map_err(from_io)?;
         if !reply.reply || reply.id != id || reply.kind != kind {
             return Err(protocol_error("it answers another request"));
@@ -175,6 +197,24 @@ impl<C: Connect> Client<C> {
         let text = String::from_utf8_lossy(&body[..body.len().min(MAX_MESSAGE)]);
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         Err(RemoteError::Failed(format!("{text} (code {status})")))
+    }
+
+    fn send_read(&mut self, path: &str, version: u64, offset: u64, want: usize) -> Result<u32, RemoteError> {
+        let mut payload = version.to_le_bytes().to_vec();
+        payload.extend_from_slice(&offset.to_le_bytes());
+        payload.extend_from_slice(&(want as u32).to_le_bytes());
+        payload.extend_from_slice(path.as_bytes());
+        self.send(Kind::Read, payload)
+    }
+
+    fn receive_read(&mut self, id: u32, buf: &mut [u8]) -> Result<usize, RemoteError> {
+        let body = self.receive(id, Kind::Read, DIGEST_LEN..=DIGEST_LEN + buf.len())?;
+        let (digest, data) = body.split_at(DIGEST_LEN);
+        if Sha256::digest(data)[..] != *digest {
+            return Err(RemoteError::Corrupt);
+        }
+        buf[..data.len()].copy_from_slice(data);
+        Ok(data.len())
     }
 
     fn hello(&mut self) -> Result<(), RemoteError> {
@@ -209,17 +249,44 @@ impl<C: Connect> Remote for Client<C> {
         buf: &mut [u8],
     ) -> Result<usize, RemoteError> {
         let want = buf.len().min(MAX_READ);
-        let mut payload = version.to_le_bytes().to_vec();
-        payload.extend_from_slice(&offset.to_le_bytes());
-        payload.extend_from_slice(&(want as u32).to_le_bytes());
-        payload.extend_from_slice(path.as_bytes());
-        let body = self.request(Kind::Read, payload, DIGEST_LEN..=DIGEST_LEN + want)?;
-        let (digest, data) = body.split_at(DIGEST_LEN);
-        if Sha256::digest(data)[..] != *digest {
-            return Err(RemoteError::Corrupt);
+        let id = self.send_read(path, version, offset, want)?;
+        self.receive_read(id, &mut buf[..want])
+    }
+
+    fn read_range(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
+        let len = buf.len();
+        let mut starts = (0..len).step_by(MAX_READ);
+        let mut waiting = VecDeque::new();
+        let mut done = 0;
+        let mut result = Ok(());
+        loop {
+            while waiting.len() < MAX_WAITING && result.is_ok() {
+                let Some(start) = starts.next() else { break };
+                let end = len.min(start + MAX_READ);
+                match self.send_read(path, version, offset + start as u64, end - start) {
+                    Ok(id) => waiting.push_back((id, start, end)),
+                    Err(e) => result = Err(e),
+                }
+            }
+            // After a failure too, as the console answers all of them.
+            let Some((id, start, end)) = waiting.pop_front() else { break };
+            match self.receive_read(id, &mut buf[start..end]) {
+                // Nothing counts that comes after a gap.
+                Ok(n) if result.is_ok() && done == start => done += n,
+                Ok(_) => {}
+                Err(e) => result = result.and(Err(e)),
+            }
         }
-        buf[..data.len()].copy_from_slice(data);
-        Ok(data.len())
+        match result {
+            Err(RemoteError::Disconnected) if done > 0 => Ok(done),
+            result => result.map(|()| done),
+        }
     }
 
     fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError> {

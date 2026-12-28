@@ -9,4 +9,4 @@
 // The Windows side sends records of at most this size, which keeps the buffers
 // for a connection small.
 #define MBEDTLS_SSL_IN_CONTENT_LEN 4096
-#define MBEDTLS_SSL_OUT_CONTENT_LEN 4096
+#define MBEDTLS_SSL_OUT_CONTENT_LEN 16384

@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::{offset_of, transmute};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, NTSTATUS};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -201,5 +201,3 @@ pub fn load() -> Option<Api> {
         })
     }
 }
-
-pub const NO_STRING: PCWSTR = null();

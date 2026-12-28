@@ -1,0 +1,11 @@
+[package]
+name = "nxbridge-app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Without its fonts: those of Windows cover all languages.
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "glow"] }
+nxbridge = { path = "../nxbridge" }
+nxbridge-core = { path = "../nxbridge-core" }

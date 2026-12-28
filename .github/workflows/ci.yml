@@ -74,3 +74,28 @@ jobs:
           $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec: $($p.ExitCode)" }
       - run: cargo test --locked -- --include-ignored
+
+  windows-package:
+    name: Windows package
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release -p nxbridge -p nxbridge-app
+        working-directory: windows
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp windows/target/release/{nxbridge,nxbridge-app,nxbridge-tray}.exe LICENSE dist
+          python tools/third_party.py > dist/THIRD-PARTY.txt
+          if grep -liE 'vcruntime|msvcp|api-ms-win-crt' dist/*.exe; then echo "needs a runtime"; exit 1; fi
+          (dist/nxbridge.exe 2>&1 || true) | grep -q 'nxbridge pair'
+          cd dist && sha256sum * | tee ../SHA256SUMS && mv ../SHA256SUMS .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nx-bridge-windows
+          path: dist
+          if-no-files-found: error

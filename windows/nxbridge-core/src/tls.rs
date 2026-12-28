@@ -25,7 +25,7 @@ use crate::Connect;
 const MAX_RECORD: usize = 4096;
 
 /// SHA-256 of a device's certificate.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Fingerprint(pub [u8; 32]);
 
 impl Fingerprint {

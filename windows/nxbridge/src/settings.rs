@@ -2,11 +2,26 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use nxbridge_core::tls::{Fingerprint, Identity};
 
-use crate::files;
 use crate::protect::{protect, unprotect};
+use crate::{Overview, files, status_file};
+
+/// Most that the name of a drive can hold, in UTF-16 units.
+const NAME_LEN: usize = 32;
+
+/// Makes a name fit to be that of a drive.
+fn clean_name(name: &str) -> String {
+    let mut len = 0;
+    let visible: String = name.chars().filter(|c| !c.is_control()).collect();
+    let fits = |c: &char| {
+        len += c.len_utf16();
+        len <= NAME_LEN
+    };
+    visible.trim().chars().take_while(fits).collect::<String>().trim_end().into()
+}
 
 /// The folder with this computer's identity and the consoles it knows.
 pub struct Settings {
@@ -53,14 +68,65 @@ impl Settings {
         Ok(identity)
     }
 
-    /// Where a console was last found.
-    pub fn address(&self) -> io::Result<Option<SocketAddr>> {
-        let data = files::read(&self.dir.join("address"))?;
+    /// What was noted about a console, if it makes sense.
+    fn note<T: FromStr>(&self, folder: &str, console: Fingerprint) -> io::Result<Option<T>> {
+        let data = files::read(&self.dir.join(folder).join(format!("{console:?}")))?;
         Ok(data.and_then(|d| std::str::from_utf8(&d).ok()?.trim().parse().ok()))
     }
 
-    pub fn set_address(&self, addr: SocketAddr) -> io::Result<()> {
-        files::write(&self.dir.join("address"), addr.to_string().as_bytes())
+    fn set_note(&self, folder: &str, console: Fingerprint, note: &str) -> io::Result<()> {
+        fs::create_dir_all(self.dir.join(folder))?;
+        files::write(&self.dir.join(folder).join(format!("{console:?}")), note.as_bytes())
+    }
+
+    /// Where the console was last found.
+    pub fn address(&self, console: Fingerprint) -> io::Result<Option<SocketAddr>> {
+        self.note("addresses", console)
+    }
+
+    pub fn set_address(&self, console: Fingerprint, addr: SocketAddr) -> io::Result<()> {
+        self.set_note("addresses", console, &addr.to_string())
+    }
+
+    /// The letter that the console's drive had last.
+    pub fn letter(&self, console: Fingerprint) -> io::Result<Option<char>> {
+        self.note("letters", console)
+    }
+
+    pub fn set_letter(&self, console: Fingerprint, letter: char) -> io::Result<()> {
+        self.set_note("letters", console, &letter.to_string())
+    }
+
+    /// What the user calls the console, if anything.
+    pub fn name(&self, console: Fingerprint) -> io::Result<Option<String>> {
+        let name: Option<String> = self.note("names", console)?;
+        Ok(name.map(|n| clean_name(&n)).filter(|n| !n.is_empty()))
+    }
+
+    /// Without any visible characters, the console has no name again.
+    pub fn set_name(&self, console: Fingerprint, name: &str) -> io::Result<()> {
+        self.set_note("names", console, &clean_name(name))
+    }
+
+    /// The code of the language the user chose, or `None` for that of Windows.
+    pub fn language(&self) -> io::Result<Option<String>> {
+        let data = files::read(&self.dir.join("language"))?;
+        Ok(data.and_then(|d| String::from_utf8(d).ok()).filter(|code| !code.is_empty()))
+    }
+
+    pub fn set_language(&self, code: Option<&str>) -> io::Result<()> {
+        files::write(&self.dir.join("language"), code.unwrap_or_default().as_bytes())
+    }
+
+    /// Tells other programs what [`crate::keep_connected`] is doing.
+    pub fn set_overview(&self, overview: &Overview) -> io::Result<()> {
+        files::write(&self.dir.join("status"), status_file::write(overview).as_bytes())
+    }
+
+    /// What was told last. It is old if no [`crate::Instance`] is running.
+    pub fn overview(&self) -> io::Result<Overview> {
+        let data = files::read(&self.dir.join("status"))?.unwrap_or_default();
+        Ok(status_file::read(&String::from_utf8_lossy(&data)))
     }
 
     /// Remembers a paired console.
@@ -70,10 +136,13 @@ impl Settings {
 
     /// Forgets a console. It is not an error if it is not known.
     pub fn remove_console(&self, console: Fingerprint) -> io::Result<()> {
-        match fs::remove_file(self.dir.join("consoles").join(format!("{console:?}"))) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        for folder in ["consoles", "addresses", "letters", "names"] {
+            match fs::remove_file(self.dir.join(folder).join(format!("{console:?}"))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
+        Ok(())
     }
 
     /// All paired consoles.

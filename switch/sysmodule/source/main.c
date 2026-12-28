@@ -4,16 +4,19 @@
 // small lifecycle log there. It changes no other files. Without pairing data it
 // opens no network port.
 #include <malloc.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
 #include <switch.h>
+#include <sys/socket.h>
 
 #include "net.h"
 #include "sd.h"
 
-// About 0x25000 of this is shared with the network service, and a connection
-// needs up to 0x4000.
-#define INNER_HEAP_SIZE 0x40000
+// About 0x4D000 of this is shared with the network service, and a connection
+// needs up to 0x8000.
+#define INNER_HEAP_SIZE 0x68000
 // Files in the internal directory cannot be read over the network.
 #define CERT_PATH NXB_INTERNAL_DIR "/console.crt"
 #define KEY_PATH NXB_INTERNAL_DIR "/console.key"
@@ -27,6 +30,9 @@
 #define LOG_MAX_BYTES (256 * 1024)
 #define POLL_SECONDS 5
 #define HEARTBEAT_SECONDS 600
+// Connections that sent this much are logged with the time spent on each part.
+#define LOG_TRANSFER_BYTES (20 * 1024 * 1024)
+#define LOG_TRANSFERS 20
 // A poll that takes this much longer than requested is logged as a gap.
 #define GAP_SECONDS 5
 
@@ -100,6 +106,12 @@ static u64 process_info(InfoType type)
 
 static u32 g_log_failures;
 
+static void log_line(const char *line, int n, size_t size)
+{
+    if (n <= 0 || (size_t)n >= size || R_FAILED(log_append(line, (size_t)n)))
+        g_log_failures++;
+}
+
 static void log_event(const char *event, u64 uptime_s, u64 value)
 {
     char line[256];
@@ -111,8 +123,39 @@ static void log_event(const char *event, u64 uptime_s, u64 value)
                      process_info(InfoType_UsedMemorySize), process_info(InfoType_TotalMemorySize),
                      (u64)heap.uordblks, (u64)heap.arena,
                      HOSVER_MAJOR(hos), HOSVER_MINOR(hos), HOSVER_MICRO(hos), g_log_failures);
-    if (n <= 0 || (size_t)n >= sizeof(line) || R_FAILED(log_append(line, (size_t)n)))
-        g_log_failures++;
+    log_line(line, n, sizeof(line));
+}
+
+static u64 to_ms(u64 ticks)
+{
+    return armTicksToNs(ticks) / 1000000;
+}
+
+// Shows what limits the speed. The rest of busy_ms is mostly encryption. If
+// wait_ms is most of send_ms, it is the network. No more than the smallest of
+// cwnd, window and sndbuf can be on the way during each rtt_us.
+static void log_transfer(const NetConnection *c, u64 ticks)
+{
+    static unsigned count;
+    char line[384];
+    struct tcp_info info = {0};
+    socklen_t info_len = sizeof(info);
+    int sndbuf = 0;
+    socklen_t sndbuf_len = sizeof(sndbuf);
+
+    if (c->sent < LOG_TRANSFER_BYTES || count++ >= LOG_TRANSFERS)
+        return;
+    // They stay 0 if the system does not tell.
+    getsockopt(c->fd, IPPROTO_TCP, TCP_INFO, &info, &info_len);
+    getsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &sndbuf_len);
+    int n = snprintf(line, sizeof(line),
+                     "event=transfer sent=%lu busy_ms=%lu read_ms=%lu stat_ms=%lu hash_ms=%lu send_ms=%lu sends=%lu send_waits=%lu "
+                     "wait_ms=%lu rtt_us=%u cwnd=%u window=%u resent=%u sndbuf=%d\n",
+                     c->sent, to_ms(ticks - c->recv_ticks), to_ms(g_sd_times.read), to_ms(g_sd_times.stat),
+                     to_ms(g_sd_times.hash), to_ms(c->send_ticks), c->sends, c->send_waits, to_ms(c->wait_ticks),
+                     (unsigned)info.tcpi_rtt, (unsigned)info.tcpi_snd_cwnd, (unsigned)info.tcpi_snd_wnd,
+                     (unsigned)info.tcpi_snd_rexmitpack, sndbuf);
+    log_line(line, n, sizeof(line));
 }
 
 u64 now_seconds(void)
@@ -183,7 +226,11 @@ static void serve(NxbTls *tls, NxbServer *server)
         // Only the first few, so that the log is not filled up.
         if (g_connections++ < 5)
             log_event("connected", now_seconds() - g_start, g_connections);
+        g_sd_times = (SdTimes){0};
+        connection.recv_ticks = connection.send_ticks = connection.wait_ticks = 0;
+        u64 start = armGetSystemTick();
         nxb_server_run(server, &stream);
+        log_transfer(&connection, armGetSystemTick() - start);
     }
     nxb_tls_close(tls);
     net_close(&connection);

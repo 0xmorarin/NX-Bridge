@@ -12,3 +12,9 @@ size_t sd_load(const char *path, void *buf, size_t size);
 
 // Read-only access for the protocol.
 extern const NxbPlatform SD_PLATFORM;
+
+// Ticks spent on the SD card and on checksums, for the log.
+typedef struct {
+    u64 read, stat, hash;
+} SdTimes;
+extern SdTimes g_sd_times;
