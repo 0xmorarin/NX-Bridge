@@ -259,6 +259,80 @@ fn only_automatic_backups_make_room() {
 }
 
 #[test]
+fn a_damaged_backup_does_not_count() {
+    let setup = Setup::new(true);
+    setup.settings.set_automatic(setup.id, true).unwrap();
+    setup.run("damaged", |client, _| {
+        setup.wait_for_backups(1);
+        let first = setup.backups().remove(0);
+        fs::write(first.join("files/セーブ"), b"x").unwrap();
+        setup.wait_for_backups(2);
+        assert!(check(&first).is_err());
+        assert_eq!(setup.backups().iter().filter(|b| check(b).is_ok()).count(), 1);
+        assert_eq!(client.automatic(setup.id), Ok(()));
+
+        let run = |folder: &str| {
+            let exe = env!("CARGO_BIN_EXE_nxbridge");
+            let output = std::process::Command::new(exe).args(["check-backups", folder]).output().unwrap();
+            (output.status.success(), String::from_utf8(output.stdout).unwrap())
+        };
+        let root = setup.dir.path().join("backups");
+        let (is_sound, text) = run(root.to_str().unwrap());
+        assert!(!is_sound && text.ends_with("total\tsound 1\tdamaged 1\tunfinished 0\n"), "{text}");
+        assert!(!text.contains("セーブ"), "{text}");
+        fs::remove_dir_all(&first).unwrap();
+        let (is_sound, text) = run(root.to_str().unwrap());
+        assert!(is_sound && text.ends_with("total\tsound 1\tdamaged 0\tunfinished 0\n"), "{text}");
+        assert!(!run(root.join("none").to_str().unwrap()).0);
+    });
+}
+
+/// Another system can be at the same place, with the same number for its last
+/// change.
+#[test]
+fn systems_on_the_sd_card_are_compared_after_each_start() {
+    let setup = Setup::new(true);
+    {
+        let mut saves = setup.saves.lock().unwrap();
+        (saves.is_emummc, saves.emummc_id, saves.run) = (true, Some(5), 1);
+    }
+    setup.settings.set_automatic(setup.id, true).unwrap();
+    setup.run("systems", |client, _| {
+        setup.wait_for_backups(1);
+        let opened = setup.saves.lock().unwrap().calls;
+        thread::sleep(5 * PACE.all);
+        assert_eq!(setup.saves.lock().unwrap().calls, opened, "it was read again without need");
+        // Started again, and the same as before.
+        setup.saves.lock().unwrap().run = 2;
+        let start = Instant::now();
+        while setup.saves.lock().unwrap().calls == opened {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(5));
+        }
+        setup.wait_for_backups(1);
+        // Started again as another one.
+        {
+            let mut saves = setup.saves.lock().unwrap();
+            fs::write(saves.saves[0].folder.join("セーブ"), b"of a copy").unwrap();
+            saves.run = 3;
+        }
+        setup.wait_for_backups(2);
+        // Nothing is deleted.
+        for _ in 0..KEPT {
+            let count = setup.backups().len();
+            setup.saves.lock().unwrap().saves[0].revision += 1;
+            let start = Instant::now();
+            while Folders::new(setup.dir.path().join("backups")).list().unwrap().len() == count {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        setup.wait_for_backups(2 + KEPT);
+        assert_eq!(client.automatic(setup.id), Ok(()));
+    });
+}
+
+#[test]
 fn unknown_systems_are_not_backed_up_automatically() {
     let setup = Setup::new(true);
     setup.saves.lock().unwrap().is_emummc = true;

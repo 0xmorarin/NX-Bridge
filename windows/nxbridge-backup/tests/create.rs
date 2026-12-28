@@ -562,11 +562,11 @@ fn backups_of_earlier_versions_are_kept_and_understood() {
     }
 
     // They are neither counted nor deleted, and nothing rewrites them.
-    for environment in [Environment::SysMmc, place] {
+    for (environment, deleted) in [(Environment::SysMmc, 2), (place, 0)] {
         let save = Save { environment, ..SAVE };
         assert_eq!(folders.of_save(&save).unwrap().len(), 1);
         let new = make_automatic(&folders, save, 3);
-        assert_eq!(folders.thin(&save, 1, &new[2]).unwrap(), 2);
+        assert_eq!(folders.thin(&save, 1, &new[2]).unwrap(), deleted);
     }
     assert_eq!(folders.remove_interrupted().unwrap(), 0);
     assert_eq!(put.each_ref().map(|folder| contents(folder)), before);
@@ -674,4 +674,94 @@ fn consoles_with_similar_fingerprints_are_told_apart() {
     assert_eq!(folders.thin(&SAVE, 1, &ours[2]).unwrap(), 2);
     assert!(theirs.iter().all(|f| check(f).unwrap().save == other));
     assert_eq!(folders.list().unwrap().len(), 4);
+}
+
+#[test]
+fn nothing_is_deleted_if_the_new_backup_is_damaged() {
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let made = make_automatic(&folders, SAVE, 4);
+    let files = made[3].join("files");
+    let assert_refused = || {
+        assert!(folders.thin(&SAVE, 1, &made[3]).is_err());
+        assert!(made.iter().all(|f| f.exists()));
+        let is_any = |_: &Path, _: &Manifest| true;
+        assert_eq!(folders.find_sound(&SAVE, is_any).unwrap().as_ref(), Some(&made[2]));
+    };
+    fs::write(files.join("a"), b"y").unwrap();
+    assert_refused();
+    fs::remove_file(files.join("a")).unwrap();
+    assert_refused();
+    fs::remove_dir(&files).unwrap();
+    assert_refused();
+    // The same content, but somewhere else.
+    fs::write(outside.path().join("a"), b"x").unwrap();
+    junction(&files, outside.path());
+    assert!(matches!(check(&made[3]), Err(Damage::Extra(_))));
+    assert_refused();
+    fs::remove_dir(&files).unwrap();
+    fs::create_dir(&files).unwrap();
+    fs::write(files.join("a"), b"x").unwrap();
+    assert_eq!(folders.thin(&SAVE, 1, &made[3]).unwrap(), 3);
+}
+
+/// It could be a copy, or another one that was started from the same place.
+#[test]
+fn nothing_is_deleted_of_a_system_on_the_sd_card() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let save = Save { environment: Environment::EmuMmc(Some(1)), ..SAVE };
+    let made = make_automatic(&folders, save, 4);
+    assert_eq!(folders.thin(&save, 1, &made[3]).unwrap(), 0);
+    assert!(made.iter().all(|f| f.exists()));
+}
+
+/// Takes the space of the small drive that `NXB_SMALL_DRIVE` names, and no other.
+fn fill(path: &Path) {
+    use std::io::Write as _;
+    let mut file = fs::File::create(path).unwrap();
+    let mut size = 1 << 20;
+    while size > 0 {
+        while file.write_all(&vec![1; size]).is_ok() {}
+        size /= 2;
+    }
+}
+
+#[test]
+#[ignore = "needs a small drive of its own"]
+fn a_full_drive_keeps_what_is_there() {
+    let drive = PathBuf::from(std::env::var_os("NXB_SMALL_DRIVE").expect("NXB_SMALL_DRIVE is set"));
+    let dir = TempDir::new_in(&drive).unwrap();
+    let folders = Folders::new(dir.path().join("backups"));
+    let made = make_automatic(&folders, SAVE, 3);
+    let filler = dir.path().join("filler");
+    let mut count = 0;
+    // At any time after the space was found to be enough.
+    for at in 1.. {
+        let mut source = Source::new(&[("/a", Some(&[1; 3_000_000])), ("/b", Some(&[2; 3_000_000]))]);
+        let filler = filler.clone();
+        source.on_call = Some(Box::new(move |call, _| {
+            if call == at {
+                fill(&filler);
+            }
+        }));
+        let result = create(&folders, &mut source);
+        let calls = source.calls;
+        let _ = fs::remove_file(dir.path().join("filler"));
+        match result {
+            Ok((folder, _)) => {
+                check(&folder).unwrap();
+                folders.delete(&folder).unwrap();
+            }
+            Err(BackupError::NoSpace) => count += 1,
+            Err(e) => panic!("at {at}: {e:?}"),
+        }
+        assert_nothing_new(&folders, 3);
+        assert!(made.iter().all(|f| check(f).is_ok()));
+        if calls < at {
+            break;
+        }
+    }
+    assert!(count > 10, "{count}");
 }

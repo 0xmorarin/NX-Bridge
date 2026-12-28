@@ -90,6 +90,14 @@ jobs:
           if ((Get-FileHash $msi).Hash -ne '36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19') { throw 'unexpected file' }
           $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "msiexec: $($p.ExitCode)" }
+      - name: Make a small drive that tests can fill
+        shell: pwsh
+        run: |
+          "create vdisk file=$env:RUNNER_TEMP\small.vhdx maximum=64", 'attach vdisk', 'create partition primary',
+            'format fs=ntfs quick label=small', 'assign letter=S' | Set-Content "$env:RUNNER_TEMP\small.txt"
+          diskpart /s "$env:RUNNER_TEMP\small.txt"
+          if ((Get-Volume S).FileSystemLabel -ne 'small') { throw 'there is no small drive' }
+          'NXB_SMALL_DRIVE=S:\' >> $env:GITHUB_ENV
       - run: cargo test --locked -- --include-ignored
       - run: cargo test --locked -p nxbridge-drive --features writing -- --include-ignored
       - run: cargo test --locked -p nxbridge -p nxbridge-app --features writing -- --include-ignored trash unsaved a_change

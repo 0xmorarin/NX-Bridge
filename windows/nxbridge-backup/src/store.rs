@@ -12,7 +12,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nxbridge_core::Digest;
+use nxbridge_core::{Digest, Environment};
 use sha2::{Digest as _, Sha256};
 
 use crate::manifest::{Manifest, Save};
@@ -124,14 +124,16 @@ pub fn check(folder: &Path) -> Result<Manifest, Damage> {
         return Err(Damage::Manifest);
     }
     let root = folder.join(FILES);
+    match fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Damage::Missing(FILES.into())),
+        Ok(about) if !about.is_dir() => return Err(Damage::Extra(root)),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
     let mut found = HashSet::new();
     let mut waiting = vec![(root.clone(), String::new())];
     while let Some((path, prefix)) = waiting.pop() {
-        let entries = match fs::read_dir(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Damage::Missing(FILES.into())),
-            entries => entries?,
-        };
-        for entry in entries {
+        for entry in fs::read_dir(&path)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             let stored = entry.file_name().to_str().map(|name| format!("{prefix}{name}"));
@@ -271,6 +273,20 @@ impl Folders {
         Ok(found)
     }
 
+    /// The newest backup of a save that `is_wanted` accepts and that is
+    /// [as it was made](check). Damaged ones are passed over.
+    pub fn find_sound(
+        &self,
+        save: &Save,
+        is_wanted: impl Fn(&Path, &Manifest) -> bool,
+    ) -> io::Result<Option<PathBuf>> {
+        let mut found = self.of_save(save)?;
+        found.retain(|(folder, manifest)| is_wanted(folder, manifest));
+        found.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
+        let is_sound = |(folder, manifest): &(PathBuf, Manifest)| check(folder).is_ok_and(|m| m == *manifest);
+        Ok(found.into_iter().find(is_sound).map(|(folder, _)| folder))
+    }
+
     /// Deletes a backup. If that is interrupted, it is gone from the list, and
     /// [`Self::remove_interrupted`] finds the rest.
     pub fn delete(&self, backup: &Path) -> io::Result<()> {
@@ -280,9 +296,14 @@ impl Folders {
 
     /// Deletes the oldest automatic backups of a save, so that at most `keep` are
     /// left, and returns how many it deleted. `newest` always stays, whatever the clock
-    /// said when the others were made, and without it nothing is deleted. Those
+    /// said when the others were made, and unless all of it can still be read as it
+    /// was made, nothing is deleted. Those
     /// that the user asked for, those that do not tell, and those with a damaged
     /// description stay too.
+    ///
+    /// Nothing is deleted of a system on the SD card. A copy of it, or another one
+    /// that was started from the same place, looks the same, so what seems to be
+    /// old could be the newest of its kind.
     ///
     /// One that cannot be deleted stays whole and does not keep the others from
     /// being deleted. Then the first error is returned.
@@ -290,6 +311,13 @@ impl Folders {
         let mut old = self.of_save(save)?;
         if !old.iter().any(|(folder, _)| folder == newest) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "the new backup is not there"));
+        }
+        if save.environment != Environment::SysMmc {
+            return Ok(0);
+        }
+        if let Err(damage) = check(newest) {
+            let why = format!("the new backup is damaged: {damage:?}");
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
         old.retain(|(folder, manifest)| manifest.is_automatic && folder != newest);
         old.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
@@ -343,6 +371,11 @@ impl Folders {
             }
         }
         Ok(backups)
+    }
+
+    /// Number of backups that were not finished, or are being received.
+    pub fn unfinished(&self) -> io::Result<usize> {
+        Ok(folders_in(&self.root.join(INCOMPLETE))?.len())
     }
 
     /// Deletes what is left of backups that were interrupted, for example by a

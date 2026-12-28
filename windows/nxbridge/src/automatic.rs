@@ -1,16 +1,19 @@
 //! Backs up saves that have changed, without being asked for.
 //!
 //! The number of its last change tells whether there is a backup of a save as it
-//! is now. A save whose title is running cannot be read. It is looked at more
+//! is now, and that backup must be undamaged. For a system on the SD card, which
+//! can be another one than last time, the number only counts after the save was
+//! compared with the backup once since the console was started. A save whose title is running cannot be read. It is looked at more
 //! often from then on, so that it is backed up soon after the title has ended.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nxbridge_backup::{Environment, Folders, Kind, Options, Save};
+use nxbridge_backup::{Environment, Folders, Kind, Manifest, Options, Save, check};
 use nxbridge_core::tls::Fingerprint;
-use nxbridge_core::{RemoteError, SaveId, Saves};
+use nxbridge_core::{RemoteError, SaveId, Saves, System};
 
 use crate::backups::{Connected, ask, lock};
 use crate::{BackupService, SaveProblem, Shared};
@@ -44,6 +47,8 @@ struct Watch {
     next: Instant,
     /// Saves whose title was running, or that kept changing.
     waiting: HashSet<SaveId>,
+    /// Which run of the console had which change of a save in its backup.
+    compared: HashMap<SaveId, (u64, u64)>,
 }
 
 impl BackupService {
@@ -72,7 +77,12 @@ impl BackupService {
                 continue;
             }
             let start = Instant::now();
-            let new = || Watch { id: connection.id, next: start, waiting: HashSet::new() };
+            let new = || Watch {
+                id: connection.id,
+                next: start,
+                waiting: HashSet::new(),
+                compared: HashMap::new(),
+            };
             let watch = watches.entry(console).or_insert_with(new);
             let is_full = watch.next <= start;
             if !is_full && watch.waiting.is_empty() {
@@ -117,7 +127,7 @@ impl BackupService {
             if i > 0 {
                 thread::sleep(gap);
             }
-            match self.look_at_save(console, connection, id) {
+            match self.look_at_save(console, connection, &mut watch.compared, id) {
                 Ok(()) | Err(SaveProblem::NotFound) => {
                     watch.waiting.remove(&id);
                 }
@@ -141,6 +151,7 @@ impl BackupService {
         &self,
         console: Fingerprint,
         connection: &mut Connected,
+        compared: &mut HashMap<SaveId, (u64, u64)>,
         id: SaveId,
     ) -> Result<(), SaveProblem> {
         let _turn = lock(&connection.turn);
@@ -149,7 +160,7 @@ impl BackupService {
         if !is_wanted() {
             return Err(SaveProblem::Cancelled);
         }
-        let environment = ask(client, Shared::system)?.environment;
+        let System { environment, run } = ask(client, Shared::system)?;
         if environment == Environment::EmuMmc(None) {
             // It could be another system each time, so there is no way to tell
             // what has changed, or which backups are old.
@@ -159,16 +170,34 @@ impl BackupService {
         let SaveId { title, user, kind, index } = id;
         let save = Save { console, environment, title, kind, user, index };
         let folders = Folders::new(self.settings.backup_folder()?.0);
-        if folders.of_save(&save)?.iter().any(|(_, m)| m.revision == Some(revision)) {
-            return match client.close_save() {
-                // Then it is closed as well.
-                Ok(()) | Err(RemoteError::Disconnected) => Ok(()),
-                Err(e) => Err(e.into()),
-            };
+        // Not kept open while files on this computer are read.
+        match client.close_save() {
+            // Then it is closed as well.
+            Ok(()) | Err(RemoteError::Disconnected) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let is_same_system =
+            environment == Environment::SysMmc || compared.get(&id) == Some(&(run, revision));
+        let is_present = |_: &Path, m: &Manifest| m.revision == Some(revision);
+        if is_same_system && folders.find_sound(&save, is_present)?.is_some() {
+            return Ok(());
         }
         let options = Options { is_automatic: true, ..Options::default() };
         let made = self.back_up(console, client, id, options, |_, _| is_wanted())?;
-        folders.thin(&save, KEPT, &made)?;
+        if environment == Environment::SysMmc {
+            folders.thin(&save, KEPT, &made)?;
+            return Ok(());
+        }
+        let new = check(&made).map_err(|damage| SaveProblem::Other(format!("{damage:?}")))?;
+        let is_again = |folder: &Path, m: &Manifest| {
+            folder != made && (m.revision, &m.folders, &m.files) == (new.revision, &new.folders, &new.files)
+        };
+        if folders.find_sound(&new.save, is_again)?.is_some() {
+            folders.delete(&made)?;
+        }
+        if new.revision == Some(revision) {
+            compared.insert(id, (run, revision));
+        }
         Ok(())
     }
 }
