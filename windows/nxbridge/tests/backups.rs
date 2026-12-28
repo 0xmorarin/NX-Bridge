@@ -332,6 +332,8 @@ fn systems_on_the_sd_card_are_compared_after_each_start() {
             assert!(start.elapsed() < Duration::from_secs(20));
             thread::sleep(Duration::from_millis(5));
         }
+        // Waits until it was compared, as starting again would interrupt that.
+        client.saves(setup.id).unwrap();
         setup.wait_for_backups(1);
         // Started again as another one.
         {
@@ -353,7 +355,8 @@ fn systems_on_the_sd_card_are_compared_after_each_start() {
         setup.wait_for_backups(2 + KEPT);
         assert_eq!(client.automatic(setup.id), Ok(()));
         // Those that turned out to be needless do not count.
-        assert_eq!(setup.events().len(), 2 + KEPT);
+        let event = Event::BackedUp { save: SAVE, is_automatic: true };
+        assert_eq!(setup.events(), vec![event; 2 + KEPT]);
     });
 }
 
