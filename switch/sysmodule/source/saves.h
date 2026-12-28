@@ -1,6 +1,15 @@
 #pragma once
 #include "nxb_saves.h"
 
+// How long the answers took, in ticks. Opening is mostly the look whether the
+// title runs.
+typedef struct {
+    uint64_t opens, open, longest_open;
+    uint64_t others, other, longest_other;
+    uint64_t failures;
+} SavesTimes;
+extern SavesTimes g_saves_times;
+
 // Asks the module that reads saves. Everything else works without it.
 extern NxbSavesPort SAVES_PORT;
 

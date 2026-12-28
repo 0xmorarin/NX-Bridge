@@ -768,6 +768,8 @@ static void test_everything_is_answered(void)
         assert(g_data[i] == (u8)(i / 7));
     assert(ask(NxbSavesOp_Read, GAME, "/none", 0, 10) == NxbSaves_NotFound);
     assert(ask(NxbSavesOp_Close, GAME, "", 0, 0) == NxbSaves_Ok && g_open_saves == 0);
+    assert(g_saves_times.opens == 1 && g_saves_times.others == 6 && g_saves_times.failures == 0);
+    assert(g_saves_times.longest_open == g_saves_times.open && g_saves_times.longest_other <= g_saves_times.other);
     close_all();
     // A later connection.
     assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Ok);
@@ -916,6 +918,7 @@ static void test_a_stuck_reader_is_given_up(void)
     for (int i = 0; i < 100; i++)
         assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Failed);
     assert(now() - start < SECOND);
+    assert(g_saves_times.opens == 1 && g_saves_times.others == 0 && g_saves_times.failures == 101);
     SAVES_PORT.close(SAVES_PORT.ctx);
     assert(ask(NxbSavesOp_Info, GAME, "", 0, 0) == NxbSaves_Failed);
     pthread_mutex_unlock(&g_disk);

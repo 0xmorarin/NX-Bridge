@@ -29,6 +29,7 @@ static Handle g_session = INVALID_HANDLE;
 static Handle g_unfinished = INVALID_HANDLE;
 // Until then nothing is asked.
 static u64 g_pause_end;
+SavesTimes g_saves_times;
 
 static u64 now_ns(void)
 {
@@ -154,6 +155,18 @@ static bool ask(void *data, NxbSavesReply *reply, u64 deadline)
     return true;
 }
 
+static void add_time(const NxbSavesRequest *request, u64 ticks)
+{
+    SavesTimes *t = &g_saves_times;
+    bool is_open = request->op == NxbSavesOp_Open;
+    u64 *longest = is_open ? &t->longest_open : &t->longest_other;
+
+    *(is_open ? &t->opens : &t->others) += 1;
+    *(is_open ? &t->open : &t->other) += ticks;
+    if (ticks > *longest)
+        *longest = ticks;
+}
+
 static bool saves_call(void *ctx, const NxbSavesRequest *request, void *data, NxbSavesReply *reply)
 {
     u64 deadline = now_ns() + ANSWER_NS;
@@ -168,10 +181,14 @@ static bool saves_call(void *ctx, const NxbSavesRequest *request, void *data, Nx
             continue;
         }
         g_shared.request = *request;
-        if (ask(data, reply, deadline))
+        u64 start = armGetSystemTick();
+        if (ask(data, reply, deadline)) {
+            add_time(request, armGetSystemTick() - start);
             return true;
+        }
         saves_close(ctx);
     }
+    g_saves_times.failures++;
     *reply = (NxbSavesReply){.result = NxbSaves_Failed};
     return true;
 }

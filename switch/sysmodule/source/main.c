@@ -35,6 +35,9 @@
 // Connections that sent this much are logged with the time spent on each part.
 #define LOG_TRANSFER_BYTES (20 * 1024 * 1024)
 #define LOG_TRANSFERS 20
+// The same for saves, at most this often.
+#define LOG_SAVES_SECONDS 60
+#define LOG_SAVES 100
 // A poll that takes this much longer than requested is logged as a gap.
 #define GAP_SECONDS 5
 
@@ -160,6 +163,26 @@ static void log_transfer(const NetConnection *c, u64 ticks)
     log_line(line, n, sizeof(line));
 }
 
+static void log_saves(u64 uptime_s)
+{
+    static unsigned count;
+    static u64 last;
+    char line[256];
+    SavesTimes t = g_saves_times;
+
+    if (t.opens + t.others + t.failures == 0 || uptime_s - last < LOG_SAVES_SECONDS || count >= LOG_SAVES)
+        return;
+    count++;
+    last = uptime_s;
+    g_saves_times = (SavesTimes){0};
+    int n = snprintf(line, sizeof(line),
+                     "event=saves uptime_s=%lu opens=%lu open_ms=%lu longest_open_ms=%lu others=%lu other_ms=%lu "
+                     "longest_other_ms=%lu failures=%lu\n",
+                     uptime_s, t.opens, to_ms(t.open), to_ms(t.longest_open), t.others, to_ms(t.other),
+                     to_ms(t.longest_other), t.failures);
+    log_line(line, n, sizeof(line));
+}
+
 u64 now_seconds(void)
 {
     return armTicksToNs(armGetSystemTick()) / 1000000000UL;
@@ -183,6 +206,7 @@ void on_tick(void)
         g_heartbeat = now;
         log_event("heartbeat", now - g_start, g_connections);
     }
+    log_saves(now - g_start);
 }
 
 bool nxb_random(void *buf, size_t len)
