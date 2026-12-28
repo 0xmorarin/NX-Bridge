@@ -21,7 +21,7 @@ struct State {
     files: Mutex<BTreeMap<String, Option<Vec<u8>>>>,
     offline: AtomicBool,
     reconnects: AtomicUsize,
-    damaged_reads: AtomicUsize,
+    damaged_reads: Mutex<usize>,
 }
 
 struct Console(Arc<State>);
@@ -39,8 +39,9 @@ impl Remote for Console {
 
     fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError> {
         self.online()?;
-        if self.0.damaged_reads.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
-        {
+        let mut damaged = self.0.damaged_reads.lock().unwrap();
+        if *damaged > 0 {
+            *damaged -= 1;
             return Err(RemoteError::Corrupt);
         }
         let files = self.0.files.lock().unwrap();
@@ -216,9 +217,9 @@ fn reports_a_lost_console_and_recovers() {
 #[ignore = "needs WinFsp"]
 fn never_passes_on_damaged_data() {
     let (_drive, root, state) = mount();
-    state.damaged_reads.store(2, Ordering::SeqCst);
+    *state.damaged_reads.lock().unwrap() = 2;
     assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello");
-    state.damaged_reads.store(usize::MAX, Ordering::SeqCst);
+    *state.damaged_reads.lock().unwrap() = usize::MAX;
     assert!(fs::read(root.join("hello.txt")).is_err());
 }
 
