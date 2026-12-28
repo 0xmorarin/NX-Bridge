@@ -33,7 +33,7 @@ pub use pairing::{PairError, pair, remove_others, reset, unpair};
 #[cfg(feature = "writing")]
 pub use session::mount_writable;
 pub use session::{
-    ConnectError, Overview, PORT, Problem, Shared, Status, Timing, default_name, find_console,
+    ConnectError, Overview, PORT, Problem, Shared, Status, Timing, Traffic, default_name, find_console,
     keep_connected, mount_console,
 };
 pub use settings::Settings;

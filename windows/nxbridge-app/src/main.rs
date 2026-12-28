@@ -17,13 +17,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use backups::Backups;
 use eframe::egui::{self, Color32};
 use nxbridge::{
-    Autostart, Instance, LANGUAGES, Overview, Problem, Settings, Status, Texts, cards, default_name,
-    is_running, pair,
+    Autostart, BackupClient, Instance, LANGUAGES, Overview, Problem, Settings, Status, Texts, Traffic, cards,
+    default_name, is_running, pair,
 };
 use nxbridge_core::tls::Fingerprint;
 use saves::AllSaves;
@@ -42,6 +42,8 @@ struct Outside {
     overview: Overview,
     cards: Vec<String>,
     is_autostart: bool,
+    /// Only of consoles with which something is transferred.
+    speeds: Vec<(Fingerprint, Traffic)>,
 }
 
 #[derive(Default)]
@@ -103,7 +105,43 @@ fn look_outside(settings: &Settings) -> Outside {
     }
     overview.consoles.sort_by_key(|(c, _)| c.0);
     let is_autostart = autostart().and_then(|a| a.is_enabled()).unwrap_or(false);
-    Outside { is_running, overview, cards: cards(), is_autostart }
+    Outside { is_running, overview, cards: cards(), is_autostart, speeds: Vec::new() }
+}
+
+/// What was last known of each console, to find out how fast it transfers.
+#[derive(Default)]
+struct Meter(HashMap<Fingerprint, (Instant, Traffic)>);
+
+impl Meter {
+    /// Bytes per second since the last time, or `None` if there were none.
+    fn speed(&mut self, console: Fingerprint, now: Instant, traffic: Traffic) -> Option<Traffic> {
+        let (then, before) = self.0.insert(console, (now, traffic))?;
+        let seconds = now.duration_since(then).as_secs_f64();
+        // It starts at 0 again with each connection.
+        let speed = |now: u64, before: u64| match now.checked_sub(before) {
+            Some(n) if seconds > 0.0 => (n as f64 / seconds) as u64,
+            _ => 0,
+        };
+        let received = speed(traffic.received, before.received);
+        let speed = Traffic { received, sent: speed(traffic.sent, before.sent) };
+        (speed != Traffic::default()).then_some(speed)
+    }
+
+    fn look(&mut self, overview: &Overview) -> Vec<(Fingerprint, Traffic)> {
+        let is_connected = |status: &Status| matches!(status, Status::Connected(_));
+        let connected: Vec<_> =
+            overview.consoles.iter().filter(|(_, status)| is_connected(status)).map(|(c, _)| *c).collect();
+        self.0.retain(|console, _| connected.contains(console));
+        let client = BackupClient::default();
+        let speed = |c| Some((c, self.speed(c, Instant::now(), client.traffic(c).ok()?)?));
+        connected.into_iter().filter_map(speed).collect()
+    }
+}
+
+fn describe_speed(texts: &Texts, speed: Traffic) -> Vec<String> {
+    let all = [("receiving", speed.received), ("sending", speed.sent)];
+    let is_shown = all.into_iter().filter(|(_, n)| *n > 0);
+    is_shown.map(|(key, n)| texts.with(key, &format!("{}/s", backups::size(n)))).collect()
 }
 
 impl App {
@@ -113,8 +151,10 @@ impl App {
         let (s, to, ctx) = (settings.clone(), shared.clone(), context.clone());
         // Drives can take long to answer, which must not stop the window.
         thread::spawn(move || {
+            let mut meter = Meter::default();
             loop {
-                let outside = look_outside(&s);
+                let mut outside = look_outside(&s);
+                outside.speeds = meter.look(&outside.overview);
                 let is_new = lock(&to).outside != outside;
                 if is_new {
                     lock(&to).outside = outside;
@@ -185,6 +225,10 @@ impl App {
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
                 self.show_console(ui, *console, status, outside.is_running);
+                let speed = outside.speeds.iter().find(|(c, _)| c == console);
+                for text in speed.iter().flat_map(|(_, speed)| describe_speed(&self.texts, *speed)) {
+                    ui.label(text);
+                }
             });
         }
         if !outside.overview.consoles.is_empty() {
@@ -391,4 +435,37 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_being_transferred_has_a_speed() {
+        let (mut meter, start) = (Meter::default(), Instant::now());
+        let console = Fingerprint([1; 32]);
+        let mut speed = |seconds, received, sent| {
+            meter.speed(console, start + Duration::from_secs(seconds), Traffic { received, sent })
+        };
+        // What was transferred before is no speed.
+        assert_eq!(speed(0, 5_000_000, 0), None);
+        assert_eq!(speed(2, 9_000_000, 0), Some(Traffic { received: 2_000_000, sent: 0 }));
+        assert_eq!(speed(3, 9_000_000, 500), Some(Traffic { received: 0, sent: 500 }));
+        assert_eq!(speed(4, 9_000_000, 500), None);
+        // A new connection.
+        assert_eq!(speed(5, 1000, 0), None);
+        assert_eq!(speed(6, 3000, 0), Some(Traffic { received: 2000, sent: 0 }));
+        assert_eq!(speed(6, 4000, 0), None);
+    }
+
+    #[test]
+    fn speeds_are_described_in_every_language() {
+        for (code, ..) in &LANGUAGES {
+            let texts = Texts::for_names([*code]);
+            let all = describe_speed(&texts, Traffic { received: 2_000_000, sent: 3_000_000 });
+            assert!(matches!(&all[..], [a, b] if a.contains("2.0 MB/s") && b.contains("3.0 MB/s")), "{code}");
+            assert_eq!(describe_speed(&texts, Traffic { received: 0, sent: 1 }).len(), 1);
+        }
+    }
 }

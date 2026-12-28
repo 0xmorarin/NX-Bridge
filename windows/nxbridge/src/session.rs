@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ScopedJoinHandle};
@@ -85,18 +86,51 @@ pub fn find_console(
 }
 
 /// A connection used by the drive, for backups and by [`keep_connected`].
-pub struct Shared<C: Connect>(pub(crate) Arc<Mutex<Client<C>>>);
+pub struct Shared<C: Connect> {
+    client: Arc<Mutex<Client<C>>>,
+    counters: Arc<Counters>,
+}
+
+/// Content of files that has been transferred since the connection was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub received: u64,
+    pub sent: u64,
+}
+
+/// Apart from the client, which is locked while it waits for the console.
+#[derive(Default)]
+struct Counters {
+    received: AtomicU64,
+    sent: AtomicU64,
+}
 
 impl<C: Connect> Clone for Shared<C> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self { client: self.client.clone(), counters: self.counters.clone() }
     }
 }
 
 impl<C: Connect> Shared<C> {
+    pub(crate) fn new(client: Client<C>) -> Self {
+        Self { client: Arc::new(Mutex::new(client)), counters: Arc::default() }
+    }
+
+    /// Does not wait for what the connection is used for.
+    pub(crate) fn traffic(&self) -> Traffic {
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        Traffic { received: get(&self.counters.received), sent: get(&self.counters.sent) }
+    }
+
+    fn received(&self, result: Result<usize, RemoteError>) -> Result<usize, RemoteError> {
+        let count = *result.as_ref().unwrap_or(&0);
+        self.counters.received.fetch_add(count as u64, Ordering::Relaxed);
+        result
+    }
+
     fn lock(&self) -> MutexGuard<'_, Client<C>> {
         // A client drops its connection before anything that could panic.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.client.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the console answers, if need be on a new connection.
@@ -118,7 +152,8 @@ impl<C: Connect> Remote for Shared<C> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, RemoteError> {
-        self.lock().read_at(path, version, offset, buf)
+        let result = self.lock().read_at(path, version, offset, buf);
+        self.received(result)
     }
 
     fn read_range(
@@ -128,7 +163,8 @@ impl<C: Connect> Remote for Shared<C> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, RemoteError> {
-        self.lock().read_range(path, version, offset, buf)
+        let result = self.lock().read_range(path, version, offset, buf);
+        self.received(result)
     }
 
     fn volume(&mut self) -> Result<Volume, RemoteError> {
@@ -168,7 +204,8 @@ impl<C: Connect> Saves for Shared<C> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, RemoteError> {
-        self.lock().read_save(path, revision, offset, buf)
+        let result = self.lock().read_save(path, revision, offset, buf);
+        self.received(result)
     }
 
     fn close_save(&mut self) -> Result<(), RemoteError> {
@@ -201,7 +238,9 @@ impl<C: Connect> Store for Shared<C> {
     }
 
     fn append(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), RemoteError> {
-        self.lock().append(id, offset, data)
+        self.lock().append(id, offset, data)?;
+        self.counters.sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     fn check(&mut self, id: u64, offset: u64, len: u32) -> Result<Digest, RemoteError> {
@@ -546,7 +585,7 @@ where
             match self.connect(console, &mut others) {
                 Err(e) => report(Status::Waiting(e.into())),
                 Ok((client, _claim)) => {
-                    let client = Shared(Arc::new(Mutex::new(client)));
+                    let client = Shared::new(client);
                     match (self.mount)(console, client.clone()) {
                         Err(e) => report(Status::Waiting(e.into())),
                         Ok((drive, place)) => {

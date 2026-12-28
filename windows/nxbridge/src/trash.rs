@@ -123,8 +123,8 @@ mod tests {
     use std::fs;
     use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpStream};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use console_sim::Console;
@@ -177,7 +177,7 @@ mod tests {
         let loses = Arc::new(AtomicBool::new(false));
         let mut client = Client::new(Lossy(console.addr, loses.clone()));
         client.reconnect().unwrap();
-        let mut shared = Shared(Arc::new(Mutex::new(client)));
+        let mut shared = Shared::new(client);
         let ids = ["/a", "/b"].map(|path| {
             let what = Subject::File(shared.stat(path).unwrap().version);
             once(&mut shared, 1, |c, ticket| c.trash(ticket, path, what)).unwrap()

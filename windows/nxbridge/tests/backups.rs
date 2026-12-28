@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use console_sim::{Console, Pairing, SimSave, SimSaves};
 use nxbridge::{
-    BackupClient, BackupService, KEPT, Pace, SaveProblem, Settings, Shared, Timing, keep_connected, pair,
+    BackupClient, BackupService, KEPT, Pace, SaveProblem, Settings, Shared, Timing, Traffic, keep_connected,
+    pair,
 };
 use nxbridge_backup::{Environment, Folders, Kind, check};
 use nxbridge_core::tls::Fingerprint;
@@ -127,6 +128,7 @@ fn another_program_gets_a_backup() {
         let (environment, saves) = client.saves(setup.id).unwrap();
         assert_eq!(environment, Environment::SysMmc);
         assert_eq!(saves.iter().map(|s| s.id).collect::<Vec<_>>(), [SAVE]);
+        assert_eq!(client.traffic(setup.id), Ok(Traffic::default()));
 
         let mut told = Vec::new();
         let folder = client.back_up(setup.id, &SAVE, |done, total| {
@@ -139,7 +141,11 @@ fn another_program_gets_a_backup() {
         let manifest = check(&folder).unwrap();
         assert_eq!((manifest.save.console, manifest.save.title), (setup.id, GAME));
         // The drive uses the same connection.
-        assert_eq!(drive.stat("/hello.txt").unwrap().len, 5);
+        let version = drive.stat("/hello.txt").unwrap().version;
+        let before = client.traffic(setup.id).unwrap();
+        assert!(before.received >= 3_000_000 && before.sent == 0, "{before:?}");
+        assert_eq!(drive.read_at("/hello.txt", version, 0, &mut [0; 5]), Ok(5));
+        assert_eq!(client.traffic(setup.id), Ok(Traffic { received: before.received + 5, sent: 0 }));
     });
 }
 

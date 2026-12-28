@@ -5,6 +5,8 @@
 //!   each save, and `end`.
 //! - `back-up <console> <save>` is answered by lines with the progress, and at
 //!   last `done <folder>`. Going away meanwhile cancels it.
+//! - `traffic <console>` is answered by the number of bytes that were received and
+//!   sent on the connection, whatever else is going on.
 //! - `automatic <console>` is answered by `done` if nothing went wrong with the
 //!   latest automatic backups.
 //!
@@ -28,7 +30,7 @@ use nxbridge_core::{Connect, RemoteError, SaveId, SaveInfo, Saves, retrying};
 
 use crate::pipe::{self, Listener};
 use crate::status_file::fingerprint_of;
-use crate::{Settings, Shared};
+use crate::{Settings, Shared, Traffic};
 
 const NAME: &str = "NX Bridge backups";
 /// Longer than any line, which bounds the memory used.
@@ -293,6 +295,10 @@ impl BackupService {
             let connected = consoles.connected.get(&console).ok_or(SaveProblem::NotConnected)?;
             (connected.client.clone(), connected.turn.clone())
         };
+        if request == Some("traffic") {
+            let Traffic { received, sent } = client.traffic();
+            return Ok(writeln!(out, "{received} {sent}")?);
+        }
         #[cfg(feature = "writing")]
         if let Some(result) = crate::trash::carry_out(request, &mut words, &mut client, out) {
             return result;
@@ -373,6 +379,15 @@ impl BackupClient {
             Some(words) => Err(SaveProblem::of(words)),
             None => Ok(line),
         }
+    }
+
+    /// How much has been transferred, whatever else is going on.
+    pub fn traffic(&self, console: Fingerprint) -> Result<Traffic, SaveProblem> {
+        let line = Self::next(&mut self.ask(&format!("traffic {console:?}"))?)?;
+        let traffic = line.split_once(' ').and_then(|(received, sent)| {
+            Some(Traffic { received: received.parse().ok()?, sent: sent.parse().ok()? })
+        });
+        traffic.ok_or_else(|| SaveProblem::Other("the answer makes no sense".into()))
     }
 
     /// The system that the console runs, and its saves.
