@@ -1,5 +1,6 @@
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use nxbridge_core::tls::{Fingerprint, Identity};
@@ -37,6 +38,16 @@ impl Settings {
         files::write(&key_path, &protect(identity.key())?)?;
         files::write(&cert_path, identity.cert())?;
         Ok(identity)
+    }
+
+    /// Where a console was last found.
+    pub fn address(&self) -> io::Result<Option<SocketAddr>> {
+        let data = files::read(&self.dir.join("address"))?;
+        Ok(data.and_then(|d| std::str::from_utf8(&d).ok()?.trim().parse().ok()))
+    }
+
+    pub fn set_address(&self, addr: SocketAddr) -> io::Result<()> {
+        files::write(&self.dir.join("address"), addr.to_string().as_bytes())
     }
 
     /// Remembers a paired console.
