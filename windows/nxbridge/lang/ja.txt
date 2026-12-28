@@ -44,6 +44,7 @@ activity_failed = バックアップできませんでした: {}
 backups = バックアップ
 backup_folder = フォルダー: {}
 change_folder = 変更…
+search = 検索
 check = 検査
 checking = 検査しています…
 check_good = すべてのファイルがバックアップ時のままです。

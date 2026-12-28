@@ -44,6 +44,7 @@ activity_failed = Échec de la sauvegarde : {}
 backups = Sauvegardes
 backup_folder = Dossier : {}
 change_folder = Modifier…
+search = Rechercher
 check = Vérifier
 checking = Vérification…
 check_good = Tous les fichiers sont tels qu'ils ont été sauvegardés.

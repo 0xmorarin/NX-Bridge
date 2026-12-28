@@ -44,6 +44,7 @@ activity_failed = Backup non riuscito: {}
 backups = Backup
 backup_folder = Cartella: {}
 change_folder = Cambia…
+search = Cerca
 check = Verifica
 checking = Verifica in corso…
 check_good = Tutti i file sono come quando sono stati salvati.

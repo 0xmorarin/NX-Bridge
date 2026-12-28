@@ -44,6 +44,7 @@ activity_failed = 备份失败：{}
 backups = 备份
 backup_folder = 文件夹：{}
 change_folder = 更改…
+search = 搜索
 check = 检查
 checking = 正在检查…
 check_good = 所有文件都与备份时相同。

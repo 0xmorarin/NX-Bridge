@@ -44,6 +44,7 @@ activity_failed = Error en la copia de seguridad: {}
 backups = Copias de seguridad
 backup_folder = Carpeta: {}
 change_folder = Cambiar…
+search = Buscar
 check = Comprobar
 checking = Comprobando…
 check_good = Todos los archivos están como cuando se copiaron.

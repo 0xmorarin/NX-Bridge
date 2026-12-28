@@ -44,6 +44,7 @@ activity_failed = Не удалось создать резервную копи
 backups = Резервные копии
 backup_folder = Папка: {}
 change_folder = Изменить…
+search = Поиск
 check = Проверить
 checking = Проверка…
 check_good = Все файлы такие же, как при копировании.

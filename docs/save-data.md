@@ -19,6 +19,12 @@ sysMMC and emuMMC have separate save data. NX Bridge shows the save data of the 
 
 To tell several emuMMCs apart, NX Bridge uses the place that is set in `emuMMC/emummc.ini`. It cannot notice if your boot loader starts another one than this file says, or if you use a copy of the SD card. If the file does not tell, the backup is marked as `emuMMC (?)`.
 
+## Where backups are
+
+Each backup is a folder of its own, with a description and, in the folder `files`, the save data exactly as it was on the console. Open it from the window of NX Bridge. **Check** compares it with its description.
+
+If there are more than a few, you can search for a title ID, a date, a user, or the name of a console. **Activity** shows which backups were made lately, and which failed and why.
+
 ## Automatic backups
 
 With **Back up automatically when save data has changed**, NX Bridge looks for changes while the console is connected: soon after connecting, and then every 15 minutes. It backs up only what has changed since the last backup, and only save data of users and of the console, not caches or received data.
@@ -73,6 +79,12 @@ NX Bridgeは、ゲームのセーブデータをPCのフォルダーへコピー
 sysMMCとemuMMCのセーブデータは別のものです。NX Bridgeは起動しているほうのセーブデータを表示し、どちらのものかをバックアップに記録します。
 
 複数のemuMMCは、`emuMMC/emummc.ini` に設定された保存場所で見分けます。ブートローダーがこのファイルと違うemuMMCを起動した場合や、SDカードの複製を使った場合は区別できません。ファイルから分からないときは、バックアップに `emuMMC (?)` と表示します。
+
+## バックアップの保存場所
+
+バックアップは1件ごとに独立したフォルダーです。説明ファイルと、`files` フォルダーに入ったセーブデータ（Switchにあったままの内容）で構成されます。NX Bridgeの画面から開けます。「**検査**」を選ぶと、内容を説明ファイルと照合します。
+
+件数が増えると、タイトルID、日付、ユーザー、Switchの名前で検索できます。「**最近の操作**」には、最近作成したバックアップと、失敗したものの理由が表示されます。
 
 ## 自動バックアップ
 

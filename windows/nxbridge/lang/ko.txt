@@ -44,6 +44,7 @@ activity_failed = 백업 실패: {}
 backups = 백업
 backup_folder = 폴더: {}
 change_folder = 변경…
+search = 검색
 check = 검사
 checking = 검사 중…
 check_good = 모든 파일이 백업했을 때와 같습니다.

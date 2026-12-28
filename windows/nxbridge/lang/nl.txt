@@ -44,6 +44,7 @@ activity_failed = Back-up mislukt: {}
 backups = Back-ups
 backup_folder = Map: {}
 change_folder = Wijzigen…
+search = Zoeken
 check = Controleren
 checking = Bezig met controleren…
 check_good = Alle bestanden zijn zoals ze zijn opgeslagen.

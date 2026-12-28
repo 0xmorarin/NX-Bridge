@@ -14,6 +14,8 @@ use nxbridge_backup::{Damage, Environment, Folders, Kind, Manifest, check, local
 use crate::folder_dialog::choose_folder;
 
 const REFRESH: Duration = Duration::from_secs(5);
+/// So many are found without searching.
+const FEW: usize = 5;
 
 /// A backup in the list.
 #[derive(Clone, PartialEq)]
@@ -48,6 +50,8 @@ struct State {
     is_chosen: bool,
     list: Vec<Listed>,
     checks: HashMap<PathBuf, Check>,
+    /// What the user looks for.
+    search: String,
     /// The backup that the user is asked about.
     deleting: Option<PathBuf>,
     is_choosing: bool,
@@ -127,6 +131,14 @@ fn describe(texts: &Texts, about: &About) -> String {
     text
 }
 
+/// Whether everything that the user looks for is in the text about a backup. One
+/// with a damaged description is always shown, as nobody knows what it is.
+fn is_wanted(texts: &Texts, backup: &Listed, search: &str) -> bool {
+    let Some(about) = &backup.about else { return true };
+    let text = format!("{}\n{}", about.time, describe(texts, about)).to_lowercase();
+    search.to_lowercase().split_whitespace().all(|word| text.contains(word))
+}
+
 fn damage(texts: &Texts, damage: &Damage) -> String {
     let what = match damage {
         Damage::Manifest => texts.get("damage_manifest").into(),
@@ -157,7 +169,7 @@ impl Backups {
     /// Everything shown that is not from the [`Texts`].
     pub fn names(&self) -> String {
         let state = lock(&self.state);
-        let mut text = state.root.display().to_string();
+        let mut text = format!("{}{}", state.root.display(), state.search);
         text.extend(state.list.iter().filter_map(|b| b.about.as_ref()).map(|a| a.console.as_str()));
         for result in state.checks.values() {
             let Check::Done(result) = result else { continue };
@@ -193,8 +205,17 @@ impl Backups {
         if state.list.iter().any(|b| b.about.is_some()) {
             ui.label(texts.get("not_restorable"));
         }
-        let State { list, checks, deleting, problem, .. } = &mut *state;
-        for backup in list {
+        let State { list, checks, search, deleting, problem, .. } = &mut *state;
+        if list.len() > FEW {
+            ui.horizontal(|ui| {
+                let label = ui.label(texts.get("search"));
+                ui.text_edit_singleline(search).labelled_by(label.id);
+            });
+        } else {
+            search.clear();
+        }
+        let is_shown = |b: &&Listed| is_wanted(texts, b, search);
+        for backup in list.iter().filter(is_shown) {
             ui.push_id(&backup.folder, |ui| {
                 ui.group(|ui| {
                     ui.set_width(ui.available_width());
@@ -312,6 +333,30 @@ enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backups_are_found_by_what_is_shown_of_them() {
+        let texts = Texts::for_names(["en"]);
+        let about = About {
+            console: "Living room".into(),
+            time: "2026-12-29 08:15:00".into(),
+            is_automatic: true,
+            title: 0xABC0,
+            kind: Kind::Account,
+            user: 7,
+            environment: Environment::SysMmc,
+            len: 1,
+        };
+        let mut backup = Listed { folder: PathBuf::new(), about: Some(about) };
+        for search in ["", " ", "abc0", "2026-12-29", "living AUTOMATIC", "room 08:15"] {
+            assert!(is_wanted(&texts, &backup, search), "{search}");
+        }
+        for search in ["abc1", "2026-12-30", "living emummc"] {
+            assert!(!is_wanted(&texts, &backup, search), "{search}");
+        }
+        backup.about = None;
+        assert!(is_wanted(&texts, &backup, "abc1"));
+    }
 
     #[test]
     fn the_folder_can_be_chosen_before_the_first_backup() {
