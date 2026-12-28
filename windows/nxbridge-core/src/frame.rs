@@ -14,9 +14,9 @@
 use std::io::{self, Read, Write};
 
 pub const HEADER_LEN: usize = 12;
-/// Most file data in one reply. A power of two keeps reads aligned.
+/// Most file data in one frame. A power of two keeps reads aligned.
 pub const MAX_READ: usize = 64 * 1024;
-/// Leaves room for the status and checksum that accompany file data.
+/// Leaves room for what accompanies file data, such as its checksum.
 pub const MAX_PAYLOAD: usize = MAX_READ + 64;
 pub const MAGIC: [u8; 4] = *b"NXBR";
 pub const VERSION: u16 = 1;
@@ -29,13 +29,32 @@ pub enum Kind {
     Read = 4,
     List = 5,
     Volume = 6,
+    Begin = 7,
+    Stored = 8,
+    Append = 9,
+    Check = 10,
+    Commit = 11,
+    Abort = 12,
 }
 
 impl Kind {
+    const ALL: [Self; 12] = [
+        Self::Hello,
+        Self::Ping,
+        Self::Stat,
+        Self::Read,
+        Self::List,
+        Self::Volume,
+        Self::Begin,
+        Self::Stored,
+        Self::Append,
+        Self::Check,
+        Self::Commit,
+        Self::Abort,
+    ];
+
     fn from_byte(b: u8) -> Option<Self> {
-        [Self::Hello, Self::Ping, Self::Stat, Self::Read, Self::List, Self::Volume]
-            .into_iter()
-            .find(|k| *k as u8 == b)
+        Self::ALL.into_iter().find(|k| *k as u8 == b)
     }
 }
 
