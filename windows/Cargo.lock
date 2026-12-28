@@ -343,6 +343,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxbridge"
+version = "0.0.0"
+dependencies = [
+ "console-sim",
+ "nxbridge-core",
+ "nxbridge-drive",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "nxbridge-core"
 version = "0.0.0"
 dependencies = [

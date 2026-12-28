@@ -1,0 +1,90 @@
+#![cfg(windows)]
+
+use std::fs;
+use std::time::Duration;
+
+use console_sim::{Console, Pairing};
+use nxbridge::{PairError, Settings, pair};
+use nxbridge_core::tls::{Fingerprint, TlsConnector};
+use nxbridge_core::{Client, Remote};
+use tempfile::TempDir;
+
+fn sd_card() -> TempDir {
+    let sd = TempDir::new().unwrap();
+    fs::create_dir(sd.path().join("atmosphere")).unwrap();
+    sd
+}
+
+fn computer() -> (TempDir, Settings) {
+    let dir = TempDir::new().unwrap();
+    let settings = Settings::open_in(dir.path().into()).unwrap();
+    (dir, settings)
+}
+
+/// Starts a console with the files on its card, as the system module does.
+fn start(sd: &TempDir) -> Console {
+    let dir = sd.path().join("nxbridge");
+    let pairing = Pairing {
+        cert: fs::read(dir.join("console.crt")).unwrap(),
+        key: fs::read(dir.join("console.key")).unwrap(),
+        peers: fs::read(dir.join("paired.bin")).unwrap().as_chunks().0.to_vec(),
+    };
+    Console::start_paired(sd.path(), 1, pairing).unwrap()
+}
+
+fn can_connect(console: &Console, settings: &Settings, expected: Fingerprint) -> bool {
+    let identity = settings.identity().unwrap();
+    let tls = TlsConnector::new(console.addr, expected, &identity, Duration::from_secs(5)).unwrap();
+    Client::new(tls).reconnect().is_ok()
+}
+
+#[test]
+fn paired_computers_can_connect() {
+    let (sd, (dir_a, a), (_dir_b, b), (_dir_c, stranger)) = (sd_card(), computer(), computer(), computer());
+    let console = pair(&a, sd.path()).unwrap();
+    assert_eq!(pair(&b, sd.path()).unwrap(), console);
+    // Doing it again changes nothing.
+    assert_eq!(pair(&a, sd.path()).unwrap(), console);
+    assert_eq!(fs::read(sd.path().join("nxbridge/paired.bin")).unwrap().len(), 64);
+    // Later runs of the program find the same settings.
+    let a = Settings::open_in(dir_a.path().into()).unwrap();
+    assert_eq!(a.consoles().unwrap(), [console]);
+
+    let running = start(&sd);
+    assert!(can_connect(&running, &a, console));
+    assert!(can_connect(&running, &b, console));
+    assert!(!can_connect(&running, &stranger, console));
+}
+
+#[test]
+fn the_private_key_is_not_stored_in_the_clear() {
+    let (dir, settings) = computer();
+    let key = settings.identity().unwrap().key().to_vec();
+    let stored = fs::read(dir.path().join("identity.key")).unwrap();
+    // Compares a part from the middle, which holds the secret itself.
+    assert!(!stored.windows(16).any(|w| w == &key[36..52]));
+    assert_eq!(settings.identity().unwrap().key(), key);
+
+    // A damaged key must not be replaced by a new one.
+    fs::write(dir.path().join("identity.key"), b"damaged").unwrap();
+    assert!(settings.identity().is_err());
+    assert_eq!(fs::read(dir.path().join("identity.key")).unwrap(), b"damaged");
+}
+
+#[test]
+fn other_folders_and_damaged_lists_are_left_alone() {
+    let (_dir, settings) = computer();
+    let folder = TempDir::new().unwrap();
+    assert!(matches!(pair(&settings, folder.path()), Err(PairError::NotAnSdCard)));
+    assert!(fs::read_dir(folder.path()).unwrap().next().is_none());
+
+    let sd = sd_card();
+    fs::create_dir(sd.path().join("nxbridge")).unwrap();
+    let list = sd.path().join("nxbridge/paired.bin");
+    fs::write(&list, [1; 33]).unwrap();
+    assert!(matches!(pair(&settings, sd.path()), Err(PairError::Damaged)));
+    fs::write(&list, [1; 256]).unwrap();
+    assert!(matches!(pair(&settings, sd.path()), Err(PairError::TooManyComputers)));
+    assert_eq!(fs::read(&list).unwrap(), [1; 256]);
+    assert!(settings.consoles().unwrap().is_empty());
+}

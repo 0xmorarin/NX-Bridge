@@ -1,0 +1,58 @@
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use nxbridge_core::tls::{Fingerprint, Identity};
+
+use crate::files;
+use crate::protect::{protect, unprotect};
+
+/// The folder with this computer's identity and the consoles it knows.
+pub struct Settings {
+    dir: PathBuf,
+}
+
+impl Settings {
+    /// Uses the current user's folder for local settings.
+    pub fn open() -> io::Result<Self> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA is not set"))?;
+        Self::open_in(PathBuf::from(base).join("NX Bridge"))
+    }
+
+    pub fn open_in(dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(dir.join("consoles"))?;
+        Ok(Self { dir })
+    }
+
+    /// This computer's identity, created on first use.
+    ///
+    /// A damaged one is an error. Replacing it would silently end all pairings.
+    pub fn identity(&self) -> io::Result<Identity> {
+        let (cert_path, key_path) = (self.dir.join("identity.crt"), self.dir.join("identity.key"));
+        if let (Some(cert), Some(key)) = (files::read(&cert_path)?, files::read(&key_path)?) {
+            return Ok(Identity::from_der(cert, unprotect(&key)?));
+        }
+        let identity = Identity::generate()?;
+        files::write(&key_path, &protect(identity.key())?)?;
+        files::write(&cert_path, identity.cert())?;
+        Ok(identity)
+    }
+
+    /// Remembers a paired console.
+    pub fn add_console(&self, console: Fingerprint) -> io::Result<()> {
+        files::write(&self.dir.join("consoles").join(format!("{console:?}")), &console.0)
+    }
+
+    /// All paired consoles.
+    pub fn consoles(&self) -> io::Result<Vec<Fingerprint>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.dir.join("consoles"))? {
+            // Skips what an interrupted write may have left.
+            if let Ok(bytes) = fs::read(entry?.path())?.try_into() {
+                found.push(Fingerprint(bytes));
+            }
+        }
+        Ok(found)
+    }
+}
