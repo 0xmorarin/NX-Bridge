@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use console_sim::Console;
 use nxbridge_core::{Client, Connect, Remote, Store, TrashItem};
-use nxbridge_drive::{Drive, Failure, MountOptions, Writing};
+use nxbridge_drive::{Content, Drive, Failure, MountOptions, Task, Writing};
 use tempfile::TempDir;
 
 /// Connects only while the console is reachable.
@@ -84,6 +84,7 @@ impl Bench {
         let report = failures.clone();
         let writing = Writing {
             folder: drafts.path().into(),
+            note: Box::new(|_, _| Ok(())),
             report: Box::new(move |failure| report.lock().unwrap().push(failure)),
         };
         let options =
@@ -141,6 +142,12 @@ impl Bench {
             thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+/// What was kept of a file.
+fn kept(failure: &Failure) -> Vec<u8> {
+    let Task::Store { file, content: Content::Whole } = &failure.what else { panic!("{failure:?}") };
+    fs::read(file).unwrap()
 }
 
 fn sample(len: usize) -> Vec<u8> {
@@ -398,7 +405,7 @@ fn nothing_is_lost_without_a_connection() {
     {
         let failures = b.failures.lock().unwrap();
         assert_eq!(failures[0].path, "/f.txt");
-        assert_eq!(fs::read(failures[0].kept.as_ref().unwrap()).unwrap(), b"new");
+        assert_eq!(kept(&failures[0]), b"new");
     }
     assert_eq!(b.on_sd("f.txt").unwrap(), b"old");
 
@@ -413,7 +420,7 @@ fn nothing_is_lost_without_a_connection() {
     b.drive = None;
     let failures = b.failures.lock().unwrap();
     assert_eq!(failures.len(), 2, "{failures:?}");
-    assert_eq!(fs::read(failures[1].kept.as_ref().unwrap()).unwrap(), b"g!");
+    assert_eq!(kept(&failures[1]), b"g!");
     assert_eq!(b.on_sd("g.txt").unwrap(), b"g");
 }
 
@@ -434,6 +441,79 @@ fn changes_made_on_the_console_are_not_overwritten() {
     }
     b.wait(|b| b.failures() == 2);
     let failures = b.failures.lock().unwrap();
-    let kept: Vec<_> = failures.iter().map(|f| fs::read(f.kept.as_ref().unwrap()).unwrap()).collect();
+    let kept: Vec<_> = failures.iter().map(kept).collect();
     assert_eq!(kept, [&b"oldmine"[..], b"aaamine"]);
+}
+
+#[test]
+#[ignore = "needs WinFsp"]
+fn open_files_and_folders_are_moved_safely() {
+    let b = Bench::new(&[("f", b"f"), ("d/x", b"x"), ("t", b"t")]);
+    let at = |p: &str| b.root.join(p);
+    let append = |p: &str| OpenOptions::new().append(true).open(at(p)).unwrap();
+    let (mut one, mut other) = (append("f"), append("f"));
+    one.write_all(b"1").unwrap();
+    fs::rename(at("f"), at("g")).unwrap();
+    fs::write(at("f"), b"new").unwrap();
+    other.write_all(b"2").unwrap();
+    one.write_all(b"3").unwrap();
+    drop((one, other));
+    b.wait(|b| b.on_sd("g").unwrap() == b"f123");
+    assert_eq!(b.on_sd("f").unwrap(), b"new");
+
+    // What is in use stays where it is.
+    let (mut x, mut t) = (append("d/x"), append("t"));
+    x.write_all(b"1").unwrap();
+    t.write_all(b"1").unwrap();
+    assert!(fs::rename(at("d"), at("e")).is_err());
+    assert!(fs::rename(at("g"), at("t")).is_err());
+    drop((x, t));
+    b.wait(|b| b.on_sd("d/x").unwrap() == b"x1" && b.on_sd("t").unwrap() == b"t1");
+    assert_eq!(b.on_sd("g").unwrap(), b"f123");
+    fs::rename(at("d"), at("e")).unwrap();
+    assert_eq!(b.on_sd("e/x").unwrap(), b"x1");
+    b.wait(|b| b.drafts() == 0);
+    assert_eq!(b.failures(), 0);
+}
+
+#[test]
+#[ignore = "needs WinFsp"]
+fn programs_that_get_in_each_others_way_never_mix_files() {
+    let mut b = Bench::new(&[("d/keep", b"keep")]);
+    // Each content tells what it is, so that a mixture or a part is noticed.
+    let is_whole = |data: &[u8]| {
+        data.is_empty() || (data.len() == 70_000 + data[0] as usize && data.iter().all(|x| *x == data[0]))
+    };
+    thread::scope(|s| {
+        for worker in 0..4u8 {
+            let root = &b.root;
+            s.spawn(move || {
+                for i in 0..30u8 {
+                    let n = worker * 40 + i + 1;
+                    let [from, to] = [n % 3, (n / 3) % 3].map(|n| root.join(["a", "b", "d/c"][n as usize]));
+                    // Most of these can fail, as others are at work.
+                    match n % 4 {
+                        0 => drop(fs::rename(&from, &to)),
+                        1 => drop(fs::remove_file(&from)),
+                        _ => {
+                            // Nobody else writes to it meanwhile, as with real programs.
+                            let own = root.join(format!("own {worker}"));
+                            fs::write(&own, vec![n; 70_000 + n as usize]).unwrap();
+                            drop(fs::rename(&own, &to));
+                        }
+                    }
+                    if let Ok(data) = fs::read(&from) {
+                        assert!(is_whole(&data), "{from:?}: {} bytes", data.len());
+                    }
+                }
+            });
+        }
+    });
+    b.unmount();
+    for name in ["a", "b", "d/c"] {
+        if let Ok(data) = b.on_sd(name) {
+            assert!(is_whole(&data), "{name}: {} bytes", data.len());
+        }
+    }
+    assert_eq!(b.on_sd("d/keep").unwrap(), b"keep");
 }

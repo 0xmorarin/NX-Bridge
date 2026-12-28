@@ -28,7 +28,7 @@ pub use discovery::{ask, search};
 pub use instance::{Instance, is_running};
 pub use language::{LANGUAGES, Texts};
 #[cfg(feature = "writing")]
-pub use nxbridge_drive::Why;
+pub use nxbridge_drive::{Content, Task, Why};
 pub use pairing::{PairError, pair, remove_others, reset, unpair};
 #[cfg(feature = "writing")]
 pub use session::mount_writable;
@@ -38,4 +38,4 @@ pub use session::{
 };
 pub use settings::Settings;
 #[cfg(feature = "writing")]
-pub use unsaved::{Reason, Unsaved, UnsavedFiles};
+pub use unsaved::{Reason, Unsaved, UnsavedFiles, describe_unsaved};

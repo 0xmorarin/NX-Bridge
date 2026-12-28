@@ -5,8 +5,8 @@ use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_fram
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    Digest, Entry, Environment, MAX_SAVES, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, SaveKind,
-    Saves, Store, System, TrashItem, TrashPage, Volume,
+    Digest, Entry, Environment, MAX_SAVES, Meta, Move, Page, Remote, RemoteError, SaveId, SaveInfo, SaveKind,
+    Saves, Store, Subject, System, TrashItem, TrashPage, Volume,
 };
 
 const STATUS_OK: u16 = 0;
@@ -17,6 +17,9 @@ const STATUS_NO_SPACE: u16 = 4;
 const STATUS_CORRUPT: u16 = 5;
 const STATUS_BUSY: u16 = 8;
 const STATUS_NO_SAVES: u16 = 9;
+const STATUS_UNKNOWN: u16 = 10;
+const STATUS_PARTIAL: u16 = 11;
+const STATUS_NOT_EMPTY: u16 = 12;
 /// How many parts of a file are asked for in advance. The console answers one
 /// after the other, so this has to cover only the way there and back. All of
 /// the requests must fit into its receive buffer.
@@ -100,7 +103,7 @@ fn is_safe_path(path: &str) -> bool {
 }
 
 /// Decodes one item: id, reason (0 if unknown), flags (1 for a folder, 2 for one
-/// that is partly deleted), length, time of removal, path length as `u16`, path in UTF-8.
+/// that is partly deleted, 4 if the storage failed), length, time of removal, path length as `u16`, path in UTF-8.
 fn take_trash_item(body: &mut &[u8]) -> Option<TrashItem> {
     let id = take_u64(body)?;
     let &[reason, flags] = take(body, 2)? else { return None };
@@ -112,12 +115,13 @@ fn take_trash_item(body: &mut &[u8]) -> Option<TrashItem> {
         b'D' | b'R' if is_safe_path(path) => Some(path.into()),
         _ => return None,
     };
-    (flags <= 3).then_some(TrashItem {
+    (flags <= 7).then_some(TrashItem {
         id,
         path,
         replaced: reason == b'R',
         is_dir: flags & 1 != 0,
         is_partial: flags & 2 != 0,
+        is_unclear: flags & 4 != 0,
         len,
         removed,
     })
@@ -129,11 +133,12 @@ fn decode_trash_page(mut body: &[u8], first: u32) -> Option<TrashPage> {
     if next != 0 && next <= first {
         return None;
     }
+    let changes = take_u64(&mut body)?;
     let mut items = Vec::new();
     while !body.is_empty() {
         items.push(take_trash_item(&mut body)?);
     }
-    Some(TrashPage { next: (next != 0).then_some(next), items })
+    Some(TrashPage { next: (next != 0).then_some(next), items, changes })
 }
 
 impl<C: Connect> Client<C> {
@@ -199,6 +204,9 @@ impl<C: Connect> Client<C> {
             STATUS_CORRUPT => return Err(RemoteError::Corrupt),
             STATUS_BUSY => return Err(RemoteError::Busy),
             STATUS_NO_SAVES => return Err(RemoteError::NoSaves),
+            STATUS_UNKNOWN => return Err(RemoteError::Unknown),
+            STATUS_PARTIAL => return Err(RemoteError::Partial),
+            STATUS_NOT_EMPTY => return Err(RemoteError::NotEmpty),
             _ => {}
         }
         let text = String::from_utf8_lossy(&body[..body.len().min(MAX_MESSAGE)]);
@@ -331,7 +339,25 @@ impl<C: Connect> Remote for Client<C> {
     }
 }
 
+/// Flags of a request to move something.
+const MOVES_FOLDER: u8 = 1;
+const MOVE_REPLACES: u8 = 2;
+const MOVE_RESPELLS: u8 = 4;
+
+/// Whether it is a folder, and the version if it is a file.
+fn words_of(what: Subject) -> (u8, u64) {
+    match what {
+        Subject::Folder => (MOVES_FOLDER, 0),
+        Subject::File(version) => (0, version),
+    }
+}
+
 impl<C: Connect> Store for Client<C> {
+    fn ticket(&mut self) -> Result<u64, RemoteError> {
+        let body = self.request(Kind::Ticket, Vec::new(), 8..=8)?;
+        Ok(u64::from_le_bytes(body.try_into().unwrap()))
+    }
+
     fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError> {
         let payload = [&len.to_le_bytes(), &modified.to_le_bytes(), path.as_bytes()].concat();
         let body = self.request(Kind::Begin, payload, 8..=8)?;
@@ -351,37 +377,64 @@ impl<C: Connect> Store for Client<C> {
         Ok(u64::from_le_bytes(body.try_into().unwrap()))
     }
 
-    fn create_dir(&mut self, path: &str) -> Result<(), RemoteError> {
-        self.request(Kind::CreateDir, path.into(), 0..=0).map(drop)
+    fn create_dir(&mut self, ticket: u64, path: &str) -> Result<(), RemoteError> {
+        let payload = [&ticket.to_le_bytes(), path.as_bytes()].concat();
+        self.request(Kind::CreateDir, payload, 0..=0).map(drop)
     }
 
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError> {
+    fn rename(
+        &mut self,
+        ticket: u64,
+        from: &str,
+        what: Subject,
+        to: &str,
+        how: Move,
+    ) -> Result<(), RemoteError> {
         let Ok(from_len) = u16::try_from(from.len()) else {
             return Err(RemoteError::Failed("the path is too long".into()));
         };
-        let payload = [&from_len.to_le_bytes(), from.as_bytes(), to.as_bytes()].concat();
-        self.request(Kind::Move, payload, 0..=0).map(drop)
+        let (is_dir, version) = words_of(what);
+        let (how, old_version) = match how {
+            Move::ToFree => (0, 0),
+            Move::Replacing(version) => (MOVE_REPLACES, version),
+            Move::Respelling => (MOVE_RESPELLS, 0),
+        };
+        let payload = [
+            &ticket.to_le_bytes()[..],
+            &[is_dir | how],
+            &version.to_le_bytes(),
+            &old_version.to_le_bytes(),
+            &from_len.to_le_bytes(),
+            from.as_bytes(),
+            to.as_bytes(),
+        ];
+        self.request(Kind::Move, payload.concat(), 0..=0).map(drop)
     }
 
-    fn trash(&mut self, path: &str) -> Result<(), RemoteError> {
-        self.request(Kind::Trash, path.into(), 8..=8).map(drop)
+    fn trash(&mut self, ticket: u64, path: &str, what: Subject) -> Result<u64, RemoteError> {
+        let (is_dir, version) = words_of(what);
+        let payload =
+            [&ticket.to_le_bytes()[..], &[is_dir], &version.to_le_bytes(), path.as_bytes()].concat();
+        let body = self.request(Kind::Trash, payload, 8..=8)?;
+        Ok(u64::from_le_bytes(body.try_into().unwrap()))
     }
 
     fn trash_page(&mut self, first: u32) -> Result<TrashPage, RemoteError> {
-        let body = self.request(Kind::TrashList, first.to_le_bytes().into(), 4..=MAX_PAYLOAD)?;
+        let body = self.request(Kind::TrashList, first.to_le_bytes().into(), 12..=MAX_PAYLOAD)?;
         decode_trash_page(&body, first).ok_or_else(|| {
             self.stream = None;
             protocol_error("bad listing of the trash")
         })
     }
 
-    fn restore(&mut self, id: u64, path: &str) -> Result<(), RemoteError> {
-        let payload = [&id.to_le_bytes(), path.as_bytes()].concat();
+    fn restore(&mut self, ticket: u64, id: u64, path: &str) -> Result<(), RemoteError> {
+        let payload = [&ticket.to_le_bytes(), &id.to_le_bytes(), path.as_bytes()].concat();
         self.request(Kind::Restore, payload, 0..=0).map(drop)
     }
 
-    fn purge(&mut self, id: u64) -> Result<(), RemoteError> {
-        self.request(Kind::Purge, id.to_le_bytes().into(), 0..=0).map(drop)
+    fn purge(&mut self, ticket: u64, id: u64) -> Result<(), RemoteError> {
+        let payload = [ticket.to_le_bytes(), id.to_le_bytes()].concat();
+        self.request(Kind::Purge, payload, 0..=0).map(drop)
     }
 
     fn stored(&mut self, id: u64) -> Result<u64, RemoteError> {
@@ -409,8 +462,9 @@ impl<C: Connect> Store for Client<C> {
         Ok(body.try_into().unwrap())
     }
 
-    fn commit(&mut self, id: u64) -> Result<(), RemoteError> {
-        self.request(Kind::Commit, id.to_le_bytes().into(), 0..=0).map(drop)
+    fn commit(&mut self, id: u64) -> Result<Option<Meta>, RemoteError> {
+        let body = self.request(Kind::Commit, id.to_le_bytes().into(), 0..=24)?;
+        Ok(take_meta(&mut &body[..]))
     }
 
     fn abort(&mut self, id: u64) -> Result<(), RemoteError> {

@@ -25,6 +25,8 @@ pub enum UploadError {
     SourceChanged,
     /// What the console stored does not match the file.
     Corrupt,
+    /// Not everything was compared that has to be before a file is stored.
+    NotCompared,
 }
 
 impl fmt::Display for UploadError {
@@ -35,6 +37,7 @@ impl fmt::Display for UploadError {
             Self::DestinationExists => f.write_str("the destination already exists"),
             Self::SourceChanged => f.write_str("the file changed during the transfer"),
             Self::Corrupt => f.write_str("the file stored on the console does not match the original"),
+            Self::NotCompared => f.write_str("the files have not been compared completely"),
         }
     }
 }
@@ -107,6 +110,10 @@ impl Known {
         Ok(known)
     }
 
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     /// To be completed with [`read_next`](Self::read_next).
     pub fn nothing_of(meta: Meta) -> Self {
         Self { version: meta.version, len: meta.len, blocks: Vec::new() }
@@ -122,6 +129,15 @@ impl Known {
         let Some((start, n)) = blocks_of(self.len).nth(self.blocks.len()) else { return Ok(false) };
         self.blocks.push(retrying(remote, max_retries, |r| r.digest(path, self.version, start, n))?);
         Ok(true)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.blocks.len() == blocks_of(self.len).count()
+    }
+
+    /// Whether both have the same content, whatever their versions are.
+    pub fn has_same_content(&self, other: &Self) -> bool {
+        self.is_complete() && (self.len, &self.blocks) == (other.len, &other.blocks)
     }
 
     /// Fails with [`RemoteError::Changed`] if a block is not the same any more.
@@ -219,6 +235,8 @@ pub struct Sending {
     blocks: Vec<Digest>,
     checked: usize,
     compared: usize,
+    /// Of the new file, after the commit.
+    stored: Option<Meta>,
 }
 
 impl Sending {
@@ -231,6 +249,9 @@ impl Sending {
         old: Option<Known>,
         max_retries: u32,
     ) -> Result<Self, UploadError> {
+        if old.as_ref().is_some_and(|old| !old.is_complete()) {
+            return Err(UploadError::NotCompared);
+        }
         let id = retrying(remote, max_retries, |r| match &old {
             None => r.begin(path, len, modified),
             Some(known) => r.begin_replacing(path, known.version, len, modified),
@@ -247,6 +268,7 @@ impl Sending {
             blocks: Vec::new(),
             checked: 0,
             compared: 0,
+            stored: None,
         })
     }
 
@@ -309,68 +331,67 @@ impl Sending {
         Ok(is_more)
     }
 
-    /// Makes the file appear at its path.
+    /// Makes the file appear at its path. The result is [`RemoteError::Unknown`] if
+    /// nobody can tell whether it did.
     pub fn commit<S: Store>(&mut self, remote: &mut S) -> Result<Report, UploadError> {
-        assert_eq!(self.checked, self.blocks.len(), "not checked");
-        let report = Report { len: self.len, sha256: self.whole.clone().finalize().into() };
-        commit(remote, self.id, &self.path, &report, self.max_retries)?;
-        Ok(report)
+        let is_checked = self.sent == self.len && self.checked == blocks_of(self.len).count();
+        if !is_checked || self.old.as_ref().is_some_and(|old| self.compared != old.blocks.len()) {
+            return Err(UploadError::NotCompared);
+        }
+        let mut tries = 0;
+        let result = retrying(remote, self.max_retries, |r| {
+            tries += 1;
+            r.commit(self.id)
+        });
+        self.stored = match result {
+            // If the reply was lost, the file may be in place already. The console
+            // knows that unless it was restarted. Then only the content can tell.
+            Err(RemoteError::NotFound) if tries > 1 => Some(self.confirm(remote)?),
+            Err(RemoteError::Disconnected) => return Err(RemoteError::Unknown.into()),
+            result => result?,
+        };
+        Ok(Report { len: self.len, sha256: self.whole.clone().finalize().into() })
+    }
+
+    /// Has the console read the file at the path, and compares it. Its length and
+    /// version are not enough: the file from before can have the same.
+    fn confirm<S: Store>(&self, remote: &mut S) -> Result<Meta, RemoteError> {
+        let not_stored = || Err(RemoteError::Failed("the console was restarted before it was stored".into()));
+        let found = match Known::read(remote, &self.path, self.max_retries) {
+            Ok(found) => found,
+            Err(RemoteError::NotFound) if self.old.is_none() => return not_stored(),
+            Err(_) => return Err(RemoteError::Unknown),
+        };
+        if found.has_same_content(&self.content()) {
+            return Ok(Meta { len: found.len, version: found.version, modified: 0 });
+        }
+        match &self.old {
+            Some(old) if found.has_same_content(old) => not_stored(),
+            _ => Err(RemoteError::Unknown),
+        }
+    }
+
+    /// What the file contains, without a version.
+    pub fn content(&self) -> Known {
+        Known { version: 0, len: self.len, blocks: self.blocks.clone() }
     }
 
     /// What is known of the file after the commit.
     pub fn known<S: Store>(self, remote: &mut S) -> Result<Known, RemoteError> {
-        let meta = retrying(remote, self.max_retries, |r| r.stat(&self.path))?;
-        if meta.len != self.len {
-            return Err(RemoteError::Changed);
+        match self.stored {
+            Some(meta) if meta.len == self.len => Ok(Known { version: meta.version, ..self.content() }),
+            Some(_) => Err(RemoteError::Changed),
+            // The console could not tell which version it is. By now it could be
+            // someone else's.
+            None => {
+                let found = Known::read(remote, &self.path, self.max_retries)?;
+                if found.has_same_content(&self.content()) { Ok(found) } else { Err(RemoteError::Changed) }
+            }
         }
-        Ok(Known { version: meta.version, len: self.len, blocks: self.blocks })
     }
 
     /// Discards what was sent. The console also clears out what is left behind.
     pub fn abort<S: Store>(self, remote: &mut S) {
         let _ = remote.abort(self.id);
     }
-}
-
-fn commit<S: Store>(
-    remote: &mut S,
-    id: u64,
-    path: &str,
-    sent: &Report,
-    max_retries: u32,
-) -> Result<(), RemoteError> {
-    let mut tries = 0;
-    let result = retrying(remote, max_retries, |r| {
-        tries += 1;
-        r.commit(id)
-    });
-    // If the reply was lost, the file may be in place already. The console
-    // knows that unless it was restarted. Then only the content can tell.
-    if tries > 1 && result == Err(RemoteError::NotFound) {
-        return confirm(remote, path, sent, max_retries);
-    }
-    result
-}
-
-/// Reads the file at `path` back and checks that it is what was sent. Its
-/// length and version are not enough: the file from before can have the same.
-fn confirm<S: Store>(remote: &mut S, path: &str, sent: &Report, max_retries: u32) -> Result<(), RemoteError> {
-    let mismatch = || RemoteError::Failed(format!("could not confirm that {path} was stored"));
-    let meta = retrying(remote, max_retries, |r| r.stat(path))?;
-    if meta.len != sent.len {
-        return Err(mismatch());
-    }
-    let mut buf = vec![0u8; MAX_READ.min(sent.len.try_into().unwrap_or(MAX_READ))];
-    let mut whole = Sha256::new();
-    let mut offset = 0u64;
-    while offset < sent.len {
-        let n = retrying(remote, max_retries, |r| r.read_at(path, meta.version, offset, &mut buf))?;
-        if n == 0 {
-            return Err(mismatch());
-        }
-        whole.update(&buf[..n]);
-        offset += n as u64;
-    }
-    let digest: Digest = whole.finalize().into();
-    if (offset, digest) == (sent.len, sent.sha256) { Ok(()) } else { Err(mismatch()) }
 }

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nxbridge_core::{Entry, Meta, Remote, RemoteError, Volume, list, retrying};
@@ -13,6 +13,27 @@ pub struct Node {
     pub path: String,
     pub is_dir: bool,
     pub meta: Meta,
+}
+
+/// The path of something that is open. It changes when that is moved.
+pub type Place = Arc<Mutex<String>>;
+
+/// Something that is open, and what was known of it at that time.
+pub struct Open {
+    pub path: Place,
+    pub is_dir: bool,
+    pub meta: Meta,
+}
+
+impl Open {
+    pub fn new(node: Node) -> Self {
+        Self { path: Arc::new(Mutex::new(node.path)), is_dir: node.is_dir, meta: node.meta }
+    }
+
+    pub fn node(&self) -> Node {
+        let path = self.path.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        Node { path, is_dir: self.is_dir, meta: self.meta }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

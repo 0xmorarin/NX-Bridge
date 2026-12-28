@@ -48,6 +48,9 @@ pub struct TrashItem {
     /// Deleting it for good was interrupted. What is left cannot be restored,
     /// only deleted.
     pub is_partial: bool,
+    /// The console's storage failed when it was asked about the item. The rest may
+    /// be missing or wrong.
+    pub is_unclear: bool,
     /// Length of a file, 0 for a folder.
     pub len: u64,
     /// When it was removed, in seconds since 1970, or 0 if unknown.
@@ -60,6 +63,9 @@ pub struct TrashPage {
     /// Where the listing goes on, or `None` at the end.
     pub next: Option<u32>,
     pub items: Vec<TrashItem>,
+    /// Differs between two parts if the trash changed since. Something could be
+    /// missing between them then.
+    pub changes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,8 +83,35 @@ pub enum RemoteError {
     Busy,
     /// The console does not offer its saves.
     NoSaves,
+    /// Nobody can tell whether the request was carried out, as the answer was lost.
+    Unknown,
+    /// Something in the trash is deleted in part.
+    Partial,
+    /// The folder contains something.
+    NotEmpty,
     /// The console refused the request or failed to carry it out.
     Failed(String),
+}
+
+/// What a request is about. The console compares it, so that nothing else is
+/// changed that has the same path meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subject {
+    Folder,
+    /// A file with this [version](Meta::version).
+    File(u64),
+}
+
+/// How something is moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    /// Fails if anything exists at the destination.
+    ToFree,
+    /// The file with this [version](Meta::version) at the destination goes to the
+    /// trash. It comes back if the move fails.
+    Replacing(u64),
+    /// Only the case of letters changes, so that both paths mean the same.
+    Respelling,
 }
 
 impl fmt::Display for RemoteError {
@@ -92,6 +125,9 @@ impl fmt::Display for RemoteError {
             Self::NoSpace => f.write_str("the console has no space left"),
             Self::Busy => f.write_str("the title of this save is running or suspended"),
             Self::NoSaves => f.write_str("the console does not offer its saves"),
+            Self::Unknown => f.write_str("the answer was lost, so it is not known whether this was done"),
+            Self::Partial => f.write_str("only a part was deleted"),
+            Self::NotEmpty => f.write_str("the folder is not empty"),
             Self::Failed(why) => write!(f, "the console reported an error: {why}"),
         }
     }
@@ -144,7 +180,14 @@ pub trait Remote {
 /// A file is collected out of sight and appears at its path only when
 /// committed. What is deleted or replaced moves to the console's trash, and only
 /// [`purge`](Self::purge) destroys anything.
+///
+/// What must not be done twice takes a ticket, and is best called through
+/// [`once`](crate::once).
 pub trait Store: Remote {
+    /// Returns a ticket for one request. If that is sent again, the console only
+    /// repeats its answer, and if it does not know the ticket any more, it does
+    /// nothing and answers [`RemoteError::Unknown`].
+    fn ticket(&mut self) -> Result<u64, RemoteError>;
     /// Prepares to store a file of `len` bytes, and returns an id for it.
     fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError>;
     /// Like [`begin`](Self::begin), for a new version of a file that exists and
@@ -166,19 +209,28 @@ pub trait Store: Remote {
     /// [version](Meta::version) and contain all of the range.
     fn digest(&mut self, path: &str, version: u64, offset: u64, len: u32) -> Result<Digest, RemoteError>;
     /// Makes the complete file appear at its path, unless another exists there.
-    fn commit(&mut self, id: u64) -> Result<(), RemoteError>;
+    /// All of it must have been [checked](Self::check), and all of the replaced file
+    /// [compared](Self::digest). Returns what the console knows of the new file.
+    fn commit(&mut self, id: u64) -> Result<Option<Meta>, RemoteError>;
     /// Forgets the file and what was stored of it.
     fn abort(&mut self, id: u64) -> Result<(), RemoteError>;
     /// Creates a folder in one that exists.
-    fn create_dir(&mut self, path: &str) -> Result<(), RemoteError>;
-    /// Moves a file or folder. Fails if anything exists at `to`.
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError>;
-    /// Moves a file, or a folder with all it contains, to the trash.
-    fn trash(&mut self, path: &str) -> Result<(), RemoteError>;
+    fn create_dir(&mut self, ticket: u64, path: &str) -> Result<(), RemoteError>;
+    /// Moves a file or folder.
+    fn rename(
+        &mut self,
+        ticket: u64,
+        from: &str,
+        what: Subject,
+        to: &str,
+        how: Move,
+    ) -> Result<(), RemoteError>;
+    /// Moves a file or an empty folder to the trash, and returns its id there.
+    fn trash(&mut self, ticket: u64, path: &str, what: Subject) -> Result<u64, RemoteError>;
     /// Lists the trash, starting at `first`, which is 0 or from the page before.
     fn trash_page(&mut self, first: u32) -> Result<TrashPage, RemoteError>;
     /// Moves something from the trash to `path`. Fails if anything exists there.
-    fn restore(&mut self, id: u64, path: &str) -> Result<(), RemoteError>;
+    fn restore(&mut self, ticket: u64, id: u64, path: &str) -> Result<(), RemoteError>;
     /// Destroys something in the trash for good.
-    fn purge(&mut self, id: u64) -> Result<(), RemoteError>;
+    fn purge(&mut self, ticket: u64, id: u64) -> Result<(), RemoteError>;
 }

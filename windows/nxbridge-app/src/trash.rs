@@ -161,6 +161,11 @@ fn show_item(
     if item.is_partial {
         ui.colored_label(ui.visuals().error_fg_color, texts.get("trash_partial"));
     }
+    if item.is_unclear {
+        // It may be whole, so nothing is offered that could make it worse.
+        ui.colored_label(ui.visuals().error_fg_color, texts.get("trash_unclear"));
+        return None;
+    }
     if *deleting == Some(item.id) {
         ui.label(texts.get("trash_question"));
         ui.horizontal(|ui| {
@@ -205,6 +210,7 @@ mod tests {
             replaced: true,
             is_dir: false,
             is_partial,
+            is_unclear: false,
             len: 5,
             removed: 1_700_000_000,
         }
@@ -237,6 +243,16 @@ mod tests {
         let partial = texts_of(vec![item(Some("/a/b.txt"), true)], None);
         assert!(!partial.contains("Restore") && partial.contains("interrupted"), "{partial}");
         assert!(partial.contains("Delete\n"), "{partial}");
+    }
+
+    #[test]
+    fn trash_that_could_not_be_read_is_shown_but_left_alone() {
+        for deleting in [None, Some(0x1f)] {
+            let unclear = TrashItem { is_unclear: true, ..item(Some("/a/b.txt"), false) };
+            let shown = texts_of(vec![unclear], deleting);
+            assert!(shown.contains("/a/b.txt") && shown.contains("could not read"), "{shown}");
+            assert!(!shown.contains("Restore") && !shown.contains("Delete\n"), "{shown}");
+        }
     }
 
     #[test]

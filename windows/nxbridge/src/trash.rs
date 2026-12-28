@@ -8,17 +8,23 @@
 use std::io::Write;
 
 use nxbridge_core::tls::{Fingerprint, TlsConnector};
-use nxbridge_core::{Client, Connect, Remote, RemoteError, Store, TrashItem};
+use nxbridge_core::{Connect, Options, RemoteError, Store, TrashItem, list_trash, once};
 
-use crate::backups::{BackupClient, SaveProblem, ask};
+use crate::backups::{BackupClient, SaveProblem};
 use crate::session::Shared;
 
 const FOLDER: u8 = 1;
 const PARTIAL: u8 = 2;
 const REPLACED: u8 = 4;
+const UNCLEAR: u8 = 8;
 
 fn words(item: &TrashItem) -> String {
-    let flags = [(item.is_dir, FOLDER), (item.is_partial, PARTIAL), (item.replaced, REPLACED)];
+    let flags = [
+        (item.is_dir, FOLDER),
+        (item.is_partial, PARTIAL),
+        (item.replaced, REPLACED),
+        (item.is_unclear, UNCLEAR),
+    ];
     let flags: u8 = flags.iter().filter(|(is_set, _)| *is_set).map(|(_, flag)| flag).sum();
     // A name with a line break cannot be on an SD card.
     let path = item.path.as_deref().filter(|p| !p.contains(char::is_control)).unwrap_or_default();
@@ -38,39 +44,22 @@ fn item_of(line: &str) -> Option<TrashItem> {
         replaced: flags & REPLACED != 0,
         is_dir: flags & FOLDER != 0,
         is_partial: flags & PARTIAL != 0,
+        is_unclear: flags & UNCLEAR != 0,
         len,
         removed,
     })
 }
 
-fn list<C: Connect>(client: &mut Client<C>) -> Result<Vec<TrashItem>, RemoteError> {
-    let (mut items, mut next) = (Vec::new(), Some(0));
-    while let Some(first) = next {
-        let page = client.trash_page(first)?;
-        items.extend(page.items);
-        next = page.next;
-    }
-    Ok(items)
+fn list<C: Connect>(client: &mut Shared<C>) -> Result<Vec<TrashItem>, RemoteError> {
+    list_trash(client, Options::default().max_retries)
 }
 
-/// Does something with an item, after which it is not in the trash any more. If
-/// the answer is lost, looking there tells whether it was done.
-fn take_out<C: Connect>(
-    client: &mut Shared<C>,
-    id: u64,
-    mut act: impl FnMut(&mut Client<C>) -> Result<(), RemoteError>,
-) -> Result<(), RemoteError> {
-    let mut is_unsure = false;
-    ask(client, |shared| {
-        shared.with(|client| {
-            if is_unsure && !list(client)?.iter().any(|item| item.id == id) {
-                return Ok(());
-            }
-            let result = act(client);
-            is_unsure |= result == Err(RemoteError::Disconnected);
-            result
-        })
-    })
+fn restore<C: Connect>(client: &mut Shared<C>, id: u64, path: &str) -> Result<(), RemoteError> {
+    once(client, Options::default().max_retries, |c, ticket| c.restore(ticket, id, path))
+}
+
+fn purge<C: Connect>(client: &mut Shared<C>, id: u64) -> Result<(), RemoteError> {
+    once(client, Options::default().max_retries, |c, ticket| c.purge(ticket, id))
 }
 
 /// Returns `None` if the request is not about the trash.
@@ -83,7 +72,7 @@ pub(crate) fn carry_out<'a>(
     let mut id = || words.next().and_then(|w| u64::from_str_radix(w, 16).ok());
     let nonsense = || Some(Err(SaveProblem::Other("the request makes no sense".into())));
     let result = match request? {
-        "trash" => ask(client, |shared| shared.with(list)).map_err(SaveProblem::from).and_then(|items| {
+        "trash" => list(client).map_err(SaveProblem::from).and_then(|items| {
             for item in &items {
                 writeln!(out, "{}", self::words(item))?;
             }
@@ -92,23 +81,15 @@ pub(crate) fn carry_out<'a>(
         "restore" => {
             let Some(id) = id() else { return nonsense() };
             let path = words.collect::<Vec<_>>().join(" ");
-            restore(client, id, &path).and_then(|()| Ok(writeln!(out, "done")?))
+            restore(client, id, &path).map_err(SaveProblem::from).and_then(|()| Ok(writeln!(out, "done")?))
         }
         "purge" => {
             let Some(id) = id() else { return nonsense() };
-            let result = take_out(client, id, |client| client.purge(id));
-            result.map_err(SaveProblem::from).and_then(|()| Ok(writeln!(out, "done")?))
+            purge(client, id).map_err(SaveProblem::from).and_then(|()| Ok(writeln!(out, "done")?))
         }
         _ => return None,
     };
     Some(result)
-}
-
-fn restore<C: Connect>(client: &mut Shared<C>, id: u64, path: &str) -> Result<(), SaveProblem> {
-    take_out(client, id, |client| client.restore(id, path))?;
-    // Someone else could have deleted it for good instead.
-    ask(client, |client| client.stat(path))?;
-    Ok(())
 }
 
 impl BackupClient {
@@ -147,8 +128,11 @@ mod tests {
     use std::time::Duration;
 
     use console_sim::Console;
+    use nxbridge_core::{Client, Remote, Subject};
 
     use super::*;
+
+    type Act<'a> = &'a dyn Fn(&mut Shared<Lossy>, u64) -> Result<(), RemoteError>;
 
     /// Loses the next answer, after the request has been carried out.
     struct Lossy(SocketAddr, Arc<AtomicBool>);
@@ -184,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn trash_is_looked_at_when_an_answer_is_lost() {
+    fn an_answer_that_was_lost_is_asked_for_again() {
         let dir = tempfile::tempdir().unwrap();
         for name in ["a", "b"] {
             fs::write(dir.path().join(name), name).unwrap();
@@ -194,26 +178,34 @@ mod tests {
         let mut client = Client::new(Lossy(console.addr, loses.clone()));
         client.reconnect().unwrap();
         let mut shared = Shared(Arc::new(Mutex::new(client)));
-        for name in ["/a", "/b"] {
-            shared.with(|client| client.trash(name)).unwrap();
-        }
-        let items = shared.with(list).unwrap();
-        let id = |path: &str| items.iter().find(|i| i.path.as_deref() == Some(path)).unwrap().id;
+        let ids = ["/a", "/b"].map(|path| {
+            let what = Subject::File(shared.stat(path).unwrap().version);
+            once(&mut shared, 1, |c, ticket| c.trash(ticket, path, what)).unwrap()
+        });
 
-        loses.store(true, Ordering::SeqCst);
-        restore(&mut shared, id("/a"), "/a").unwrap();
-        assert!(!loses.load(Ordering::SeqCst));
+        // The answer to the request itself is lost, not the one with the ticket.
+        let mut lose = |act: Act| {
+            let mut is_first = true;
+            let result = once(&mut shared, 1, |c, ticket| {
+                loses.store(std::mem::take(&mut is_first), Ordering::SeqCst);
+                act(c, ticket)
+            });
+            assert!(!is_first && !loses.load(Ordering::SeqCst));
+            result
+        };
+        lose(&|c, ticket| c.restore(ticket, ids[0], "/a")).unwrap();
         assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"a");
-
-        loses.store(true, Ordering::SeqCst);
-        take_out(&mut shared, id("/b"), |client| client.purge(id("/b"))).unwrap();
-        assert!(!loses.load(Ordering::SeqCst));
-        assert_eq!(shared.with(list), Ok(Vec::new()));
+        lose(&|c, ticket| c.purge(ticket, ids[1])).unwrap();
+        // It really is gone, and that is no success.
+        assert_eq!(lose(&|c, ticket| c.purge(ticket, ids[1])), Err(RemoteError::NotFound));
+        assert_eq!(restore(&mut shared, ids[0], "/x"), Err(RemoteError::NotFound));
+        assert_eq!(purge(&mut shared, ids[0]), Err(RemoteError::NotFound));
+        assert_eq!(list(&mut shared), Ok(Vec::new()));
     }
 
     #[test]
     fn trash_items_are_read_as_they_were_written() {
-        for flags in 0..8 {
+        for flags in 0..16 {
             for path in [None, Some("/a  b/ゲーム 1.txt ".to_string())] {
                 let item = TrashItem {
                     id: u64::MAX - 1,
@@ -221,6 +213,7 @@ mod tests {
                     replaced: flags & 4 != 0,
                     is_dir: flags & 1 != 0,
                     is_partial: flags & 2 != 0,
+                    is_unclear: flags & 8 != 0,
                     len: 5,
                     removed: 9,
                 };

@@ -107,6 +107,18 @@ typedef struct {
     bool (*send)(void *ctx, const void *buf, size_t len);
 } NxbStream;
 
+// A request that is carried out at most once. Its answer is kept, as the computer
+// asks again if it did not arrive.
+#define NXB_TICKET_LEN 8
+#define NXB_TICKETS 8
+typedef struct {
+    uint64_t id;
+    // Of the request that it was used for, or 0.
+    unsigned kind;
+    size_t len;
+    uint8_t reply[72];
+} NxbTicket;
+
 typedef struct {
     const NxbPlatform *platform;
     // NULL if this console does not offer saves.
@@ -128,12 +140,22 @@ typedef struct {
     // Whether it takes the place of the file with this version.
     bool upload_replaces;
     uint64_t upload_old_version;
-    // The last file that was stored completely, or 0.
+    // Up to where the received file was read back, and the old one compared.
+    uint64_t upload_checked;
+    uint64_t upload_compared;
+    // The last file that was stored completely, or 0, and what it was then.
     uint64_t committed_id;
+    bool committed_known;
+    NxbFileInfo committed;
     char upload_path[NXB_PATH_MAX + 1];
 
     // NXB_REPLACING_PATH may exist.
     bool replacing;
+    // Differs whenever something in the trash does.
+    uint64_t trash_changes;
+
+    NxbTicket tickets[NXB_TICKETS];
+    unsigned next_ticket;
 
     char path[NXB_PATH_MAX + 1];
     char child[NXB_PATH_MAX + 1];

@@ -75,6 +75,12 @@ impl State {
                 let part = &data[start..data.len().min(start + len)];
                 (OK, [&Sha256::digest(part)[..], part].concat())
             }
+            Kind::Digest => {
+                let Some((data, _)) = self.files.get(&text(20)) else { return (NOT_FOUND, vec![]) };
+                let start = int(8) as usize;
+                let len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+                (OK, Sha256::digest(&data[start..start + len]).to_vec())
+            }
             Kind::Begin => {
                 let (len, modified, path) = (int(0), int(8), text(16));
                 if self.files.contains_key(&path) {
@@ -235,7 +241,7 @@ fn a_lost_commit_is_confirmed_by_content() {
         b.state().fault = Some(lose_reply);
         b.state().impostor = true;
         let result = b.upload(&sample(len));
-        assert!(matches!(result, Err(UploadError::Remote(RemoteError::Failed(_)))), "{result:?}");
+        assert!(matches!(result, Err(UploadError::Remote(RemoteError::Unknown))), "{result:?}");
     }
 }
 

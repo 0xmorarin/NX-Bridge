@@ -423,7 +423,7 @@ fn a_real_drive_comes_and_goes() {
 fn a_change_that_the_console_refuses_is_kept() {
     use std::io::Write;
 
-    use nxbridge::{Reason, UnsavedFiles, Why, mount_writable};
+    use nxbridge::{Content, Reason, Task, UnsavedFiles, Why, mount_writable};
 
     let f = paired();
     f.settings.set_address(f.id, f.cable.addr).unwrap();
@@ -444,7 +444,12 @@ fn a_change_that_the_console_refuses_is_kept() {
     let on_drive = format!("{place}\\hello.txt");
     fs::write(&on_drive, b"one").unwrap();
     assert_eq!(fs::read(f._dirs.0.path().join("hello.txt")).unwrap(), b"one");
-    assert_eq!(unsaved.list().unwrap(), []);
+    let list = || {
+        let (list, result) = unsaved.list();
+        result.unwrap();
+        list
+    };
+    assert_eq!(list(), []);
 
     let mut open = fs::File::options().write(true).open(&on_drive).unwrap();
     open.write_all(b"two").unwrap();
@@ -453,9 +458,10 @@ fn a_change_that_the_console_refuses_is_kept() {
     drop(open);
     let one = told.recv_timeout(Duration::from_secs(20)).unwrap();
     assert_eq!((&*one.path, &one.reason), ("/hello.txt", &Reason::Failed(Why::Conflict)));
-    assert_eq!(fs::read(one.file.as_ref().unwrap()).unwrap(), b"two");
+    let Task::Store { file, content: Content::Whole } = &one.what else { panic!("{one:?}") };
+    assert_eq!(fs::read(file).unwrap(), b"two");
     assert_eq!(fs::read(f._dirs.0.path().join("hello.txt")).unwrap(), b"game");
-    assert_eq!(unsaved.list().unwrap(), [one]);
+    assert_eq!(list(), [one]);
     drop(stop);
     worker.join().unwrap();
 }

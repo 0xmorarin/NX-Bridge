@@ -12,7 +12,7 @@ use nxbridge_core::{
     Client, Connect, Entry, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, Saves, System, Volume,
 };
 #[cfg(feature = "writing")]
-use nxbridge_core::{Digest, Store, TrashPage};
+use nxbridge_core::{Digest, Move, Store, Subject, TrashPage};
 use nxbridge_drive::{Drive, MountError, MountOptions};
 
 use crate::Settings;
@@ -178,6 +178,10 @@ impl<C: Connect> Saves for Shared<C> {
 
 #[cfg(feature = "writing")]
 impl<C: Connect> Store for Shared<C> {
+    fn ticket(&mut self) -> Result<u64, RemoteError> {
+        self.lock().ticket()
+    }
+
     fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError> {
         self.lock().begin(path, len, modified)
     }
@@ -208,7 +212,7 @@ impl<C: Connect> Store for Shared<C> {
         self.lock().digest(path, version, offset, len)
     }
 
-    fn commit(&mut self, id: u64) -> Result<(), RemoteError> {
+    fn commit(&mut self, id: u64) -> Result<Option<Meta>, RemoteError> {
         self.lock().commit(id)
     }
 
@@ -216,36 +220,35 @@ impl<C: Connect> Store for Shared<C> {
         self.lock().abort(id)
     }
 
-    fn create_dir(&mut self, path: &str) -> Result<(), RemoteError> {
-        self.lock().create_dir(path)
+    fn create_dir(&mut self, ticket: u64, path: &str) -> Result<(), RemoteError> {
+        self.lock().create_dir(ticket, path)
     }
 
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError> {
-        self.lock().rename(from, to)
+    fn rename(
+        &mut self,
+        ticket: u64,
+        from: &str,
+        what: Subject,
+        to: &str,
+        how: Move,
+    ) -> Result<(), RemoteError> {
+        self.lock().rename(ticket, from, what, to, how)
     }
 
-    fn trash(&mut self, path: &str) -> Result<(), RemoteError> {
-        self.lock().trash(path)
+    fn trash(&mut self, ticket: u64, path: &str, what: Subject) -> Result<u64, RemoteError> {
+        self.lock().trash(ticket, path, what)
     }
 
     fn trash_page(&mut self, first: u32) -> Result<TrashPage, RemoteError> {
         self.lock().trash_page(first)
     }
 
-    fn restore(&mut self, id: u64, path: &str) -> Result<(), RemoteError> {
-        self.lock().restore(id, path)
+    fn restore(&mut self, ticket: u64, id: u64, path: &str) -> Result<(), RemoteError> {
+        self.lock().restore(ticket, id, path)
     }
 
-    fn purge(&mut self, id: u64) -> Result<(), RemoteError> {
-        self.lock().purge(id)
-    }
-}
-
-#[cfg(feature = "writing")]
-impl<C: Connect> Shared<C> {
-    /// Uses the connection for something that changes files.
-    pub(crate) fn with<T>(&mut self, act: impl FnOnce(&mut Client<C>) -> T) -> T {
-        act(&mut self.lock())
+    fn purge(&mut self, ticket: u64, id: u64) -> Result<(), RemoteError> {
+        self.lock().purge(ticket, id)
     }
 }
 

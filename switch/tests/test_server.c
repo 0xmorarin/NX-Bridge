@@ -26,7 +26,7 @@ static int g_dir_left;
 static bool g_temp;
 static uint64_t g_temp_len;
 static uint8_t g_temp_data[MAX_TEMP];
-static unsigned g_commits, g_reads, g_pages, g_moves, g_purges, g_trash_entries;
+static unsigned g_commits, g_reads, g_pages, g_moves, g_purges, g_trash_entries, g_tickets;
 
 static void check_path(const char *path)
 {
@@ -303,6 +303,11 @@ typedef struct {
     uint32_t next_first;
     uint64_t id;
     uint64_t stored;
+    uint64_t upload_len;
+    bool checked;
+    size_t appended;
+    uint64_t ticket;
+    bool ticket_used;
 } Peer;
 
 static void put(Peer *p, uint64_t v, size_t n)
@@ -358,12 +363,26 @@ static void saves_close(void *ctx)
     (void)ctx;
 }
 
+static bool needs_ticket(unsigned kind)
+{
+    return (kind >= 13 && kind <= 15) || kind == 18 || kind == 19;
+}
+
 static void make_request(Peer *p)
 {
-    unsigned kind = p->greeted ? 2 + rnd(25) : 1;
+    unsigned kind = p->greeted ? 2 + rnd(26) : 1;
+    // Mostly each has a ticket of its own.
+    if (needs_ticket(kind) && p->ticket_used && rnd(4))
+        kind = 27;
+    // Random requests alone would hardly ever complete a file.
+    bool goes_on = p->greeted && p->id != 0 && rnd(3) == 0;
+    if (goes_on)
+        kind = p->stored < p->upload_len ? 9 : p->checked ? 11 : 10;
     p->len = NXB_HEADER_LEN;
     p->pos = 0;
     uint64_t id = rnd(20) == 0 ? rnd(5) : p->id;
+    if (needs_ticket(kind))
+        put(p, rnd(20) == 0 ? rnd(5) : p->ticket, 8);
     switch (kind) {
     case 1:
         put(p, 0x5242584E, 4);
@@ -395,6 +414,7 @@ static void make_request(Peer *p)
         break;
     case 9: {
         size_t n = rnd(20) == 0 ? rnd(NXB_MAX_DATA + 1) : 1000;
+        p->appended = n;
         put(p, id, 8);
         put(p, rnd(20) == 0 ? UINT64_MAX - rnd(2000) : p->stored, 8);
         for (int i = 0; i < NXB_DIGEST_LEN; i++)
@@ -405,14 +425,26 @@ static void make_request(Peer *p)
     }
     case 10:
         put(p, id, 8);
+        if (goes_on) {
+            put(p, 0, 8);
+            put(p, p->stored, 4);
+            break;
+        }
         put(p, rnd(10) == 0 ? UINT64_MAX - rnd(100) : rnd(1000), 8);
         put(p, rnd(10) == 0 ? 0xFFFFFFFF : rnd(1500), 4);
         break;
     case 13:
+        put_path(p);
+        break;
     case 15:
+        put(p, rnd(2), 1);
+        put(p, rnd(5) == 0 ? 8 : 7, 8);
         put_path(p);
         break;
     case 14: {
+        put(p, rnd(rnd(4) ? 8 : 256), 1);
+        put(p, rnd(5) == 0 ? 8 : 7, 8);
+        put(p, rnd(5) == 0 ? 8 : 7, 8);
         size_t at = p->len;
         put(p, 0, 2);
         put_path(p);
@@ -509,11 +541,25 @@ static bool peer_send(void *ctx, const void *buf, size_t len)
     assert(memcmp(f + 4, p->data + 4, 5) == 0); // Same id and kind.
     p->answered = true;
     p->greeted = true;
+    if (needs_ticket(f[8]))
+        p->ticket_used = true;
     if (get(f + 12, 2) != 0)
         return true;
-    if (f[8] == 7 || f[8] == 16) {
+    if (f[8] == 27) {
+        p->ticket = get(f + 14, 8);
+        p->ticket_used = false;
+        g_tickets++;
+    } else if (f[8] == 7 || f[8] == 16) {
         p->id = get(f + 14, 8);
         p->stored = 0;
+        p->upload_len = get(p->data + NXB_HEADER_LEN, 8);
+        p->checked = false;
+    } else if (f[8] == 9) {
+        p->stored += p->appended;
+    } else if (f[8] == 10) {
+        p->checked = true;
+    } else if (f[8] == 11) {
+        p->id = 0;
     } else if (f[8] == 8) {
         p->stored = get(f + 14, 8);
     } else if (f[8] == 5) {
@@ -528,10 +574,10 @@ static bool peer_send(void *ctx, const void *buf, size_t len)
         assert(at == len);
         p->next_first = entries;
         g_pages++;
-    } else if (f[8] > 20) {
+    } else if (f[8] > 20 && f[8] < 27) {
         g_save_answers++;
     } else if (f[8] == 17) {
-        size_t at = 18;
+        size_t at = 26;
         while (at < len) {
             assert(at + 28 <= len);
             at += 28 + (size_t)get(f + at + 26, 2);
@@ -560,7 +606,7 @@ int main(void)
         assert(!g_dir_open);
     }
     // Otherwise the requests were too damaged to test much.
-    assert(g_commits > 50 && g_reads > 100 && g_pages > 100 && g_moves > 100 && g_purges > 100 && g_trash_entries > 1000 && g_save_answers > 1000);
+    assert(g_commits > 50 && g_reads > 100 && g_pages > 100 && g_moves > 100 && g_purges > 100 && g_trash_entries > 1000 && g_save_answers > 1000 && g_tickets > 100);
     printf("server: ok (%u stored, %u reads, %u pages)\n", g_commits, g_reads, g_pages);
     return 0;
 }

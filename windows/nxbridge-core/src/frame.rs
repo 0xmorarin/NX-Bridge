@@ -49,10 +49,11 @@ pub enum Kind {
     SaveDir = 24,
     SaveRead = 25,
     SaveClose = 26,
+    Ticket = 27,
 }
 
 impl Kind {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Hello,
         Self::Ping,
         Self::Stat,
@@ -79,6 +80,7 @@ impl Kind {
         Self::SaveDir,
         Self::SaveRead,
         Self::SaveClose,
+        Self::Ticket,
     ];
 
     fn from_byte(b: u8) -> Option<Self> {

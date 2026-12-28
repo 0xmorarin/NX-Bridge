@@ -1,21 +1,52 @@
 //! The computer's code against the console's code.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use console_sim::Console;
 use nxbridge_core::{
-    Client, Connect, DownloadError, Known, Options, Remote, RemoteError, Store, TrashItem, UploadError,
-    download, list, replace, upload,
+    Client, Connect, DownloadError, Known, Move, Options, Remote, RemoteError, Sending, Store, Subject,
+    TrashItem, UploadError, download, list, list_trash, once, replace, upload,
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
+
+/// Each thing done once, to whatever is at the path now.
+trait Now: Store + Sized {
+    fn subject(&mut self, path: &str) -> Subject {
+        match self.stat(path) {
+            Ok(meta) => Subject::File(meta.version),
+            Err(RemoteError::NotFound) => Subject::File(0),
+            Err(_) => Subject::Folder,
+        }
+    }
+    fn trash_now(&mut self, path: &str) -> Result<u64, RemoteError> {
+        let what = self.subject(path);
+        once(self, 0, |r, ticket| r.trash(ticket, path, what))
+    }
+    fn rename_now(&mut self, from: &str, to: &str) -> Result<(), RemoteError> {
+        let what = self.subject(from);
+        once(self, 0, |r, ticket| r.rename(ticket, from, what, to, Move::ToFree))
+    }
+    fn create_dir_now(&mut self, path: &str) -> Result<(), RemoteError> {
+        once(self, 0, |r, ticket| r.create_dir(ticket, path))
+    }
+    fn restore_now(&mut self, id: u64, path: &str) -> Result<(), RemoteError> {
+        once(self, 0, |r, ticket| r.restore(ticket, id, path))
+    }
+    fn purge_now(&mut self, id: u64) -> Result<(), RemoteError> {
+        once(self, 0, |r, ticket| r.purge(ticket, id))
+    }
+}
+
+impl<S: Store> Now for S {}
 
 /// Connections that are cut after a number of bytes in either direction.
 struct Cutting {
@@ -227,9 +258,9 @@ fn the_internal_directory_cannot_be_seen_or_changed() {
         assert_eq!(c.stat(&file), Err(RemoteError::NotFound));
         assert_eq!(c.read_at(&file, 0, 0, &mut [0; 8]), Err(RemoteError::NotFound));
         assert_eq!(c.list_page(dir, 0), Err(RemoteError::NotFound));
-        assert!(c.trash(dir).is_err() && c.trash(&file).is_err());
-        assert!(c.rename(&file, "/stolen").is_err() && c.rename("/visible", &file).is_err());
-        assert!(c.rename(dir, "/stolen").is_err() && c.create_dir(&format!("{dir}/sub")).is_err());
+        assert!(c.trash_now(dir).is_err() && c.trash_now(&file).is_err());
+        assert!(c.rename_now(&file, "/stolen").is_err() && c.rename_now("/visible", &file).is_err());
+        assert!(c.rename_now(dir, "/stolen").is_err() && c.create_dir_now(&format!("{dir}/sub")).is_err());
         assert!(c.begin_replacing(&file, 0, 1, 0).is_err());
         for path in [dir.to_string(), format!("{dir}/new")] {
             assert!(matches!(c.begin(&path, 1, 0), Err(RemoteError::Failed(_))), "{path}");
@@ -248,8 +279,8 @@ fn paths_cannot_leave_the_sd_card() {
         assert!(c.stat(path).is_err(), "{path:?}");
         assert!(c.begin(path, 1, 0).is_err(), "{path:?}");
         assert!(c.read_at(path, 0, 0, &mut [0; 8]).is_err(), "{path:?}");
-        assert!(c.trash(path).is_err() && c.create_dir(path).is_err(), "{path:?}");
-        assert!(c.rename(path, "/ok").is_err() && c.rename("/ok", path).is_err(), "{path:?}");
+        assert!(c.trash_now(path).is_err() && c.create_dir_now(path).is_err(), "{path:?}");
+        assert!(c.rename_now(path, "/ok").is_err() && c.rename_now("/ok", path).is_err(), "{path:?}");
     }
     c.ping().unwrap();
 }
@@ -316,10 +347,12 @@ fn a_read_only_console_stores_nothing() {
     c.reconnect().unwrap();
     assert!(matches!(c.begin("/new", 1, 0), Err(RemoteError::Failed(why)) if why.contains("turned off")));
     fs::write(sd.path().join("f"), b"f").unwrap();
-    assert!(c.trash("/f").is_err() && c.rename("/f", "/g").is_err() && c.create_dir("/d").is_err());
+    assert!(
+        c.trash_now("/f").is_err() && c.rename_now("/f", "/g").is_err() && c.create_dir_now("/d").is_err()
+    );
     let version = c.stat("/f").unwrap().version;
     assert!(c.begin_replacing("/f", version, 1, 0).is_err());
-    assert!(c.restore(1, "/g").is_err() && c.purge(1).is_err());
+    assert!(c.restore_now(1, "/g").is_err() && c.purge_now(1).is_err());
     assert_eq!(c.trash_page(0).unwrap().items, []);
     assert_eq!(fs::read(sd.path().join("f")).unwrap(), b"f");
     fs::remove_file(sd.path().join("f")).unwrap();
@@ -349,13 +382,15 @@ fn trash_of(sd: &Path) -> Vec<(char, String, Option<Vec<u8>>)> {
 }
 
 fn trash_items(c: &mut impl Store) -> Vec<TrashItem> {
-    let (mut items, mut next) = (Vec::new(), Some(0));
-    while let Some(first) = next {
-        let page = c.trash_page(first).unwrap();
-        items.extend(page.items);
-        next = page.next;
-    }
-    items
+    list_trash(c, 0).unwrap()
+}
+
+/// Puts a folder with a file into the trash. Only empty ones get there now.
+fn trash_tree(sd: &Path, c: &mut impl Store, path: &str) -> u64 {
+    fs::create_dir(sd.join(&path[1..])).unwrap();
+    let id = c.trash_now(path).unwrap();
+    fs::write(sd.join(format!("nxbridge/trash/{id:016x}/item/f")), b"inside").unwrap();
+    id
 }
 
 #[test]
@@ -364,10 +399,8 @@ fn the_trash_can_be_listed_restored_and_emptied() {
     let mut c = b.client();
     let at = |p: &str| b.sd.path().join(p);
     assert_eq!(trash_items(&mut c), []);
-    fs::create_dir_all(at("d/e")).unwrap();
-    fs::write(at("d/e/f"), b"inside").unwrap();
     fs::write(at("f"), b"old").unwrap();
-    c.trash("/d").unwrap();
+    trash_tree(b.sd.path(), &mut c, "/d");
     let known = Known::read(&mut c, "/f", 0).unwrap();
     replace(&mut c, &b.source(b"new"), "/f", &known, 0).unwrap();
 
@@ -380,23 +413,25 @@ fn the_trash_can_be_listed_restored_and_emptied() {
     assert!(file.removed > 0);
 
     // Nothing is overwritten, and the item stays if it cannot be restored.
-    assert_eq!(c.restore(file.id, "/f"), Err(RemoteError::AlreadyExists));
-    assert!(c.restore(file.id, "/nxbridge/x").is_err() && c.restore(file.id, "/Nintendo/x").is_err());
-    assert_eq!(c.restore(file.id, "/missing/f"), Err(RemoteError::NotFound));
-    c.restore(file.id, "/f.old").unwrap();
+    assert_eq!(c.restore_now(file.id, "/f"), Err(RemoteError::AlreadyExists));
+    assert!(c.restore_now(file.id, "/nxbridge/x").is_err() && c.restore_now(file.id, "/Nintendo/x").is_err());
+    assert_eq!(c.restore_now(file.id, "/missing/f"), Err(RemoteError::NotFound));
+    c.restore_now(file.id, "/f.old").unwrap();
     assert_eq!((fs::read(at("f")).unwrap(), fs::read(at("f.old")).unwrap()), (b"new".into(), b"old".into()));
-    c.restore(dir.id, "/d").unwrap();
-    assert_eq!(fs::read(at("d/e/f")).unwrap(), b"inside");
+    c.restore_now(dir.id, "/d").unwrap();
+    assert_eq!(fs::read(at("d/f")).unwrap(), b"inside");
     assert_eq!(trash_items(&mut c), []);
-    assert_eq!(c.restore(dir.id, "/x"), Err(RemoteError::NotFound));
+    assert_eq!(c.restore_now(dir.id, "/x"), Err(RemoteError::NotFound));
 
-    c.trash("/d").unwrap();
+    assert_eq!(c.trash_now("/d"), Err(RemoteError::NotEmpty));
+    fs::remove_file(at("d/f")).unwrap();
+    c.trash_now("/d").unwrap();
     // An item stays usable if the record of where it was is damaged.
     let id = trash_items(&mut c)[0].id;
     fs::write(at(&format!("nxbridge/trash/{id:016x}/info")), b"D../x").unwrap();
     assert_eq!(trash_items(&mut c)[0].path, None);
-    c.purge(id).unwrap();
-    assert_eq!(c.purge(id), Err(RemoteError::NotFound));
+    c.purge_now(id).unwrap();
+    assert_eq!(c.purge_now(id), Err(RemoteError::NotFound));
     assert_eq!(fs::read_dir(at("nxbridge/trash")).unwrap().count(), 0);
     assert_eq!(names(&mut c, "/"), HashSet::from(["f".into(), "f.old".into()]));
 }
@@ -409,7 +444,7 @@ fn a_full_trash_is_listed_completely() {
     let expected: HashSet<_> = (0..400).map(|i| format!("/{name}{i}")).collect();
     for path in &expected {
         fs::write(b.sd.path().join(&path[1..]), b"x").unwrap();
-        c.trash(path).unwrap();
+        c.trash_now(path).unwrap();
     }
     assert!(c.trash_page(0).unwrap().next.is_some());
     let items = trash_items(&mut c);
@@ -424,15 +459,13 @@ fn losing_power_while_restoring_or_emptying_is_harmless() {
         for purge in [false, true] {
             let b = Bench::new();
             let mut c = b.client();
-            fs::create_dir(b.sd.path().join("d")).unwrap();
-            fs::write(b.sd.path().join("d/f"), b"inside").unwrap();
             fs::write(b.sd.path().join("other"), b"other").unwrap();
-            c.trash("/d").unwrap();
-            c.trash("/other").unwrap();
+            trash_tree(b.sd.path(), &mut c, "/d");
+            c.trash_now("/other").unwrap();
             let items = trash_items(&mut c);
             let id = items.iter().find(|i| i.is_dir).unwrap().id;
             b.console.knobs.changes.store(changes, Ordering::SeqCst);
-            let done = if purge { c.purge(id) } else { c.restore(id, "/d") }.is_ok();
+            let done = if purge { c.purge_now(id) } else { c.restore_now(id, "/d") }.is_ok();
 
             let mut c = restart(b.sd.path(), 7000);
             let items = trash_items(&mut c);
@@ -450,14 +483,14 @@ fn losing_power_while_restoring_or_emptying_is_harmless() {
                     let trash = b.sd.path().join(format!("nxbridge/trash/{id:016x}"));
                     assert_eq!(trash.join("item/f").exists(), !partial, "{why}");
                     if partial {
-                        assert!(matches!(c.restore(id, "/d"), Err(RemoteError::Failed(_))), "{why}");
+                        assert_eq!(c.restore_now(id, "/d"), Err(RemoteError::Partial), "{why}");
                     }
-                    c.purge(id).unwrap();
+                    c.purge_now(id).unwrap();
                 }
             } else {
                 assert_ne!(b.sd.path().join("d/f").exists(), left, "{why}");
                 if left {
-                    c.restore(id, "/d").unwrap();
+                    c.restore_now(id, "/d").unwrap();
                 }
                 assert_eq!(fs::read(b.sd.path().join("d/f")).unwrap(), b"inside", "{why}");
             }
@@ -499,11 +532,11 @@ fn a_replacement_is_undone_only_by_intact_records() {
         assert_eq!(fs::read_dir(b.sd.path()).unwrap().count(), 2 + usize::from(back));
         assert_eq!(fs::read_dir(b.sd.path().join("Nintendo")).unwrap().count(), 0);
         if !back {
-            c.restore(7, "/mine").unwrap();
+            c.restore_now(7, "/mine").unwrap();
             assert_eq!(fs::read(b.sd.path().join("mine")).unwrap(), b"old");
         }
         // It does not stay in the way.
-        c.create_dir("/new").unwrap();
+        c.create_dir_now("/new").unwrap();
         back
     };
     assert!(undone(&info, &replacing));
@@ -556,25 +589,25 @@ fn folders_the_console_needs_are_protected() {
         "/config",
         "/atmosphere/contents",
     ] {
-        assert!(matches!(c.trash(dir), Err(RemoteError::Failed(_))), "{dir}");
-        assert!(matches!(c.rename(dir, "/x"), Err(RemoteError::Failed(_))), "{dir}");
+        assert!(matches!(c.trash_now(dir), Err(RemoteError::Failed(_))), "{dir}");
+        assert!(matches!(c.rename_now(dir, "/x"), Err(RemoteError::Failed(_))), "{dir}");
     }
     for path in
         ["/Nintendo/f", "/Nintendo/Contents", "/emuMMC/RAW1", "/config/nx-bridge", "/atmosphere/package3"]
     {
-        assert!(matches!(c.trash(path), Err(RemoteError::Failed(_))), "{path}");
-        assert!(matches!(c.rename(path, "/x"), Err(RemoteError::Failed(_))), "{path}");
+        assert!(matches!(c.trash_now(path), Err(RemoteError::Failed(_))), "{path}");
+        assert!(matches!(c.rename_now(path, "/x"), Err(RemoteError::Failed(_))), "{path}");
     }
     assert!(c.begin("/config/nx-bridge/lifecycle.log", 0, 0).is_err());
-    assert!(c.create_dir("/Nintendo/new").is_err() && c.begin("/Nintendo/new", 0, 0).is_err());
+    assert!(c.create_dir_now("/Nintendo/new").is_err() && c.begin("/Nintendo/new", 0, 0).is_err());
     assert!(c.begin_replacing("/Nintendo/f", version, 0, 0).is_err());
     assert!(c.begin_replacing("/atmosphere/package3", version, 0, 0).is_err());
-    assert!(c.rename("/atmosphere/f", "/Nintendo/g").is_err());
+    assert!(c.rename_now("/atmosphere/f", "/Nintendo/g").is_err());
 
     // Reading them, and managing the rest, is fine.
     assert_eq!(names(&mut c, "/Nintendo").len(), 2);
-    c.create_dir("/atmosphere/contents/new").unwrap();
-    c.trash("/atmosphere/f").unwrap();
+    c.create_dir_now("/atmosphere/contents/new").unwrap();
+    c.trash_now("/atmosphere/f").unwrap();
 }
 
 #[test]
@@ -582,20 +615,22 @@ fn folders_and_files_can_be_moved() {
     let b = Bench::new();
     let mut c = b.client();
     let at = |p: &str| b.sd.path().join(p);
-    c.create_dir("/a").unwrap();
-    c.create_dir("/a/新しい").unwrap();
-    assert_eq!(c.create_dir("/a"), Err(RemoteError::AlreadyExists));
-    assert_eq!(c.create_dir("/missing/b"), Err(RemoteError::NotFound));
+    c.create_dir_now("/a").unwrap();
+    c.create_dir_now("/a/新しい").unwrap();
+    assert_eq!(c.create_dir_now("/a"), Err(RemoteError::AlreadyExists));
+    assert_eq!(c.create_dir_now("/missing/b"), Err(RemoteError::NotFound));
     fs::write(at("a/新しい/f"), b"f").unwrap();
     fs::write(at("keep"), b"keep").unwrap();
 
-    c.rename("/a/新しい", "/b").unwrap();
-    c.rename("/b/f", "/b/g").unwrap();
+    c.rename_now("/a/新しい", "/b").unwrap();
+    c.rename_now("/b/f", "/b/g").unwrap();
     assert_eq!(fs::read(at("b/g")).unwrap(), b"f");
-    assert_eq!(c.rename("/b/g", "/keep"), Err(RemoteError::AlreadyExists));
-    assert_eq!(c.rename("/none", "/x"), Err(RemoteError::NotFound));
-    assert!(matches!(c.rename("/b", "/b/c"), Err(RemoteError::Failed(why)) if why.contains("into itself")));
-    c.rename("/b", "/bc").unwrap();
+    assert_eq!(c.rename_now("/b/g", "/keep"), Err(RemoteError::AlreadyExists));
+    assert_eq!(c.rename_now("/none", "/x"), Err(RemoteError::NotFound));
+    assert!(
+        matches!(c.rename_now("/b", "/b/c"), Err(RemoteError::Failed(why)) if why.contains("into itself"))
+    );
+    c.rename_now("/b", "/bc").unwrap();
     assert_eq!(fs::read(at("keep")).unwrap(), b"keep");
     assert_eq!(names(&mut c, "/"), HashSet::from(["a".into(), "bc".into(), "keep".into()]));
 }
@@ -608,16 +643,21 @@ fn deleted_things_move_to_the_trash() {
     fs::write(b.sd.path().join("d/e/f"), b"inside").unwrap();
     for content in [b"1", b"2"] {
         fs::write(b.sd.path().join("f"), content).unwrap();
-        c.trash("/f").unwrap();
+        c.trash_now("/f").unwrap();
     }
-    c.trash("/d").unwrap();
-    assert_eq!(c.trash("/f"), Err(RemoteError::NotFound));
+    // What is in a folder is not deleted with it.
+    assert_eq!(c.trash_now("/d"), Err(RemoteError::NotEmpty));
+    fs::remove_file(b.sd.path().join("d/e/f")).unwrap();
+    c.trash_now("/d/e").unwrap();
+    c.trash_now("/d").unwrap();
+    assert_eq!(c.trash_now("/f"), Err(RemoteError::NotFound));
     assert_eq!(names(&mut c, "/"), HashSet::new());
     let trash = trash_of(b.sd.path());
     assert_eq!(
         trash,
         [
             ('D', "/d".into(), None),
+            ('D', "/d/e".into(), None),
             ('D', "/f".into(), Some(b"1".into())),
             ('D', "/f".into(), Some(b"2".into())),
         ]
@@ -646,7 +686,7 @@ fn a_replaced_file_moves_to_the_trash() {
     c.abort(id).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"changed meanwhile");
     assert_eq!(c.begin_replacing("/none", 0, 0, 0), Err(RemoteError::NotFound));
-    c.create_dir("/d").unwrap();
+    c.create_dir_now("/d").unwrap();
     assert!(c.begin_replacing("/d", 0, 0, 0).is_err());
     assert_eq!(trash_of(b.sd.path()).len(), 1);
 }
@@ -780,12 +820,11 @@ fn losing_power_never_loses_a_file() {
             let at = |p: &str| b.sd.path().join(p);
             fs::write(at("replaced"), b"old").unwrap();
             fs::create_dir(at("deleted")).unwrap();
-            fs::write(at("deleted/f"), b"inside").unwrap();
             let mut c = b.client();
             let known = Known::read(&mut c, "/replaced", 0).unwrap();
             b.console.knobs.changes.store(changes, Ordering::SeqCst);
             let replaced = replace(&mut c, &b.source(b"new"), "/replaced", &known, 0).is_ok();
-            let deleted = c.trash("/deleted").is_ok();
+            let deleted = c.trash_now("/deleted").is_ok();
 
             gaps += u32::from(!at("replaced").exists());
 
@@ -810,7 +849,7 @@ fn losing_power_never_loses_a_file() {
                 _ => panic!("{why}: damaged"),
             }
             let in_trash = trash.contains(&('D', "/deleted".into(), None));
-            assert_ne!(at("deleted/f").exists(), in_trash, "{why}");
+            assert_ne!(at("deleted").exists(), in_trash, "{why}");
             assert!(!deleted || in_trash, "{why}");
             assert!(!at("nxbridge/replacing").exists() && !at("nxbridge/incoming.tmp").exists(), "{why}");
 
@@ -933,4 +972,326 @@ fn many_parts_are_read_at_once() {
         }
     }
     assert!(partial > 10 && failed > 5);
+}
+
+/// Loses the answer to every request while it is set, after it was carried out.
+struct Deaf(SocketAddr, Rc<Cell<u32>>);
+struct DeafStream(TcpStream, Rc<Cell<u32>>);
+
+impl Connect for Deaf {
+    type Stream = DeafStream;
+    fn connect(&mut self) -> io::Result<DeafStream> {
+        let stream = TcpStream::connect(self.0)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        Ok(DeafStream(stream, self.1.clone()))
+    }
+}
+
+impl Read for DeafStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        match self.1.get() {
+            0 => Ok(n),
+            left => {
+                self.1.set(left - 1);
+                Err(io::ErrorKind::ConnectionReset.into())
+            }
+        }
+    }
+}
+
+impl Write for DeafStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Does something whose first answer is lost. Meanwhile others change something.
+fn unheard<T>(
+    b: &Bench,
+    mut act: impl FnMut(&mut Client<Deaf>, u64) -> Result<T, RemoteError>,
+    mut meanwhile: impl FnMut(),
+) -> Result<T, RemoteError> {
+    let lost = Rc::new(Cell::new(0));
+    let mut c = Client::new(Deaf(b.console.addr, lost.clone()));
+    c.reconnect().unwrap();
+    let mut tries = 0;
+    once(&mut c, 2, |c, ticket| {
+        tries += 1;
+        match tries {
+            1 => lost.set(1),
+            2 => meanwhile(),
+            _ => {}
+        }
+        act(c, ticket)
+    })
+}
+
+#[test]
+fn a_lost_answer_never_hits_what_took_the_place() {
+    let b = Bench::new();
+    let at = |p: &str| b.sd.path().join(p);
+    let write = |p: &str, data: &[u8]| fs::write(at(p), data).unwrap();
+    // One connection at a time.
+    let subject = |path: &str| b.client().subject(path);
+
+    // Deleting, while someone makes another file at the path.
+    write("f", b"first");
+    let what = subject("/f");
+    let id = unheard(&b, |c, t| c.trash(t, "/f", what), || write("f", b"other")).unwrap();
+    assert_eq!(fs::read(at("f")).unwrap(), b"other");
+    let items = trash_items(&mut b.client());
+    assert_eq!((items.len(), items[0].id), (1, id));
+
+    // Moving, with another file at the old path.
+    let what = subject("/f");
+    let moving = |c: &mut Client<Deaf>, t| c.rename(t, "/f", what, "/g", Move::ToFree);
+    unheard(&b, moving, || write("f", b"third")).unwrap();
+    assert_eq!((fs::read(at("f")).unwrap(), fs::read(at("g")).unwrap()), (b"third".into(), b"other".into()));
+
+    // Creating a folder, which someone deletes again.
+    unheard(&b, |c, t| c.create_dir(t, "/d"), || fs::remove_dir(at("d")).unwrap()).unwrap();
+    assert!(!at("d").exists());
+
+    // Restoring, and someone replaces the result.
+    unheard(&b, |c, t| c.restore(t, id, "/h"), || write("h", b"not the item")).unwrap();
+    assert_eq!(fs::read(at("h")).unwrap(), b"not the item");
+
+    // The refusal is repeated as well, although it would work by now.
+    write("i", b"in the way");
+    let what = subject("/g");
+    let moving = |c: &mut Client<Deaf>, t| c.rename(t, "/g", what, "/i", Move::ToFree);
+    assert_eq!(unheard(&b, moving, || fs::remove_file(at("i")).unwrap()), Err(RemoteError::AlreadyExists));
+    assert!(at("g").exists() && !at("i").exists());
+}
+
+#[test]
+fn nothing_is_claimed_or_repeated_after_a_restart() {
+    for is_done in [false, true] {
+        let b = Bench::new();
+        fs::write(b.sd.path().join("f"), b"f").unwrap();
+        let mut c = b.client();
+        let what = c.subject("/f");
+        let ticket = c.ticket().unwrap();
+        if is_done {
+            c.trash(ticket, "/f", what).unwrap();
+            fs::write(b.sd.path().join("f"), b"g").unwrap();
+        }
+        let mut c = restart(b.sd.path(), 7000);
+        assert_eq!(c.trash(ticket, "/f", what), Err(RemoteError::Unknown));
+        assert!(b.sd.path().join("f").exists());
+        assert_eq!(trash_items(&mut c).len(), usize::from(is_done));
+    }
+    // So is a ticket that many others came after, or that was for something else.
+    let b = Bench::new();
+    let mut c = b.client();
+    let ticket = c.ticket().unwrap();
+    c.create_dir(ticket, "/a").unwrap();
+    assert!(matches!(c.purge(ticket, 1), Err(RemoteError::Failed(_))));
+    for _ in 0..8 {
+        c.ticket().unwrap();
+    }
+    fs::remove_dir(b.sd.path().join("a")).unwrap();
+    assert_eq!(c.create_dir(ticket, "/a"), Err(RemoteError::Unknown));
+    assert!(!b.sd.path().join("a").exists());
+}
+
+#[test]
+fn an_answer_that_never_comes_is_unknown() {
+    let b = Bench::new();
+    let lost = Rc::new(Cell::new(0));
+    let mut c = Client::new(Deaf(b.console.addr, lost.clone()));
+    c.reconnect().unwrap();
+    let result = once(&mut c, 1, |c, ticket| {
+        lost.set(u32::MAX);
+        c.create_dir(ticket, "/a")
+    });
+    assert_eq!(result, Err(RemoteError::Unknown));
+}
+
+#[test]
+fn only_the_version_that_was_seen_is_changed() {
+    let b = Bench::new();
+    let at = |p: &str| b.sd.path().join(p);
+    let mut c = b.client();
+    fs::write(at("f"), b"old").unwrap();
+    fs::write(at("g"), b"target").unwrap();
+    let (f, g) = (c.stat("/f").unwrap().version, c.stat("/g").unwrap().version);
+    let mut go = |what, how| once(&mut c, 0, |c, t| c.rename(t, "/f", what, "/g", how));
+    assert_eq!(go(Subject::File(f + 1), Move::Replacing(g)), Err(RemoteError::Changed));
+    assert_eq!(go(Subject::File(f), Move::Replacing(g + 1)), Err(RemoteError::Changed));
+    assert_eq!(go(Subject::Folder, Move::ToFree), Err(RemoteError::Changed));
+    assert_eq!(go(Subject::File(f), Move::ToFree), Err(RemoteError::AlreadyExists));
+    assert_eq!((fs::read(at("f")).unwrap(), fs::read(at("g")).unwrap()), (b"old".into(), b"target".into()));
+    go(Subject::File(f), Move::Replacing(g)).unwrap();
+    assert_eq!(fs::read(at("g")).unwrap(), b"old");
+    for what in [Subject::File(f + 1), Subject::Folder] {
+        assert_eq!(once(&mut c, 0, |c, t| c.trash(t, "/g", what)), Err(RemoteError::Changed));
+    }
+    assert_eq!(trash_of(b.sd.path()), [('R', "/g".into(), Some(b"target".into()))]);
+}
+
+#[test]
+fn moving_over_a_file_or_respelling_it_survives_losing_power() {
+    let mut seen = HashSet::new();
+    for changes in 0..14 {
+        for how in ["replace", "respell", "respell folder"] {
+            let b = Bench::new();
+            let at = |p: &str| b.sd.path().join(p);
+            let mut c = b.client();
+            fs::write(at("new"), b"new").unwrap();
+            if how == "respell folder" {
+                fs::create_dir(at("name")).unwrap();
+                fs::write(at("name/f"), b"old").unwrap();
+            } else {
+                fs::write(at("name"), b"old").unwrap();
+            }
+            let (new, name) = (c.subject("/new"), c.subject("/name"));
+            let Subject::File(version) = c.subject("/name") else {
+                assert_eq!(how, "respell folder");
+                b.console.knobs.changes.store(changes, Ordering::SeqCst);
+                let done = once(&mut c, 0, |c, t| c.rename(t, "/name", name, "/NAME", Move::Respelling));
+                let mut c = restart(b.sd.path(), 7000);
+                let names = names(&mut c, "/");
+                let is_new = names.contains("NAME");
+                assert!(is_new || names.contains("name"), "{changes}: {names:?}");
+                assert!(is_new || done.is_err());
+                assert_eq!(fs::read(at("name/f")).unwrap(), b"old");
+                assert_eq!(trash_items(&mut c), []);
+                seen.insert((how, is_new));
+                continue;
+            };
+            b.console.knobs.changes.store(changes, Ordering::SeqCst);
+            let done = once(&mut c, 0, |c, t| match how {
+                "replace" => c.rename(t, "/new", new, "/name", Move::Replacing(version)),
+                _ => c.rename(t, "/name", name, "/NAME", Move::Respelling),
+            });
+            let mut c = restart(b.sd.path(), 7000);
+            let (names, trash) = (names(&mut c, "/"), trash_of(b.sd.path()));
+            let why = format!("{how} after {changes}: {done:?} {names:?} {trash:?}");
+            let is_new = if how == "replace" { !names.contains("new") } else { names.contains("NAME") };
+            assert!(is_new || done.is_err(), "{why}");
+            let is_replaced = is_new && how == "replace";
+            assert_eq!(fs::read(at("name")).unwrap(), if is_replaced { b"new" } else { b"old" }, "{why}");
+            assert_eq!(names.len(), 2 - usize::from(is_replaced), "{why}");
+            assert_eq!(trash.len(), usize::from(is_replaced), "{why}");
+            seen.insert((how, is_new));
+        }
+    }
+    assert_eq!(seen.len(), 6, "{seen:?}");
+}
+
+#[test]
+fn nothing_is_stored_before_everything_was_compared() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let file = b.sd.path().join("f");
+    fs::write(&file, b"old").unwrap();
+    let version = c.stat("/f").unwrap().version;
+    let refused = |result| matches!(result, Err(RemoteError::Failed(why)) if why.contains("compared") || why.contains("checked"));
+
+    // The console insists on it, whatever the computer does.
+    let id = c.begin("/new", 3, 0).unwrap();
+    c.append(id, 0, b"new").unwrap();
+    c.check(id, 1, 2).unwrap();
+    assert!(refused(c.commit(id)), "the first byte was left out");
+    assert!(!b.sd.path().join("new").exists());
+    let id = c.begin_replacing("/f", version, 3, 0).unwrap();
+    c.append(id, 0, b"new").unwrap();
+    assert!(refused(c.commit(id)));
+    c.check(id, 1, 2).unwrap();
+    assert!(refused(c.commit(id)), "the first byte was left out");
+    c.check(id, 0, 3).unwrap();
+    assert!(refused(c.commit(id)), "the old file was not compared");
+    c.digest("/f", version, 1, 2).unwrap();
+    assert!(refused(c.commit(id)));
+    c.digest("/f", version, 0, 2).unwrap();
+    c.digest("/f", version, 2, 1).unwrap();
+    assert_eq!(c.commit(id).unwrap(), Some(c.stat("/f").unwrap()));
+    assert_eq!(c.commit(id).unwrap(), Some(c.stat("/f").unwrap()));
+
+    // So does the computer.
+    let known = Known::read(&mut c, "/f", 0).unwrap();
+    let mut sending = Sending::begin(&mut c, "/f", 1, 0, Some(known.clone()), 0).unwrap();
+    assert!(matches!(sending.commit(&mut c), Err(UploadError::NotCompared)));
+    sending.append(&mut c, b"x").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(sending.commit(&mut c), Err(UploadError::NotCompared)));
+        assert!(sending.prepare(&mut c).unwrap());
+    }
+    sending.commit(&mut c).unwrap();
+    let unfinished = Known::nothing_of(c.stat("/f").unwrap());
+    let result = Sending::begin(&mut c, "/f", 1, 0, Some(unfinished), 0);
+    assert!(matches!(result, Err(UploadError::NotCompared)));
+    assert_eq!(fs::read(&file).unwrap(), b"x");
+}
+
+#[test]
+fn an_empty_file_that_grew_is_not_replaced() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let file = b.sd.path().join("f");
+    fs::write(&file, b"").unwrap();
+    let known = Known::read(&mut c, "/f", 0).unwrap();
+    let mut sending = Sending::begin(&mut c, "/f", 0, 0, Some(known), 0).unwrap();
+    assert!(!sending.prepare(&mut c).unwrap());
+    fs::write(&file, b"now with content").unwrap();
+    let result = sending.commit(&mut c);
+    assert!(matches!(result, Err(UploadError::Remote(RemoteError::Changed))), "{result:?}");
+    sending.abort(&mut c);
+    assert_eq!(fs::read(&file).unwrap(), b"now with content");
+    // An empty one that stayed empty is, also by another empty one.
+    fs::write(&file, b"").unwrap();
+    let known = Known::read(&mut c, "/f", 0).unwrap();
+    replace(&mut c, &b.source(b""), "/f", &known, 0).unwrap();
+    assert_eq!(trash_items(&mut c).len(), 1);
+}
+
+#[test]
+fn a_trash_that_changes_while_it_is_listed_is_listed_again() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let name = "n".repeat(200);
+    let paths: Vec<_> = (0..700).map(|i| format!("/{name}{i}")).collect();
+    for path in &paths {
+        fs::write(b.sd.path().join(&path[1..]), b"x").unwrap();
+        c.trash_now(path).unwrap();
+    }
+    let first = c.trash_page(0).unwrap();
+    let next = first.next.unwrap();
+    assert_eq!(c.trash_page(next).unwrap().changes, first.changes);
+    c.purge_now(first.items[0].id).unwrap();
+    assert_ne!(c.trash_page(next).unwrap().changes, first.changes);
+    assert_eq!(trash_items(&mut c).len(), 699);
+}
+
+#[test]
+fn trash_that_cannot_be_read_does_not_seem_to_be_gone() {
+    let b = Bench::new();
+    let mut c = b.client();
+    fs::write(b.sd.path().join("f"), b"f").unwrap();
+    let id = c.trash_now("/f").unwrap();
+    b.console.knobs.is_unreadable.store(true, Ordering::SeqCst);
+    let items = trash_items(&mut c);
+    assert_eq!((items.len(), items[0].id, items[0].is_unclear), (1, id, true));
+    b.console.knobs.is_unreadable.store(false, Ordering::SeqCst);
+    assert!(!trash_items(&mut c)[0].is_unclear);
+}
+
+#[test]
+fn a_part_that_is_left_is_told_from_the_whole() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let id = trash_tree(b.sd.path(), &mut c, "/d");
+    // The item gets its other name, and then the first file cannot be deleted.
+    b.console.knobs.changes.store(1, Ordering::SeqCst);
+    assert_eq!(c.purge_now(id), Err(RemoteError::Partial));
+    b.console.knobs.changes.store(u64::MAX, Ordering::SeqCst);
+    assert!(trash_items(&mut c)[0].is_partial);
+    assert_eq!(c.restore_now(id, "/d"), Err(RemoteError::Partial));
+    c.purge_now(id).unwrap();
+    assert_eq!(c.purge_now(id), Err(RemoteError::NotFound));
 }

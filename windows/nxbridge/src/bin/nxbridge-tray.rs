@@ -116,8 +116,19 @@ fn update_icon(window: HWND, action: u32) {
 }
 
 #[cfg(feature = "writing")]
+fn text_about(unsaved: &nxbridge::Unsaved) -> String {
+    use nxbridge::{Content, Reason, Task, Why};
+    let texts = texts();
+    let is_kept = matches!(unsaved.what, Task::Store { content: Content::Whole, .. });
+    if is_kept && unsaved.reason != Reason::Failed(Why::Unknown) {
+        return texts.with("unsaved_told", &unsaved.path);
+    }
+    format!("{}\n{}", unsaved.path, nxbridge::describe_unsaved(&texts, unsaved).join("\n"))
+}
+
+#[cfg(feature = "writing")]
 fn tell_unsaved(window: HWND) {
-    let text = texts().with("unsaved_told", &UNSAVED.lock().unwrap());
+    let text = UNSAVED.lock().unwrap().clone();
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: window,
@@ -307,7 +318,7 @@ fn main() {
             let (drive, place) = {
                 let unsaved = UnsavedFiles::open().map_err(MountError::Local)?;
                 let told = move |unsaved: &nxbridge::Unsaved| {
-                    UNSAVED.lock().unwrap().clone_from(&unsaved.path);
+                    *UNSAVED.lock().unwrap() = text_about(unsaved);
                     unsafe { PostMessageW(target as HWND, WM_UNSAVED, 0, 0) };
                 };
                 mount_writable(&settings, console, client.clone(), None, &unsaved, told)?

@@ -57,10 +57,14 @@ pub enum SaveProblem {
     Cancelled,
     /// Something exists at the place where a file should go.
     Exists,
+    /// The answer was lost, so nobody can tell whether it was done.
+    Unknown,
+    /// Something was deleted only in part.
+    Partial,
     Other(String),
 }
 
-const WORDS: [(&str, SaveProblem); 12] = [
+const WORDS: [(&str, SaveProblem); 14] = [
     ("not-running", SaveProblem::NotRunning),
     ("not-connected", SaveProblem::NotConnected),
     ("disconnected", SaveProblem::Disconnected),
@@ -73,6 +77,8 @@ const WORDS: [(&str, SaveProblem); 12] = [
     ("unsupported", SaveProblem::Unsupported),
     ("cancelled", SaveProblem::Cancelled),
     ("exists", SaveProblem::Exists),
+    ("unknown", SaveProblem::Unknown),
+    ("partial", SaveProblem::Partial),
 ];
 
 impl SaveProblem {
@@ -104,7 +110,9 @@ impl From<RemoteError> for SaveProblem {
             RemoteError::NoSaves => Self::NoSaves,
             RemoteError::Failed(why) => Self::Other(why),
             RemoteError::AlreadyExists => Self::Exists,
-            e @ RemoteError::NoSpace => Self::Other(e.to_string()),
+            RemoteError::Unknown => Self::Unknown,
+            RemoteError::Partial => Self::Partial,
+            e @ (RemoteError::NoSpace | RemoteError::NotEmpty) => Self::Other(e.to_string()),
         }
     }
 }

@@ -87,6 +87,8 @@ pub fn problem(texts: &Texts, problem: &SaveProblem) -> String {
         SaveProblem::Unsupported => "unsupported_save",
         SaveProblem::Cancelled => "cancelled",
         SaveProblem::Exists => "exists",
+        SaveProblem::Unknown => "why_unknown",
+        SaveProblem::Partial => "trash_partial",
         SaveProblem::Other(why) => return texts.with("problem", why),
     };
     texts.get(key).into()
@@ -297,6 +299,9 @@ mod tests {
             Corrupt,
             Unsupported,
             Cancelled,
+            Exists,
+            Unknown,
+            Partial,
         ];
         for (code, ..) in &nxbridge::LANGUAGES {
             let texts = Texts::for_names([*code]);

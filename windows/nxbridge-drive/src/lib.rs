@@ -11,4 +11,4 @@ mod writing;
 
 pub use mount::{Drive, MountError, MountOptions};
 #[cfg(feature = "writing")]
-pub use writing::{Failure, Why, Writing};
+pub use writing::{Content, Failure, Task, Why, Writing};

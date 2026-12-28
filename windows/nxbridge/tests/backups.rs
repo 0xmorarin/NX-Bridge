@@ -368,6 +368,7 @@ fn failures_of_automatic_backups_are_told() {
 fn trash_is_listed_restored_and_deleted() {
     use nxbridge_core::Store;
     use nxbridge_core::tls::TlsConnector;
+    use nxbridge_core::{Remote, Subject, once};
 
     let setup = Setup::new(false);
     let sd = setup.dir.path().join("sd");
@@ -376,9 +377,13 @@ fn trash_is_listed_restored_and_deleted() {
     // Deleted before the program with the drive connects.
     let mut before = nxbridge_core::Client::new(connector);
     before.reconnect().unwrap();
-    before.trash("/hello.txt").unwrap();
+    let mut trash = |path: &str| {
+        let what = Subject::File(before.stat(path).unwrap().version);
+        once(&mut before, 1, |c, ticket| c.trash(ticket, path, what)).unwrap()
+    };
+    trash("/hello.txt");
     fs::write(sd.join("ゲーム 1.txt"), b"other").unwrap();
-    before.trash("/ゲーム 1.txt").unwrap();
+    trash("/ゲーム 1.txt");
     drop(before);
     setup.run("trash", |client, _| {
         let id = setup.id;

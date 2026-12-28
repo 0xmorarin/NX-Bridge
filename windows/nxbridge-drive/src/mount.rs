@@ -9,16 +9,16 @@ use std::time::Duration;
 use nxbridge_core::Store;
 use nxbridge_core::{Entry, Meta, Remote, RemoteError};
 use windows_sys::Win32::Foundation::{
-    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_CONNECTION_DISCONNECTED, STATUS_CRC_ERROR, STATUS_DISK_FULL,
-    STATUS_END_OF_FILE, STATUS_FILE_INVALID, STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS,
+    NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_CONNECTION_DISCONNECTED, STATUS_CRC_ERROR,
+    STATUS_DIRECTORY_NOT_EMPTY, STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_INVALID,
+    STATUS_IO_DEVICE_ERROR, STATUS_MEDIA_WRITE_PROTECTED, STATUS_OBJECT_NAME_COLLISION,
+    STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_SUCCESS,
 };
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
 use windows_sys::core::PCWSTR;
 
 use crate::security;
-use crate::tree::{LookupError, Node, Tree};
+use crate::tree::{LookupError, Node, Open, Tree};
 use crate::winfsp::{self, Api, DIR_INFO_HEADER, DirInfo, FileInfo, FileSystem, Interface, VolumeInfo, wide};
 #[cfg(feature = "writing")]
 use crate::writing::{Drafts, Writing};
@@ -143,7 +143,7 @@ impl<R> Shared<R> {
 
 /// One open file or folder.
 struct Handle {
-    node: Mutex<Node>,
+    open: Open,
     /// Taken when reading of the folder starts, so that its parts agree.
     entries: Mutex<Option<Arc<[Entry]>>>,
     #[cfg(feature = "writing")]
@@ -151,9 +151,9 @@ struct Handle {
 }
 
 impl Handle {
-    fn leak(node: Node) -> *mut c_void {
+    fn leak(open: Open) -> *mut c_void {
         Box::into_raw(Box::new(Self {
-            node: Mutex::new(node),
+            open,
             entries: Mutex::new(None),
             #[cfg(feature = "writing")]
             has_written: false.into(),
@@ -162,7 +162,7 @@ impl Handle {
     }
 
     fn node(&self) -> Node {
-        self.node.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.open.node()
     }
 }
 
@@ -312,8 +312,13 @@ fn status_of(e: &RemoteError) -> NTSTATUS {
         RemoteError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
         RemoteError::AlreadyExists => STATUS_OBJECT_NAME_COLLISION,
         RemoteError::NoSpace => STATUS_DISK_FULL,
-        // The last two are only about saves.
-        RemoteError::Failed(_) | RemoteError::Busy | RemoteError::NoSaves => STATUS_IO_DEVICE_ERROR,
+        RemoteError::NotEmpty => STATUS_DIRECTORY_NOT_EMPTY,
+        RemoteError::Failed(_)
+        | RemoteError::Unknown
+        | RemoteError::Partial
+        // These two are only about saves.
+        | RemoteError::Busy
+        | RemoteError::NoSaves => STATUS_IO_DEVICE_ERROR,
     }
 }
 
@@ -453,7 +458,7 @@ unsafe extern "C" fn open<R: Remote>(
         match find::<R>(fs, name) {
             Ok(node) => {
                 *info = file_info(node.is_dir, node.meta);
-                *context = Handle::leak(node);
+                *context = Handle::leak(Open::new(node));
                 STATUS_SUCCESS
             }
             Err(status) => status,
