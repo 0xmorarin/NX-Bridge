@@ -8,6 +8,7 @@ NX Bridge は開発初期段階です。利用できるリリースはまだあ�
 
 ## Documentation
 
+- [Getting started: installing, updating and removing](docs/getting-started.md) ([日本語](docs/getting-started.md#はじめに))
 - [Save data: what can be backed up, and how it is protected](docs/save-data.md) ([日本語](docs/save-data.md#セーブデータ))
 
 ## Building from source

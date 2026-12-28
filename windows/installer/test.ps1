@@ -49,17 +49,15 @@ Assert ((Get-Tray).Count -eq 1 -and (Get-Tray).Id -ne $old) 'the new one runs'
 Assert ($null -eq (Get-Autostart)) 'it still does not start with Windows'
 Assert ((Get-Content "$settings\language") -eq 'ja') 'the settings stay'
 
-# The window is not closed without asking.
-$window = Start-Process "$app\nxbridge-app.exe" -PassThru
-Start-Sleep 5
-if ($window.HasExited) {
-    'skipped: the window does not open on this computer'
-} else {
-    $code = Invoke-Program $Setup $silent
-    Assert ($code -ne 0 -and -not $window.HasExited) 'an open window prevents the update'
-    Stop-Process $window
-    $window.WaitForExit()
-}
+# The window is not closed without asking. It cannot open here, but this is how
+# the installer notices it.
+$window = [Threading.Mutex]::new($false, 'Local\NX Bridge window')
+$running = (Get-Tray).Id
+$code = Invoke-Program $Setup $silent
+Assert ($code -ne 0 -and (Get-Tray).Id -eq $running) 'an open window prevents the update'
+$code = Invoke-Program "$app\unins000.exe" $silent
+Assert ($code -ne 0 -and (Get-Tray).Id -eq $running) 'an open window prevents the removal'
+$window.Dispose()
 
 # The start of another copy stays.
 Set-ItemProperty $run 'NX Bridge' '"C:\other\nxbridge-tray.exe"'
