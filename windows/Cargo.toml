@@ -1,3 +1,7 @@
 [workspace]
-members = ["nxbridge-core"]
+members = ["nxbridge-core", "nxbridge-drive"]
 resolver = "3"
+
+# Tests hash a lot of data.
+[profile.dev.package.sha2]
+opt-level = 3

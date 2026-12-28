@@ -1,5 +1,6 @@
 #include "nxb_path.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,13 +72,62 @@ int main(void)
 
     CHECK(nxb_path_is_root("/", 1));
     CHECK(!nxb_path_is_root("/a", 2));
-    CHECK(internal("/.nxbridge"));
-    CHECK(internal("/.NXBridge/trash/x"));
-    CHECK(internal("/.nxbr\xC4\xB1" "dge/x"));
-    CHECK(!internal("/.nxbridge2"));
-    CHECK(!internal("/.nxbridg"));
-    CHECK(!internal("/a/.nxbridge"));
+    CHECK(internal(NXB_INTERNAL_DIR));
+    CHECK(internal("/NXBridge/trash/x"));
+    CHECK(internal("/nxbr\xC4\xB1" "dge/x"));
+    CHECK(internal("/NXBR\xC4\xB0" "DGE"));
+    CHECK(internal("/\xEF\xBC\xAE\xEF\xBC\xB8" "bridge"));
+    CHECK(internal("/NXBRID~1"));
+    CHECK(internal("/nx1a2b~1/x"));
+    CHECK(internal("/nxbridge~1"));
+    CHECK(internal("/nx\xEF\xBD\x9E" "1"));
+    CHECK(!internal("/nxbridge2"));
+    CHECK(!internal("/nxbridge.txt"));
+    CHECK(!internal("/nxbridg"));
+    CHECK(!internal("/nx"));
+    CHECK(!internal("/n"));
+    CHECK(!internal("/FOO~1"));
+    CHECK(!internal("/a/nxbridge"));
+    CHECK(!internal("/config/nx-bridge/lifecycle.log"));
     CHECK(!internal("/"));
+
+    CHECK(internal("/nxbridg\xC3\xA9"));
+    CHECK(internal("/\xC5\x84xbridge"));
+    CHECK(internal("/nx\xCB\x9C" "1"));
+    CHECK(!internal("/\xE3\x82\xBB\xE3\x83\xBC\xE3\x83\x96"));
+    CHECK(!internal("/\xD0\x94\xD0\xBE\xD0\xBA\xD1\x83\xD0\xBC\xD0\xB5\xD0\xBD\xD1\x82"));
+    CHECK(!internal("/nx\xE3\x83\xA1\xE3\x83\xA2"));
+
+    // Replace each letter with every other character in turn. ASCII matches
+    // only as the letter itself; everything else must be treated as a match.
+    static const char plain[] = NXB_INTERNAL_DIR;
+    for (size_t at = 1; at < sizeof(plain) - 1; at++) {
+        int matches = 0;
+        for (uint32_t cp = 0x20; cp <= 0xFFFF; cp++) {
+            char v[16];
+            size_t n = at;
+            memcpy(v, plain, at);
+            if (cp < 0x80) {
+                v[n++] = (char)cp;
+            } else if (cp < 0x800) {
+                v[n++] = (char)(0xC0 | cp >> 6);
+                v[n++] = (char)(0x80 | (cp & 0x3F));
+            } else {
+                v[n++] = (char)(0xE0 | cp >> 12);
+                v[n++] = (char)(0x80 | (cp >> 6 & 0x3F));
+                v[n++] = (char)(0x80 | (cp & 0x3F));
+            }
+            memcpy(v + n, plain + at + 1, sizeof(plain) - 2 - at);
+            n += sizeof(plain) - 2 - at;
+            if (nxb_path_check(v, n) != NxbPath_Ok || cp == '~')
+                continue;
+            if (cp >= 0x80)
+                CHECK(nxb_path_is_internal(v, n));
+            else if (nxb_path_is_internal(v, n))
+                matches++;
+        }
+        CHECK(matches == 2);
+    }
 
     // Random input must never crash, and accepted paths must hold no traversal.
     srand(1);

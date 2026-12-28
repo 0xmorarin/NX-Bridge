@@ -28,6 +28,12 @@ NxbPathResult nxb_path_check(const char *path, size_t len);
 // True for "/" itself. The path must already have passed nxb_path_check.
 bool nxb_path_is_root(const char *path, size_t len);
 
-// True for NX Bridge's own working directory and everything in it. The path
-// must already have passed nxb_path_check.
+// NX Bridge's own working directory. The name fits the 8.3 format, so FAT does
+// not need to give it a second, shortened name.
+#define NXB_INTERNAL_NAME "nxbridge"
+#define NXB_INTERNAL_DIR "/" NXB_INTERNAL_NAME
+
+// True for NXB_INTERNAL_DIR, everything in it, and any name the file system
+// might treat as the same directory. The path must already have passed
+// nxb_path_check.
 bool nxb_path_is_internal(const char *path, size_t len);

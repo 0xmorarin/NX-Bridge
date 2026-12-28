@@ -94,25 +94,50 @@ bool nxb_path_is_root(const char *path, size_t len)
     return len == 1 && path[0] == '/';
 }
 
+// Reduces a character to lower-case ASCII where that is unambiguous.
+static uint32_t fold(uint32_t cp)
+{
+    if (cp >= 0xFF01 && cp <= 0xFF5E) // Full-width forms.
+        cp -= 0xFEE0;
+    if (cp == 0x2DC || cp == 0x303 || cp == 0x223C) // Other tildes.
+        return '~';
+    if (cp >= 'A' && cp <= 'Z')
+        return cp - 'A' + 'a';
+    return cp;
+}
+
 bool nxb_path_is_internal(const char *path, size_t len)
 {
-    static const char internal[] = ".nxbridge";
-    size_t i = 1;
+    static const char name[] = NXB_INTERNAL_NAME;
+    const size_t name_len = sizeof(name) - 1;
+    size_t count = 0;
+    size_t exact = 0;
+    bool same = true;
+    bool prefix = true;
+    bool tilde = false;
 
-    for (size_t k = 0; k < sizeof(internal) - 1; k++) {
-        if (i >= len)
-            return false;
-        unsigned char c = (unsigned char)path[i];
-        // U+0131 upper-cases to 'I', so the file system may treat it as 'i'.
-        if (internal[k] == 'i' && c == 0xC4 && i + 1 < len && (unsigned char)path[i + 1] == 0xB1) {
-            i += 2;
+    for (size_t i = 1; i < len && path[i] != '/'; count++) {
+        uint32_t raw;
+        size_t n = decode_utf8((const unsigned char *)path + i, len - i, &raw);
+        if (n == 0)
+            return true; // Not a checked path; assume the worst.
+        i += n;
+        uint32_t cp = fold(raw);
+        if (cp == '~')
+            tilde = true;
+        if (count < name_len && cp == (uint32_t)name[count]) {
+            exact++;
             continue;
         }
-        if (c >= 'A' && c <= 'Z')
-            c = (unsigned char)(c - 'A' + 'a');
-        if (c != (unsigned char)internal[k])
-            return false;
-        i++;
+        if (count < 2)
+            prefix = false;
+        // Case mapping and code page conversion can turn an accented letter
+        // into a plain one, and which ones do depends on the system. So any
+        // other non-ASCII character counts as a possible match.
+        if (raw < 0x80 || count >= name_len)
+            same = false;
     }
-    return i == len || path[i] == '/';
+    // Names mostly in another script are not lookalikes. Short names look
+    // like "NXBRID~1" or "NX1A2B~1".
+    return (same && count == name_len && exact >= name_len / 2) || (prefix && count > 2 && tilde);
 }

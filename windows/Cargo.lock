@@ -342,6 +342,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxbridge-drive"
+version = "0.0.0"
+dependencies = [
+ "nxbridge-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "oid-registry"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
