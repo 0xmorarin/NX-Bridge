@@ -18,6 +18,14 @@
 // Keeps a flood of connections or questions from using up the processor.
 #define FLOOD_PAUSE_MS 20
 #define ANSWERS_PER_SECOND 10
+// How often to look for questions during a transfer that never has to wait.
+#define ANSWER_INTERVAL_MS 100
+#define BACKLOG 4
+// Notices within about 11 seconds that a computer has gone without saying so,
+// and at the first probe if it is there but knows nothing of the connection.
+#define PROBE_AFTER_SECONDS 5
+#define PROBE_INTERVAL_SECONDS 2
+#define PROBE_COUNT 3
 
 // Both have the same length, including the final 0, so that nobody can use the
 // console to send more than they sent themselves. The answer proves nothing.
@@ -32,6 +40,7 @@ static NxbGate g_gate;
 // A connection that replaces the current one, or -1.
 static int g_next = -1;
 static u32 g_next_addr;
+static unsigned g_resets;
 
 bool net_init(void)
 {
@@ -62,6 +71,7 @@ void net_reset(void)
     if (g_next >= 0)
         close(g_next);
     g_listen = g_discovery = g_next = -1;
+    g_resets++;
 }
 
 static bool set_nonblocking(int fd)
@@ -86,7 +96,7 @@ static int open_port(int type)
     if (type == SOCK_STREAM)
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
     if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0 || !set_nonblocking(fd) ||
-        (type == SOCK_STREAM && listen(fd, 1) != 0)) {
+        (type == SOCK_STREAM && listen(fd, BACKLOG) != 0)) {
         close(fd);
         return -1;
     }
@@ -134,6 +144,19 @@ static void answer_question(void)
     }
     if (n == sizeof(QUESTION) && memcmp(buf, QUESTION, sizeof(QUESTION)) == 0)
         sendto(g_discovery, ANSWER, sizeof(ANSWER), 0, (const struct sockaddr *)&from, from_len);
+}
+
+// Called during transfers, where wait_for may not be needed for a long time.
+static void look_for_questions(void)
+{
+    static u64 last;
+    u64 now = armTicksToNs(armGetSystemTick()) / 1000000;
+
+    if (now - last < ANSWER_INTERVAL_MS)
+        return;
+    last = now;
+    if (discovery_socket() >= 0)
+        answer_question();
 }
 
 static int accept_from(u32 *addr)
@@ -184,12 +207,22 @@ bool net_accept(NetConnection *c, u64 login_limit)
     }
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
     u64 now = now_seconds();
-    *c = (NetConnection){.fd = fd, .addr = addr, .deadline = now + login_limit, .last_active = now};
+    *c = (NetConnection){
+        .fd = fd, .addr = addr, .deadline = now + login_limit, .last_active = now, .resets = g_resets};
     return true;
 }
 
 void net_trust(NetConnection *c, u64 idle_limit)
 {
+    static const int options[][3] = {
+        {IPPROTO_TCP, TCP_KEEPIDLE, PROBE_AFTER_SECONDS},
+        {IPPROTO_TCP, TCP_KEEPINTVL, PROBE_INTERVAL_SECONDS},
+        {IPPROTO_TCP, TCP_KEEPCNT, PROBE_COUNT},
+        {SOL_SOCKET, SO_KEEPALIVE, 1},
+    };
+    // Without them, a computer that has gone is noticed after idle_limit.
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++)
+        setsockopt(c->fd, options[i][0], options[i][1], &options[i][2], sizeof(int));
     nxb_gate_trust(&g_gate, c->addr);
     c->idle_limit = idle_limit;
     c->last_active = now_seconds();
@@ -210,54 +243,70 @@ static void mark_active(NetConnection *c)
     }
 }
 
-// Looks at a new connection while there is another one, which has to end if this
-// returns true.
+// Looks at a new connection during a login. Returns true if it takes over.
 static bool is_replaced(const NetConnection *c)
 {
     u32 addr;
     int fd = accept_from(&addr);
 
-    if (fd < 0)
-        return errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED;
-    if (nxb_gate_replaces(&g_gate, c->addr, c->idle_limit != 0, now_seconds() - c->last_active, addr)) {
-        g_next = fd;
-        g_next_addr = addr;
-        return true;
+    if (fd >= 0) {
+        if (nxb_gate_replaces(&g_gate, c->addr, now_seconds() - c->last_active, addr)) {
+            g_next = fd;
+            g_next_addr = addr;
+            return true;
+        }
+        close(fd);
     }
-    close(fd);
+    // Also if it failed, for example because there are too many sockets.
     svcSleepThread(FLOOD_PAUSE_MS * 1000000LL);
     return false;
 }
 
-// Waits until the socket may be used again. Returns false to give up.
+// Waits until the socket may be used again. Returns false to give up. Whatever
+// happens to the other sockets does not concern this connection.
 static bool wait_for(NetConnection *c, short events)
 {
+    bool alone = false;
+
     for (;;) {
         // After sleep mode or a long stall, the computer has to start over.
-        if (g_listen < 0)
+        if (c->resets != g_resets)
             return false;
         struct pollfd p[3] = {{.fd = c->fd, .events = events}};
         int count = 1, listening = 0, discovery = 0;
-        // Before that, nothing can replace a computer that has logged in.
-        if (c->idle_limit == 0 || now_seconds() - c->last_active >= NXB_GATE_SILENCE_SECONDS) {
+        // Once a computer has logged in, others have to wait.
+        if (!alone && c->idle_limit == 0 && g_listen >= 0) {
             listening = count++;
             p[listening] = (struct pollfd){.fd = g_listen, .events = POLLIN};
         }
-        if (discovery_socket() >= 0) {
+        if (!alone && discovery_socket() >= 0) {
             discovery = count++;
             p[discovery] = (struct pollfd){.fd = g_discovery, .events = POLLIN};
         }
         int n = poll(p, (nfds_t)count, POLL_MS);
         on_tick();
-        if (n < 0 || g_listen < 0 || now_seconds() >= c->deadline)
+        if (c->resets != g_resets || now_seconds() >= c->deadline)
             return false;
+        if (n < 0) {
+            // One of the others may be the reason.
+            if (count == 1)
+                return false;
+            alone = true;
+            continue;
+        }
         if (discovery != 0 && p[discovery].revents != 0)
             answer_question();
         if (p[0].revents != 0)
             return true;
-        if (listening != 0 && p[listening].revents != 0 &&
-            ((p[listening].revents & POLLIN) == 0 || is_replaced(c)))
-            return false;
+        if (listening != 0 && p[listening].revents != 0) {
+            if ((p[listening].revents & POLLIN) == 0) {
+                // Opened again before the next connection.
+                close(g_listen);
+                g_listen = -1;
+            } else if (is_replaced(c)) {
+                return false;
+            }
+        }
     }
 }
 
@@ -265,6 +314,7 @@ static int socket_recv(void *ctx, void *buf, size_t len)
 {
     NetConnection *c = ctx;
     on_tick();
+    look_for_questions();
     for (;;) {
         // Also ends a login that sends its data in tiny pieces.
         if (now_seconds() >= c->deadline)
@@ -285,6 +335,7 @@ static int socket_send(void *ctx, const void *buf, size_t len)
 {
     NetConnection *c = ctx;
     on_tick();
+    look_for_questions();
     for (;;) {
         if (now_seconds() >= c->deadline)
             return -1;

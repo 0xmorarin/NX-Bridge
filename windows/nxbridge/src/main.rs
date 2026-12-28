@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nxbridge::{Instance, PORT, Settings, Timing, find_console, pair, remove_others, unpair};
+use nxbridge::{Instance, PORT, Settings, Timing, find_console, pair, remove_others, reset, unpair};
 use nxbridge_drive::{Drive, MountOptions};
 
 const USAGE: &str = "\
@@ -15,6 +15,9 @@ usage:
       End the pairing of this computer.
   nxbridge unpair-others <drive>
       End the pairings of all other computers, for example of a lost one.
+  nxbridge reset <drive>
+      End the pairings of all computers, including this one, and delete the
+      console's key. Only needed if it is damaged.
   nxbridge connect <address> [<letter>]
       Show the SD card of a paired console as a read-only drive.
       The console's address is in its internet settings. Use this if
@@ -27,6 +30,7 @@ fn main() -> ExitCode {
         ["pair", sd] => pair_with(sd),
         ["unpair", sd] => unpair_from(sd),
         ["unpair-others", sd] => remove_others_from(sd),
+        ["reset", sd] => reset_console(sd),
         ["connect", address] => connect(address, None),
         ["connect", address, letter] => connect(address, Some(letter)),
         _ => {
@@ -57,6 +61,12 @@ fn unpair_from(sd: &str) -> Result<(), Box<dyn Error>> {
 fn remove_others_from(sd: &str) -> Result<(), Box<dyn Error>> {
     let count = remove_others(&Settings::open()?, &root(sd))?;
     println!("Pairings ended: {count}");
+    Ok(())
+}
+
+fn reset_console(sd: &str) -> Result<(), Box<dyn Error>> {
+    reset(&Settings::open()?, &root(sd))?;
+    println!("All pairings have ended. Pair the computers again.");
     Ok(())
 }
 

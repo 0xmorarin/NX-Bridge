@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use console_sim::{Console, Pairing};
-use nxbridge::{PairError, Settings, pair, remove_others, unpair};
+use nxbridge::{PairError, Settings, pair, remove_others, reset, unpair};
 use nxbridge_core::tls::{Fingerprint, TlsConnector};
 use nxbridge_core::{Client, Remote};
 use tempfile::TempDir;
@@ -75,33 +75,86 @@ fn pairing_again_completes_an_interrupted_one() {
         fs::read(other.path().join("nxbridge/console.key")).unwrap()
     };
 
-    let interruptions: [&dyn Fn(); 6] = [
+    let damage: [&dyn Fn(); 5] = [
         // New key, old certificate.
         &|| fs::write(at("console.key"), &other_key).unwrap(),
         &|| fs::write(at("console.key"), b"").unwrap(),
         &|| fs::write(at("console.crt"), &cert[..cert.len() / 2]).unwrap(),
         &|| fs::remove_file(at("console.crt")).unwrap(),
         &|| fs::remove_file(at("console.key")).unwrap(),
-        &|| fs::remove_file(at("paired.bin")).unwrap(),
     ];
-    for (i, interrupt) in interruptions.iter().enumerate() {
-        interrupt();
+    for (i, damage) in damage.iter().enumerate() {
+        // The list of computers is written last, so an interrupted first
+        // pairing leaves none.
+        fs::remove_file(at("paired.bin")).unwrap();
+        damage();
         let console = pair(&pc, sd.path()).unwrap();
         assert!(can_connect(&start(&sd), &pc, console), "interruption {i}");
         assert!(pc.consoles().unwrap().contains(&console));
     }
+
+    // Once another computer is paired, the same is damage, and nothing changes.
+    let (_dir_b, other) = computer();
+    let console = pair(&other, sd.path()).unwrap();
+    let files = ["console.key", "console.crt", "paired.bin"];
+    let intact = files.map(|f| fs::read(at(f)).unwrap());
+    for (i, damage) in damage.iter().enumerate() {
+        damage();
+        let before = files.map(|f| fs::read(at(f)).ok());
+        for settings in [&pc, &other, &computer().1] {
+            let known = settings.consoles().unwrap();
+            assert!(matches!(pair(settings, sd.path()), Err(PairError::DamagedIdentity)), "damage {i}");
+            assert_eq!(settings.consoles().unwrap(), known);
+        }
+        assert_eq!(files.map(|f| fs::read(at(f)).ok()), before, "damage {i}");
+        for (name, content) in files.iter().zip(&intact) {
+            fs::write(at(name), content).unwrap();
+        }
+        // With a backup, everything is as before.
+        let running = start(&sd);
+        assert!(can_connect(&running, &pc, console) && can_connect(&running, &other, console));
+    }
+
+    // Starting over takes a decision.
+    damage[0]();
+    reset(&pc, sd.path()).unwrap();
+    reset(&pc, sd.path()).unwrap();
+    assert!(!pc.consoles().unwrap().contains(&console));
+    let new = pair(&pc, sd.path()).unwrap();
+    assert_ne!(new, console);
+    let running = start(&sd);
+    assert!(can_connect(&running, &pc, new) && !can_connect(&running, &other, console));
+    assert!(matches!(reset(&pc, TempDir::new().unwrap().path()), Err(PairError::NotAnSdCard)));
 }
 
 #[test]
-fn an_incomplete_identity_of_the_computer_is_replaced() {
+fn an_incomplete_identity_is_replaced_only_before_the_first_pairing() {
     let ((dir_a, a), (dir_b, b)) = (computer(), computer());
     let old = a.identity().unwrap();
     assert_eq!(a.identity().unwrap().cert(), old.cert());
     b.identity().unwrap();
-    fs::copy(dir_b.path().join("identity.key"), dir_a.path().join("identity.key")).unwrap();
+    let at = |name: &str| dir_a.path().join(name);
+    let mix_up = || fs::copy(dir_b.path().join("identity.key"), at("identity.key")).unwrap();
+    mix_up();
     let new = a.identity().unwrap();
     assert!(new.is_complete() && new.cert() != old.cert());
     assert_eq!(a.identity().unwrap().cert(), new.cert());
+
+    let sd = sd_card();
+    pair(&a, sd.path()).unwrap();
+    let list = fs::read(sd.path().join("nxbridge/paired.bin")).unwrap();
+    let key = fs::read(at("identity.key")).unwrap();
+    let missing = || fs::remove_file(at("identity.crt")).unwrap();
+    let damage: [&dyn Fn(); 2] = [&|| drop(mix_up()), &missing];
+    for damage in damage {
+        damage();
+        assert!(a.identity().is_err() && pair(&a, sd.path()).is_err() && unpair(&a, sd.path()).is_err());
+        assert_eq!(fs::read(sd.path().join("nxbridge/paired.bin")).unwrap(), list);
+        assert_eq!(a.consoles().unwrap().len(), 1);
+        fs::write(at("identity.key"), &key).unwrap();
+        fs::write(at("identity.crt"), new.cert()).unwrap();
+        assert_eq!(a.identity().unwrap().cert(), new.cert());
+    }
 }
 
 #[test]

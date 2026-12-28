@@ -19,6 +19,13 @@ typedef struct {
 static inline Result smInitialize(void) { return 0; }
 static inline void smExit(void) {}
 static inline Result socketInitialize(const SocketInitConfig *config) { (void)config; return 0; }
+static inline u64 armGetSystemTick(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
+}
+static inline u64 armTicksToNs(u64 ticks) { return ticks; }
 static inline void svcSleepThread(int64_t ns)
 {
     struct timespec t = {ns / 1000000000, ns % 1000000000};

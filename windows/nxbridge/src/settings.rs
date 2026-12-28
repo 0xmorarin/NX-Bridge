@@ -28,9 +28,9 @@ impl Settings {
 
     /// This computer's identity, created on first use.
     ///
-    /// A key that cannot be read is an error, as replacing it would silently end
-    /// all pairings. One without its certificate is replaced: it is from an
-    /// interrupted first use, and no console would accept it.
+    /// A damaged one is an error, as replacing it would silently end all
+    /// pairings. Only without any of those is it taken for the rest of an
+    /// interrupted first use, and replaced.
     pub fn identity(&self) -> io::Result<Identity> {
         let (cert_path, key_path) = (self.dir.join("identity.crt"), self.dir.join("identity.key"));
         if let (Some(cert), Some(key)) = (files::read(&cert_path)?, files::read(&key_path)?) {
@@ -38,6 +38,14 @@ impl Settings {
             if identity.is_complete() {
                 return Ok(identity);
             }
+        }
+        if !self.consoles()?.is_empty() {
+            let why = format!(
+                "this computer's key or certificate is damaged; restore the folder {} from a backup, \
+                 or delete it and pair this computer with its consoles again",
+                self.dir.display()
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
         let identity = Identity::generate()?;
         files::write(&key_path, &protect(identity.key())?)?;

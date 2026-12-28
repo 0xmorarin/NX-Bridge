@@ -2,7 +2,11 @@
 // strangers and paired computers at different addresses of this computer.
 #include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -27,10 +31,60 @@ u64 now_seconds(void)
 
 void on_tick(void) {}
 
-// Lets in whoever sends "K", then sends everything back.
+// Faults in the calls of the console, which runs in a thread of its own.
+static _Thread_local bool g_is_console;
+static atomic_int g_accept_error, g_poll_error, g_accept_failures, g_poll_failures;
+static atomic_bool g_endless;
+static atomic_int g_probing;
+
+int __real_accept(int fd, struct sockaddr *addr, socklen_t *len);
+int __wrap_accept(int fd, struct sockaddr *addr, socklen_t *len)
+{
+    if (g_is_console && g_accept_error != 0) {
+        g_accept_failures++;
+        errno = g_accept_error;
+        return -1;
+    }
+    return __real_accept(fd, addr, len);
+}
+
+int __real_poll(struct pollfd *p, nfds_t n, int timeout);
+int __wrap_poll(struct pollfd *p, nfds_t n, int timeout)
+{
+    // Only while there are other sockets than that of the connection.
+    if (g_is_console && g_poll_error != 0 && n > 1) {
+        g_poll_failures++;
+        errno = g_poll_error;
+        return -1;
+    }
+    return __real_poll(p, n, timeout);
+}
+
+ssize_t __real_send(int fd, const void *buf, size_t len, int flags);
+ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
+{
+    // A network so fast that the console never has to wait.
+    if (g_is_console && g_endless) {
+        usleep(100);
+        return (ssize_t)len;
+    }
+    return __real_send(fd, buf, len, flags);
+}
+
+int __real_setsockopt(int fd, int level, int name, const void *value, socklen_t len);
+int __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t len)
+{
+    if (g_is_console && level == SOL_SOCKET && name == SO_KEEPALIVE)
+        g_probing++;
+    return __real_setsockopt(fd, level, name, value, len);
+}
+
+// Lets in whoever sends "K", then sends everything back. "E" starts a transfer
+// that goes on while g_endless is set.
 static void *console(void *arg)
 {
     (void)arg;
+    g_is_console = true;
     for (;;) {
         NetConnection c;
         char b;
@@ -40,6 +94,8 @@ static void *console(void *arg)
         if (s.recv(s.ctx, &b, 1) == 1 && b == 'K') {
             net_trust(&c, 60);
             do {
+                while (b == 'E' && g_endless)
+                    assert(s.send(s.ctx, &b, 1) == 1);
                 if (s.send(s.ctx, &b, 1) != 1)
                     break;
             } while (s.recv(s.ctx, &b, 1) == 1);
@@ -88,20 +144,18 @@ static void test_gate(void)
 {
     NxbGate g = {0};
     // Nobody is known at first, not even address 0.
-    assert(!nxb_gate_replaces(&g, 0, false, 0, 0));
-    assert(!nxb_gate_replaces(&g, 1, false, 2, 2) && nxb_gate_replaces(&g, 1, false, 3, 2));
+    assert(!nxb_gate_replaces(&g, 0, 0, 0));
+    assert(!nxb_gate_replaces(&g, 1, 2, 2) && nxb_gate_replaces(&g, 1, 3, 2));
     nxb_gate_trust(&g, 1);
-    assert(nxb_gate_replaces(&g, 2, false, 0, 1));
-    assert(!nxb_gate_replaces(&g, 1, false, 100, 2));
-    assert(!nxb_gate_replaces(&g, 1, true, 100, 2));
-    assert(!nxb_gate_replaces(&g, 1, true, 2, 1) && nxb_gate_replaces(&g, 1, true, 3, 1));
+    assert(nxb_gate_replaces(&g, 2, 0, 1));
+    assert(!nxb_gate_replaces(&g, 1, 100, 2));
     // The oldest is forgotten, and one that comes back takes no more room.
     for (uint32_t a = 2; a <= NXB_GATE_KNOWN; a++)
         nxb_gate_trust(&g, a);
     nxb_gate_trust(&g, 1);
-    assert(nxb_gate_replaces(&g, 100, false, 0, 1));
+    assert(nxb_gate_replaces(&g, 100, 0, 1));
     nxb_gate_trust(&g, 50);
-    assert(!nxb_gate_replaces(&g, 100, false, 0, 1) && nxb_gate_replaces(&g, 100, false, 0, 50));
+    assert(!nxb_gate_replaces(&g, 100, 0, 1) && nxb_gate_replaces(&g, 100, 0, 50));
 }
 
 int main(void)
@@ -118,13 +172,27 @@ int main(void)
     assert(echo(pc, 'K'));
     close(stranger);
 
-    // Strangers cannot end its connection, however long it is silent.
-    for (int i = 0; i < 12; i++) {
-        stranger = open_from(i % 2 ? STRANGER : OTHER_PC, SOCK_STREAM);
-        usleep(400000);
-        close(stranger);
-    }
+    // The console notices by itself when a computer has gone.
+    assert(g_probing == 1);
+
+    // Nobody can end its connection, however long it is silent, and not from
+    // the same address either.
+    int waiting[3];
+    const char *from[3] = {STRANGER, OTHER_PC, PC};
+    for (int i = 0; i < 3; i++)
+        waiting[i] = open_from(from[i], SOCK_STREAM);
+    sleep(5);
     assert(echo(pc, 'a'));
+
+    // Neither can trouble with the other sockets.
+    g_accept_error = EMFILE;
+    g_poll_error = ENOBUFS;
+    sleep(2);
+    assert(echo(pc, 'a') && g_poll_failures > 0);
+    g_poll_error = 0;
+    sleep(2);
+    assert(echo(pc, 'a'));
+    g_accept_error = 0;
 
     // The console can be found meanwhile, but does not answer without limit.
     int finder = open_from(OTHER_PC, SOCK_DGRAM);
@@ -140,13 +208,36 @@ int main(void)
     assert(answers >= 1 && answers <= 20);
     assert(echo(pc, 'c'));
 
-    // The same computer can come back without having closed the old one.
-    sleep(4);
-    int again = open_from(PC, SOCK_STREAM);
-    assert(echo(again, 'K') && echo(again, 'd'));
-    assert(!echo(pc, 'e'));
+    // It is also found during a transfer that never waits for the network.
+    sleep(1);
+    limit = (struct timeval){.tv_sec = 1};
+    setsockopt(finder, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+    g_endless = true;
+    assert(send(pc, "E", 1, 0) == 1);
+    usleep(200000);
+    for (int i = 0; i < 5; i++)
+        assert(is_answered(finder));
+    g_endless = false;
+    char end;
+    assert(recv(pc, &end, 1, 0) == 1 && echo(pc, 'c'));
+
+    // Once it is gone, the next one from its address is served, also if
+    // strangers were there first.
     close(pc);
-    close(again);
+    assert(echo(waiting[2], 'K') && echo(waiting[2], 'd'));
+    for (int i = 0; i < 3; i++)
+        close(waiting[i]);
+
+    // A login survives trouble with accepting others.
+    pc = open_from(PC, SOCK_STREAM);
+    usleep(200000);
+    g_accept_error = EMFILE;
+    stranger = open_from(STRANGER, SOCK_STREAM);
+    usleep(200000);
+    assert(g_accept_failures > 0 && echo(pc, 'K'));
+    g_accept_error = 0;
+    close(pc);
+    close(stranger);
 
     // From now on it does not have to wait for strangers at all.
     for (int i = 0; i < 5; i++) {

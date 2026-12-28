@@ -19,6 +19,9 @@ pub enum PairError {
     TooManyComputers,
     /// The list of paired computers on the SD card is damaged.
     Damaged,
+    /// The console's key or certificate is damaged, and computers are paired
+    /// with it.
+    DamagedIdentity,
     Local(io::Error),
 }
 
@@ -30,8 +33,12 @@ impl fmt::Display for PairError {
                 write!(f, "the console is already paired with {MAX_COMPUTERS} computers")
             }
             Self::Damaged => f.write_str(
-                "the list of paired computers on the SD card is damaged; to start over, delete \
-                 nxbridge/paired.bin on it and pair all computers again",
+                "the list of paired computers on the SD card is damaged; restore the card's folder \
+                 nxbridge from a backup, or use \"nxbridge reset\" and pair all computers again",
+            ),
+            Self::DamagedIdentity => f.write_str(
+                "the console's key or certificate on the SD card is damaged; restore the card's folder \
+                 nxbridge from a backup, or use \"nxbridge reset\" and pair all computers again",
             ),
             Self::Local(e) => e.fmt(f),
         }
@@ -85,13 +92,35 @@ pub fn remove_others(settings: &Settings, sd: &Path) -> Result<usize, PairError>
     retain(sd, |f| f == own.0)
 }
 
+/// Ends all pairings of the console that `sd` is the SD card of, and deletes its
+/// key and certificate, damaged or not. The next pairing makes new ones.
+pub fn reset(settings: &Settings, sd: &Path) -> Result<(), PairError> {
+    if !sd.join("atmosphere").is_dir() {
+        return Err(PairError::NotAnSdCard);
+    }
+    let dir = sd.join("nxbridge");
+    if let Some(cert) = files::read(&dir.join("console.crt"))? {
+        settings.remove_console(Fingerprint::of(&cert))?;
+    }
+    // The list goes first: without it, the rest counts as an unfinished pairing.
+    for name in ["paired.bin", "console.key", "console.crt"] {
+        match fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Pairs this computer with the console that `sd` is the SD card of.
 ///
 /// The card has to be in this computer: whoever holds it can already read and
 /// change everything on it, so nothing else needs to be proved. Computers that
 /// are paired already stay so. The console notices when it is next started.
 ///
-/// If this is interrupted at any point, doing it again completes it.
+/// If this is interrupted at any point, doing it again completes it. It never
+/// ends the pairing of another computer: if that would be needed, it fails and
+/// changes nothing.
 pub fn pair(settings: &Settings, sd: &Path) -> Result<Fingerprint, PairError> {
     let dir = sd.join("nxbridge");
     let paired_path = dir.join("paired.bin");
@@ -108,7 +137,8 @@ pub fn pair(settings: &Settings, sd: &Path) -> Result<Fingerprint, PairError> {
     let old = old_cert.clone().zip(files::read(&key_path)?).map(|(cert, key)| Identity::from_der(cert, key));
     let console = match old {
         Some(identity) if identity.is_complete() => Fingerprint::of(identity.cert()),
-        // Nobody can have connected to a console with an incomplete one.
+        // The list is written last, so this is not from an interrupted pairing.
+        _ if !paired.is_empty() => return Err(PairError::DamagedIdentity),
         _ => {
             if let Some(cert) = old_cert {
                 settings.remove_console(Fingerprint::of(&cert))?;
