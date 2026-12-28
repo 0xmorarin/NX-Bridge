@@ -85,24 +85,68 @@ pub fn upload<S: Store>(
     send(remote, source, path, None, max_retries)
 }
 
-/// Like [`upload`], but takes the place of the file that exists at `path` and
-/// has the given [version](crate::Meta::version). The old file stays until the
-/// new one is complete, and moves to the console's trash then.
+/// What a file on the console contained at some time.
+///
+/// Its [version](crate::Meta::version) alone does not tell whether it is still
+/// the same: the console's file system stores times in steps of two seconds, and
+/// programs there can set them as they like.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    version: u64,
+    len: u64,
+    /// Checksums of blocks of `CHECK_LEN`.
+    blocks: Vec<Digest>,
+}
+
+impl Known {
+    /// Has the console read all of the file at `path`.
+    pub fn read<S: Store>(remote: &mut S, path: &str, max_retries: u32) -> Result<Self, RemoteError> {
+        let meta = retrying(remote, max_retries, |r| r.stat(path))?;
+        let mut blocks = Vec::new();
+        for (start, n) in blocks_of(meta.len) {
+            blocks.push(retrying(remote, max_retries, |r| r.digest(path, meta.version, start, n))?);
+        }
+        Ok(Self { version: meta.version, len: meta.len, blocks })
+    }
+
+    /// Fails with [`RemoteError::Changed`] if the file is not the same any more.
+    fn compare<S: Store>(&self, remote: &mut S, path: &str, max_retries: u32) -> Result<(), RemoteError> {
+        for ((start, n), known) in blocks_of(self.len).zip(&self.blocks) {
+            if retrying(remote, max_retries, |r| r.digest(path, self.version, start, n))? != *known {
+                return Err(RemoteError::Changed);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Start and length of each block of a file with `len` bytes.
+fn blocks_of(len: u64) -> impl Iterator<Item = (u64, u32)> {
+    let size = CHECK_LEN as u64;
+    (0..len.div_ceil(size)).map(move |i| (i * size, (len - i * size).min(size) as u32))
+}
+
+/// Like [`upload`], but takes the place of the file that exists at `path`, if it
+/// still contains what is `known` of it. The old file stays until the new one is
+/// complete, and moves to the console's trash then.
+///
+/// It is compared right before that. Should a program on the console change it
+/// in the moment between, what it wrote is in the trash.
 pub fn replace<S: Store>(
     remote: &mut S,
     source: &Path,
     path: &str,
-    version: u64,
+    known: &Known,
     max_retries: u32,
 ) -> Result<Report, UploadError> {
-    send(remote, source, path, Some(version), max_retries)
+    send(remote, source, path, Some(known), max_retries)
 }
 
 fn send<S: Store>(
     remote: &mut S,
     source: &Path,
     path: &str,
-    old_version: Option<u64>,
+    old: Option<&Known>,
     max_retries: u32,
 ) -> Result<Report, UploadError> {
     let mut file = open(source)?;
@@ -110,14 +154,17 @@ fn send<S: Store>(
     let modified = before.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
     let modified = modified.map_or(0, |d| d.as_secs());
 
-    let id = retrying(remote, max_retries, |r| match old_version {
+    let id = retrying(remote, max_retries, |r| match old {
         None => r.begin(path, before.len(), modified),
-        Some(version) => r.begin_replacing(path, version, before.len(), modified),
+        Some(known) => r.begin_replacing(path, known.version, before.len(), modified),
     })?;
     let result = transfer(remote, &mut file, id, path, before.len(), max_retries).and_then(|report| {
         let after = file.metadata()?;
         if (after.len(), after.modified().ok()) != (before.len(), before.modified().ok()) {
             return Err(UploadError::SourceChanged);
+        }
+        if let Some(known) = old {
+            known.compare(remote, path, max_retries)?;
         }
         commit(remote, id, path, &report, max_retries)?;
         Ok(report)
@@ -167,9 +214,7 @@ fn transfer<S: Store>(
         }
     }
 
-    for (i, expected) in blocks.iter().enumerate() {
-        let start = i as u64 * CHECK_LEN as u64;
-        let n = (len - start).min(CHECK_LEN as u64) as u32;
+    for ((start, n), expected) in blocks_of(len).zip(&blocks) {
         if retrying(remote, max_retries, |r| r.check(id, start, n))? != *expected {
             return Err(UploadError::Corrupt);
         }

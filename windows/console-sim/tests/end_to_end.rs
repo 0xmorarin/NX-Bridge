@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use console_sim::Console;
 use nxbridge_core::{
-    Client, Connect, DownloadError, Options, Remote, RemoteError, Store, TrashItem, UploadError, download,
-    list, replace, upload,
+    Client, Connect, DownloadError, Known, Options, Remote, RemoteError, Store, TrashItem, UploadError,
+    download, list, replace, upload,
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -368,8 +368,8 @@ fn the_trash_can_be_listed_restored_and_emptied() {
     fs::write(at("d/e/f"), b"inside").unwrap();
     fs::write(at("f"), b"old").unwrap();
     c.trash("/d").unwrap();
-    let version = c.stat("/f").unwrap().version;
-    replace(&mut c, &b.source(b"new"), "/f", version, 0).unwrap();
+    let known = Known::read(&mut c, "/f", 0).unwrap();
+    replace(&mut c, &b.source(b"new"), "/f", &known, 0).unwrap();
 
     let items = trash_items(&mut c);
     assert_eq!(items.len(), 2);
@@ -630,14 +630,14 @@ fn a_replaced_file_moves_to_the_trash() {
     let mut c = b.client();
     let file = b.sd.path().join("f");
     fs::write(&file, b"old").unwrap();
-    let version = c.stat("/f").unwrap().version;
-    replace(&mut c, &b.source(b"newer"), "/f", version, 2).unwrap();
+    let known = Known::read(&mut c, "/f", 2).unwrap();
+    replace(&mut c, &b.source(b"newer"), "/f", &known, 2).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"newer");
     assert_eq!(trash_of(b.sd.path()), [('R', "/f".into(), Some(b"old".into()))]);
 
     // Neither a file nobody has seen nor a folder is replaced.
     let source = b.source(b"x");
-    let result = replace(&mut c, &source, "/f", version, 2);
+    let result = replace(&mut c, &source, "/f", &known, 2);
     assert!(matches!(result, Err(UploadError::Remote(RemoteError::Changed))));
     let version = c.stat("/f").unwrap().version;
     let id = c.begin_replacing("/f", version, 0, 0).unwrap();
@@ -652,19 +652,58 @@ fn a_replaced_file_moves_to_the_trash() {
 }
 
 #[test]
+fn a_change_that_leaves_length_and_time_alone_is_noticed() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let file = b.sd.path().join("f");
+    // The last byte of the second block.
+    let mut content = vec![1u8; 2 * 1024 * 1024 + 5];
+    fs::write(&file, &content).unwrap();
+    let time = fs::metadata(&file).unwrap().modified().unwrap();
+    let known = Known::read(&mut c, "/f", 0).unwrap();
+    let version = c.stat("/f").unwrap().version;
+    let set_time = || fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+
+    for at in [0, 2 * 1024 * 1024 - 1, content.len() - 1] {
+        content[at] ^= 1;
+        fs::write(&file, &content).unwrap();
+        set_time();
+        assert_eq!(c.stat("/f").unwrap().version, version);
+        let result = replace(&mut c, &b.source(b"new"), "/f", &known, 2);
+        assert!(matches!(result, Err(UploadError::Remote(RemoteError::Changed))));
+        assert!(fs::read(&file).unwrap() == content && trash_of(b.sd.path()).is_empty());
+        content[at] ^= 1;
+    }
+    fs::write(&file, &content).unwrap();
+    set_time();
+    replace(&mut c, &b.source(b"new"), "/f", &known, 0).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"new");
+
+    // The console does not vouch for what is not there, or is not shown.
+    let version = c.stat("/f").unwrap().version;
+    assert_eq!(c.digest("/f", version, 1, 2), Ok(Sha256::digest(b"ew").into()));
+    assert_eq!(c.digest("/f", version, 1, 3), Err(RemoteError::Changed));
+    assert_eq!(c.digest("/f", version + 1, 1, 2), Err(RemoteError::Changed));
+    assert!(c.digest("/f", version, 0, 1024 * 1024 + 1).is_err());
+    fs::write(b.sd.path().join("nxbridge/console.key"), b"key").unwrap();
+    assert_eq!(c.digest("/nxbridge/console.key", 0, 0, 3), Err(RemoteError::NotFound));
+}
+
+#[test]
 fn a_replacement_survives_a_cut_at_every_byte() {
     let b = Bench::new();
     let source = b.source(b"new");
-    for cut in 38..500 {
+    for cut in 38..800 {
         let name = format!("{cut}.bin");
-        // Of the same length, so that only the version tells them apart.
+        // Of the same length, so that only the content tells them apart.
         fs::write(b.sd.path().join(&name), b"old").unwrap();
-        let version = b.client().stat(&format!("/{name}")).unwrap().version;
-        replace(&mut b.cut_after(vec![cut, usize::MAX]), &source, &format!("/{name}"), version, 3)
-            .unwrap_or_else(|e| panic!("cut after {cut} bytes: {e}"));
+        let path = format!("/{name}");
+        let mut c = b.cut_after(vec![cut, usize::MAX]);
+        let known = Known::read(&mut c, &path, 3).unwrap();
+        replace(&mut c, &source, &path, &known, 3).unwrap_or_else(|e| panic!("cut after {cut} bytes: {e}"));
         assert_eq!(fs::read(b.sd.path().join(name)).unwrap(), b"new");
     }
-    assert_eq!(trash_of(b.sd.path()).len(), 500 - 38);
+    assert_eq!(trash_of(b.sd.path()).len(), 800 - 38);
 }
 
 /// Loses the first connection after some bytes, and finds the console restarted
@@ -698,7 +737,7 @@ fn a_file_counts_as_stored_only_if_its_content_is_right() {
         let (mut confirmed, mut refused) = (0, 0);
         let b = Bench::new();
         let source = b.source(b"new");
-        for cut in 38..500 {
+        for cut in 38..800 {
             let file = b.sd.path().join(format!("{cut}.bin"));
             let path = format!("/{cut}.bin");
             let first = Cutting { addr: b.console.addr, budgets: vec![cut], next: 0 };
@@ -706,10 +745,10 @@ fn a_file_counts_as_stored_only_if_its_content_is_right() {
             let result = if replacing {
                 // Neither length nor version tells this one from the new one.
                 fs::write(&file, b"old").unwrap();
-                let version = b.client().stat(&path).unwrap().version;
+                let known = Known::read(&mut b.client(), &path, 0).unwrap();
                 let mut c = Client::new(connector);
                 c.reconnect().unwrap();
-                replace(&mut c, &source, &path, version, 3)
+                replace(&mut c, &source, &path, &known, 3)
             } else {
                 let mut c = Client::new(connector);
                 c.reconnect().unwrap();
@@ -743,9 +782,9 @@ fn losing_power_never_loses_a_file() {
             fs::create_dir(at("deleted")).unwrap();
             fs::write(at("deleted/f"), b"inside").unwrap();
             let mut c = b.client();
-            let version = c.stat("/replaced").unwrap().version;
+            let known = Known::read(&mut c, "/replaced", 0).unwrap();
             b.console.knobs.changes.store(changes, Ordering::SeqCst);
-            let replaced = replace(&mut c, &b.source(b"new"), "/replaced", version, 0).is_ok();
+            let replaced = replace(&mut c, &b.source(b"new"), "/replaced", &known, 0).is_ok();
             let deleted = c.trash("/deleted").is_ok();
 
             gaps += u32::from(!at("replaced").exists());
@@ -776,8 +815,8 @@ fn losing_power_never_loses_a_file() {
             assert!(!at("nxbridge/replacing").exists() && !at("nxbridge/incoming.tmp").exists(), "{why}");
 
             // Everything still works.
-            let version = c.stat("/replaced").unwrap().version;
-            replace(&mut c, &b.source(b"third"), "/replaced", version, 0)
+            let known = Known::read(&mut c, "/replaced", 0).unwrap();
+            replace(&mut c, &b.source(b"third"), "/replaced", &known, 0)
                 .unwrap_or_else(|e| panic!("{why}: {e}"));
             outcomes.insert((now, replaced, deleted));
         }

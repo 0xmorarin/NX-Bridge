@@ -135,6 +135,9 @@ pub trait Store: Remote {
     fn append(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), RemoteError>;
     /// SHA-256 of a range, read back from the storage.
     fn check(&mut self, id: u64, offset: u64, len: u32) -> Result<Digest, RemoteError>;
+    /// SHA-256 of a range of the file at `path`, which must have the given
+    /// [version](Meta::version) and contain all of the range.
+    fn digest(&mut self, path: &str, version: u64, offset: u64, len: u32) -> Result<Digest, RemoteError>;
     /// Makes the complete file appear at its path, unless another exists there.
     fn commit(&mut self, id: u64) -> Result<(), RemoteError>;
     /// Forgets the file and what was stored of it.

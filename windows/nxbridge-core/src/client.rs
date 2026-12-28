@@ -309,6 +309,13 @@ impl<C: Connect> Store for Client<C> {
         Ok(body.try_into().unwrap())
     }
 
+    fn digest(&mut self, path: &str, version: u64, offset: u64, len: u32) -> Result<Digest, RemoteError> {
+        let payload =
+            [&version.to_le_bytes()[..], &offset.to_le_bytes(), &len.to_le_bytes(), path.as_bytes()].concat();
+        let body = self.request(Kind::Digest, payload, DIGEST_LEN..=DIGEST_LEN)?;
+        Ok(body.try_into().unwrap())
+    }
+
     fn commit(&mut self, id: u64) -> Result<(), RemoteError> {
         self.request(Kind::Commit, id.to_le_bytes().into(), 0..=0).map(drop)
     }

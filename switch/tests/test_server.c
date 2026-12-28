@@ -336,7 +336,7 @@ static void put_path(Peer *p)
 
 static void make_request(Peer *p)
 {
-    unsigned kind = p->greeted ? 2 + rnd(18) : 1;
+    unsigned kind = p->greeted ? 2 + rnd(19) : 1;
     p->len = NXB_HEADER_LEN;
     p->pos = 0;
     uint64_t id = rnd(20) == 0 ? rnd(5) : p->id;
@@ -351,6 +351,12 @@ static void make_request(Peer *p)
     case 4:
         put(p, rnd(5) == 0 ? 8 : 7, 8);
         put(p, rnd(1000), 8);
+        put(p, rnd(10) == 0 ? 0xFFFFFFFF : rnd(100000), 4);
+        put_path(p);
+        break;
+    case 20:
+        put(p, rnd(5) == 0 ? 8 : 7, 8);
+        put(p, rnd(10) == 0 ? UINT64_MAX - rnd(100) : rnd(1000), 8);
         put(p, rnd(10) == 0 ? 0xFFFFFFFF : rnd(100000), 4);
         put_path(p);
         break;

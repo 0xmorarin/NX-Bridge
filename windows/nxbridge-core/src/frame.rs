@@ -42,10 +42,11 @@ pub enum Kind {
     TrashList = 17,
     Restore = 18,
     Purge = 19,
+    Digest = 20,
 }
 
 impl Kind {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Hello,
         Self::Ping,
         Self::Stat,
@@ -65,6 +66,7 @@ impl Kind {
         Self::TrashList,
         Self::Restore,
         Self::Purge,
+        Self::Digest,
     ];
 
     fn from_byte(b: u8) -> Option<Self> {

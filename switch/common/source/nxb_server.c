@@ -22,7 +22,8 @@ enum {
     Kind_TrashList = 17,
     Kind_Restore = 18,
     Kind_Purge = 19,
-    Kind_Last = Kind_Purge,
+    Kind_Digest = 20,
+    Kind_Last = Kind_Digest,
 };
 
 typedef enum {
@@ -188,6 +189,44 @@ static bool handle_read(NxbServer *s)
         return fail(s, Status_Changed, "");
     hash(s, data, got, body(s));
     return ok(s, NXB_DIGEST_LEN + got);
+}
+
+// Like handle_read, but answers with nothing but the checksum of the range, all
+// of which must exist.
+static bool handle_digest(NxbServer *s)
+{
+    const NxbPlatform *p = s->platform;
+    uint64_t version = get_le(payload(s), 8);
+    uint64_t offset = get_le(payload(s) + 8, 8);
+    uint64_t len = get_le(payload(s) + 16, 4);
+    NxbFileInfo info = {0};
+
+    if (!take_visible_path(s, 20))
+        return false;
+    if (len > NXB_MAX_CHECK)
+        return fail(s, Status_Refused, "too much at once");
+    NxbFsResult r = NxbFs_Ok;
+    bool complete = true;
+    p->hash_begin(p->ctx);
+    while (r == NxbFs_Ok && complete && len > 0) {
+        size_t n = len < NXB_MAX_DATA ? (size_t)len : NXB_MAX_DATA;
+        size_t got = 0;
+        r = p->read(p->ctx, s->path, offset, body(s), n, &got);
+        complete = got == n;
+        if (r == NxbFs_Ok && complete)
+            p->hash_update(p->ctx, body(s), n);
+        offset += n;
+        len -= n;
+    }
+    p->hash_end(p->ctx, body(s));
+    // Asking afterwards shows that the content is not newer than expected.
+    if (r == NxbFs_Ok)
+        r = p->stat(p->ctx, s->path, &info);
+    if (r != NxbFs_Ok)
+        return fail_fs(s, r);
+    if (!complete || info.version != version)
+        return fail(s, Status_Changed, "");
+    return ok(s, NXB_DIGEST_LEN);
 }
 
 static void dir_end(NxbServer *s)
@@ -902,6 +941,7 @@ static const struct {
     [Kind_TrashList] = {handle_trash_list, 4, 4},
     [Kind_Restore] = {handle_restore, 8, NXB_MAX_PAYLOAD},
     [Kind_Purge] = {handle_purge, 8, 8},
+    [Kind_Digest] = {handle_digest, 20, NXB_MAX_PAYLOAD},
 };
 
 // Receives a request. Returns its kind, or 0 if the connection must end.
