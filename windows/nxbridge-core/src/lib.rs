@@ -3,8 +3,12 @@
 mod client;
 mod download;
 pub mod frame;
+mod list;
 mod remote;
+mod upload;
 
 pub use client::{Client, Connect};
 pub use download::{DownloadError, Options, Report, download};
-pub use remote::{Digest, Meta, Remote, RemoteError};
+pub use list::{MAX_ENTRIES, list};
+pub use remote::{Digest, Entry, Meta, Page, Remote, RemoteError, Store, Volume};
+pub use upload::{UploadError, upload};

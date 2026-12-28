@@ -1,16 +1,25 @@
 use std::io::{self, Read, Write};
 
-use crate::frame::{Frame, Kind, MAGIC, MAX_READ, VERSION, read_frame, write_frame};
-use crate::{Digest, Meta, Remote, RemoteError};
+use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame};
+use sha2::{Digest as _, Sha256};
+
+use crate::{Digest, Entry, Meta, Page, Remote, RemoteError, Store, Volume};
 
 const STATUS_OK: u16 = 0;
 const STATUS_NOT_FOUND: u16 = 1;
+const STATUS_CHANGED: u16 = 2;
+const STATUS_ALREADY_EXISTS: u16 = 3;
+const STATUS_NO_SPACE: u16 = 4;
+const STATUS_CORRUPT: u16 = 5;
 const MAX_MESSAGE: usize = 256;
+const DIGEST_LEN: usize = size_of::<Digest>();
+/// Longest name in UTF-16 units on FAT32 and exFAT.
+const MAX_NAME_UTF16: usize = 255;
 
 /// Opens authenticated connections to one console.
 ///
 /// Streams must have read and write timeouts, so that a console that goes
-/// silent is noticed.
+/// silent is noticed. A busy console can take more than ten seconds to answer.
 pub trait Connect {
     type Stream: Read + Write;
     fn connect(&mut self) -> io::Result<Self::Stream>;
@@ -33,6 +42,47 @@ fn from_io(e: io::Error) -> RemoteError {
         io::ErrorKind::InvalidData => protocol_error(&e.to_string()),
         _ => RemoteError::Disconnected,
     }
+}
+
+/// Splits `n` bytes off the front of `body`.
+fn take<'a>(body: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (head, tail) = body.split_at_checked(n)?;
+    *body = tail;
+    Some(head)
+}
+
+fn take_u64(body: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(take(body, 8)?.try_into().unwrap()))
+}
+
+/// A name must stay inside its folder whatever it is joined to.
+fn is_safe_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', ':', '\0'])
+        && name.encode_utf16().count() <= MAX_NAME_UTF16
+}
+
+fn take_meta(body: &mut &[u8]) -> Option<Meta> {
+    Some(Meta { len: take_u64(body)?, version: take_u64(body)?, modified: take_u64(body)? })
+}
+
+/// Decodes one entry: flags (bit 0 set for a folder), length, version, time of
+/// modification, name length as `u16`, name in UTF-8.
+fn take_entry(body: &mut &[u8]) -> Option<Entry> {
+    let flags = take(body, 1)?[0];
+    let meta = take_meta(body)?;
+    let name_len = u16::from_le_bytes(take(body, 2)?.try_into().unwrap());
+    let name = std::str::from_utf8(take(body, name_len.into())?).ok()?;
+    (flags <= 1 && is_safe_name(name)).then(|| Entry { name: name.into(), is_dir: flags == 1, meta })
+}
+
+fn decode_page(mut body: &[u8]) -> Option<Page> {
+    let total = u32::from_le_bytes(take(&mut body, 4)?.try_into().unwrap());
+    let mut entries = Vec::new();
+    while !body.is_empty() {
+        entries.push(take_entry(&mut body)?);
+    }
+    Some(Page { total, entries })
 }
 
 impl<C: Connect> Client<C> {
@@ -73,8 +123,13 @@ impl<C: Connect> Client<C> {
             return Ok(body);
         }
         self.stream = Some(stream);
-        if status == STATUS_NOT_FOUND {
-            return Err(RemoteError::NotFound);
+        match status {
+            STATUS_NOT_FOUND => return Err(RemoteError::NotFound),
+            STATUS_CHANGED => return Err(RemoteError::Changed),
+            STATUS_ALREADY_EXISTS => return Err(RemoteError::AlreadyExists),
+            STATUS_NO_SPACE => return Err(RemoteError::NoSpace),
+            STATUS_CORRUPT => return Err(RemoteError::Corrupt),
+            _ => {}
         }
         let text = String::from_utf8_lossy(&body[..body.len().min(MAX_MESSAGE)]);
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -95,31 +150,83 @@ impl<C: Connect> Client<C> {
 
 impl<C: Connect> Remote for Client<C> {
     fn stat(&mut self, path: &str) -> Result<Meta, RemoteError> {
-        let body = self.request(Kind::Stat, path.into(), 16..=16)?;
-        Ok(Meta {
-            len: u64::from_le_bytes(body[..8].try_into().unwrap()),
-            version: u64::from_le_bytes(body[8..].try_into().unwrap()),
-        })
+        let body = self.request(Kind::Stat, path.into(), 24..=24)?;
+        Ok(take_meta(&mut &body[..]).unwrap())
     }
 
-    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError> {
+    fn volume(&mut self) -> Result<Volume, RemoteError> {
+        let body = self.request(Kind::Volume, Vec::new(), 16..=16)?;
+        let mut body = &body[..];
+        Ok(Volume { total: take_u64(&mut body).unwrap(), free: take_u64(&mut body).unwrap() })
+    }
+
+    fn read_at(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
         let want = buf.len().min(MAX_READ);
-        let mut payload = offset.to_le_bytes().to_vec();
+        let mut payload = version.to_le_bytes().to_vec();
+        payload.extend_from_slice(&offset.to_le_bytes());
         payload.extend_from_slice(&(want as u32).to_le_bytes());
         payload.extend_from_slice(path.as_bytes());
-        let body = self.request(Kind::Read, payload, 0..=want)?;
-        buf[..body.len()].copy_from_slice(&body);
-        Ok(body.len())
+        let body = self.request(Kind::Read, payload, DIGEST_LEN..=DIGEST_LEN + want)?;
+        let (digest, data) = body.split_at(DIGEST_LEN);
+        if Sha256::digest(data)[..] != *digest {
+            return Err(RemoteError::Corrupt);
+        }
+        buf[..data.len()].copy_from_slice(data);
+        Ok(data.len())
     }
 
-    fn sha256(&mut self, path: &str) -> Result<Digest, RemoteError> {
-        let body = self.request(Kind::Sha256, path.into(), 32..=32)?;
-        Ok(body.try_into().unwrap())
+    fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError> {
+        let payload = [&first.to_le_bytes(), path.as_bytes()].concat();
+        let body = self.request(Kind::List, payload, 4..=MAX_PAYLOAD)?;
+        decode_page(&body).ok_or_else(|| {
+            self.stream = None;
+            protocol_error("bad folder listing")
+        })
     }
 
     fn reconnect(&mut self) -> Result<(), RemoteError> {
         self.stream = None;
         self.stream = Some(self.connector.connect().map_err(from_io)?);
         self.hello()
+    }
+}
+
+impl<C: Connect> Store for Client<C> {
+    fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError> {
+        let payload = [&len.to_le_bytes(), &modified.to_le_bytes(), path.as_bytes()].concat();
+        let body = self.request(Kind::Begin, payload, 8..=8)?;
+        Ok(u64::from_le_bytes(body.try_into().unwrap()))
+    }
+
+    fn stored(&mut self, id: u64) -> Result<u64, RemoteError> {
+        let body = self.request(Kind::Stored, id.to_le_bytes().into(), 8..=8)?;
+        Ok(u64::from_le_bytes(body.try_into().unwrap()))
+    }
+
+    fn append(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), RemoteError> {
+        assert!(data.len() <= MAX_READ, "too much data for one request");
+        let digest = Sha256::digest(data);
+        let payload = [&id.to_le_bytes(), &offset.to_le_bytes(), &digest[..], data].concat();
+        self.request(Kind::Append, payload, 0..=0).map(drop)
+    }
+
+    fn check(&mut self, id: u64, offset: u64, len: u32) -> Result<Digest, RemoteError> {
+        let payload = [&id.to_le_bytes()[..], &offset.to_le_bytes(), &len.to_le_bytes()].concat();
+        let body = self.request(Kind::Check, payload, DIGEST_LEN..=DIGEST_LEN)?;
+        Ok(body.try_into().unwrap())
+    }
+
+    fn commit(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.request(Kind::Commit, id.to_le_bytes().into(), 0..=0).map(drop)
+    }
+
+    fn abort(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.request(Kind::Abort, id.to_le_bytes().into(), 0..=0).map(drop)
     }
 }
