@@ -88,8 +88,25 @@ int main(void)
     CHECK(!nxb_path_is_system("/Nintendo2", 10));
     CHECK(nxb_path_is_startup("/Atmosphere", 11));
     CHECK(nxb_path_is_startup("/ATMOSP~1", 9));
-    CHECK(nxb_path_is_startup("/bootloader", 11));
-    CHECK(!nxb_path_is_startup("/atmosphere/contents", 20));
+    static const char *const needed[] = {
+        "/atmosphere/package3", "/Atmosphere/PACKAGE3", "/atmosphere/stratosphere.romfs", "/ATMOSP~1/STRATO~1.ROM",
+        "/atmosphere/reboot_payload.bin", "/atmosphere/REBOOT~1.BIN", "/bootloader", "/bootloader/hekate_ipl.ini",
+        "/BOOTLO~1/sys", "/payload.bin", "/boot.dat", "/boot.ini", "/exosphere.ini", "/EXOSPH~1.INI",
+        "/atmosphere/contents/42004E5842524700", "/atmosphere/contents/42004e5842524700/exefs.nsp",
+        "/atmosph\xC3\xA9re/package3", "/atmosphere/p\xC4\x81" "ckage3", "/\xEF\xBD\x82oot.dat",
+    };
+    for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); i++)
+        CHECK(nxb_path_is_system(needed[i], strlen(needed[i])));
+    static const char *const free_to_change[] = {
+        "/atmosphere", "/atmosphere/package3.bak", "/atmosphere/contents", "/atmosphere/contents/0100000000001000",
+        "/atmosphere/config/system_settings.ini", "/atmosphere/hosts/default.txt", "/a/package3", "/package3",
+        "/boot", "/switch/boot.dat", "/contents/42004e5842524700",
+    };
+    for (size_t i = 0; i < sizeof(free_to_change) / sizeof(free_to_change[0]); i++)
+        CHECK(!nxb_path_is_system(free_to_change[i], strlen(free_to_change[i])));
+    CHECK(nxb_path_is_startup("/atmosphere/Contents", 20));
+    CHECK(!nxb_path_is_startup("/atmosphere/contents/0100000000001000", 37));
+    CHECK(!nxb_path_is_startup("/atmosphere/hosts", 17));
     CHECK(!nxb_path_is_startup("/", 1));
     CHECK(internal(NXB_INTERNAL_DIR));
     CHECK(internal("/NXBridge/trash/x"));

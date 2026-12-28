@@ -148,18 +148,56 @@ bool nxb_path_is_internal(const char *path, size_t len)
     return starts_with(path, len, NXB_INTERNAL_NAME);
 }
 
+// Whether path is one of names, or in it. Names have no / in front.
+static bool is_in(const char *path, size_t len, const char *const *names, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        const char *at = path, *end = path + len, *name = names[i];
+        while (at != NULL && at < end) {
+            char part[32];
+            size_t n = strcspn(name, "/");
+            memcpy(part, name, n);
+            part[n] = '\0';
+            if (!starts_with(at, (size_t)(end - at), part))
+                break;
+            if (name[n] == '\0')
+                return true;
+            name += n + 1;
+            at = memchr(at + 1, '/', (size_t)(end - at) - 1);
+        }
+    }
+    return false;
+}
+
 bool nxb_path_is_system(const char *path, size_t len)
 {
-    if (starts_with(path, len, "nintendo") || starts_with(path, len, "emummc"))
-        return true;
-    const char *next = memchr(path + 1, '/', len - 1);
-    return next != NULL && starts_with(path, len, "config") &&
-           starts_with(next, len - (size_t)(next - path), "nx-bridge");
+    // Names must be shorter than 32 bytes.
+    static const char *const names[] = {
+        "nintendo",
+        "emummc",
+        // What the console starts from. If power was lost while one of these is
+        // replaced, NX Bridge would not start either, and could not undo it.
+        "atmosphere/package3",
+        "atmosphere/stratosphere.romfs",
+        "atmosphere/reboot_payload.bin",
+        "bootloader",
+        "payload.bin",
+        "boot.dat",
+        "boot.ini",
+        "exosphere.ini",
+        // NX Bridge itself.
+        "atmosphere/contents/42004e5842524700",
+        "config/nx-bridge",
+    };
+    return is_in(path, len, names, sizeof(names) / sizeof(names[0]));
 }
 
 bool nxb_path_is_startup(const char *path, size_t len)
 {
-    return memchr(path + 1, '/', len - 1) == NULL &&
-           (starts_with(path, len, "atmosphere") || starts_with(path, len, "bootloader") ||
-            starts_with(path, len, "config"));
+    static const char *const names[] = {"atmosphere", "atmosphere/contents", "config"};
+    size_t depth = 0;
+    for (size_t i = 0; i < len; i++)
+        depth += path[i] == '/';
+    return (depth == 1 && (is_in(path, len, &names[0], 1) || is_in(path, len, &names[2], 1))) ||
+           (depth == 2 && is_in(path, len, &names[1], 1));
 }

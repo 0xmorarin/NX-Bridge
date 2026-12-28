@@ -306,7 +306,8 @@ static bool handle_volume(NxbServer *s)
     return ok(s, 16);
 }
 
-_Static_assert(sizeof(((NxbServer *)0)->record) == 1 + sizeof(((NxbServer *)0)->path), "a reason and a path");
+#define RECORD_PATH (NXB_DIGEST_LEN + 8 + 1)
+_Static_assert(sizeof(((NxbServer *)0)->record) == RECORD_PATH + sizeof(((NxbServer *)0)->path), "room for a path");
 
 // The path of something in the trash.
 typedef struct {
@@ -322,7 +323,7 @@ static TrashPath trash_path(uint64_t id, const char *name)
     n++;
     for (int shift = 60; shift >= 0; shift -= 4)
         p.text[n++] = "0123456789abcdef"[(id >> shift) & 15];
-    // name is "", "/item" or "/info".
+    // name is "", "/item", "/info" or "/gone".
     memcpy(p.text + n, name, strlen(name) + 1);
     return p;
 }
@@ -340,6 +341,37 @@ static void trash_forget(NxbServer *s, uint64_t id)
     const NxbPlatform *p = s->platform;
     p->remove(p->ctx, trash_path(id, "/info").text);
     p->remove(p->ctx, trash_path(id, "").text);
+}
+
+// Reads what trash_prepare stored about an entry. On success, reason is 'D' or
+// 'R' and the path is at s->record + RECORD_PATH. If the record is damaged, or
+// is that of another entry, reason is 0 and the path empty.
+static NxbFsResult trash_load(NxbServer *s, uint64_t id, char *reason, size_t *path_len)
+{
+    const NxbPlatform *p = s->platform;
+    uint8_t digest[NXB_DIGEST_LEN];
+    size_t got = 0;
+
+    *reason = 0;
+    *path_len = 0;
+    s->record[RECORD_PATH] = '\0';
+    NxbFsResult r = p->read(p->ctx, trash_path(id, "/info").text, 0, s->record, sizeof(s->record) - 1, &got);
+    if (r != NxbFs_Ok)
+        return r == NxbFs_NotFound ? NxbFs_Ok : r;
+    s->record[got] = '\0';
+    if (got <= RECORD_PATH)
+        return NxbFs_Ok;
+    hash(s, s->record + NXB_DIGEST_LEN, got - NXB_DIGEST_LEN, digest);
+    char why = (char)s->record[RECORD_PATH - 1];
+    if (memcmp(digest, s->record, NXB_DIGEST_LEN) != 0 || get_le(s->record + NXB_DIGEST_LEN, 8) != id ||
+        (why != 'D' && why != 'R') ||
+        nxb_path_check((const char *)s->record + RECORD_PATH, got - RECORD_PATH) != NxbPath_Ok) {
+        s->record[RECORD_PATH] = '\0';
+        return NxbFs_Ok;
+    }
+    *reason = why;
+    *path_len = got - RECORD_PATH;
+    return NxbFs_Ok;
 }
 
 // Creates an entry for what is at path, without moving it yet. If power is lost
@@ -362,21 +394,25 @@ static NxbFsResult trash_prepare(NxbServer *s, const char *path, char reason, ui
         if (r != NxbFs_AlreadyExists || tries == 8)
             return r == NxbFs_AlreadyExists ? NxbFs_Failed : r;
     }
-    s->record[0] = reason;
-    memcpy(s->record + 1, path, n);
-    r = p->save(p->ctx, trash_path(*id, "/info").text, s->record, n + 1);
+    put_le(s->record + NXB_DIGEST_LEN, *id, 8);
+    s->record[RECORD_PATH - 1] = (uint8_t)reason;
+    memcpy(s->record + RECORD_PATH, path, n);
+    hash(s, s->record + NXB_DIGEST_LEN, RECORD_PATH - NXB_DIGEST_LEN + n, s->record);
+    r = p->save(p->ctx, trash_path(*id, "/info").text, s->record, RECORD_PATH + n);
     if (r != NxbFs_Ok)
         trash_forget(s, *id);
     return r;
 }
 
 // Finishes or undoes a replacement that was interrupted: if there is no file at
-// the path, the old version goes back there. Does nothing without one.
+// the path, the old version goes back there. If any of the records cannot be
+// trusted, the old version stays in the trash, from where it can be restored to
+// a path of the user's choice. Does nothing without a replacement.
 static void recover(NxbServer *s)
 {
     const NxbPlatform *p = s->platform;
-    NxbFileInfo info = {0};
-    uint8_t raw[8];
+    uint8_t raw[NXB_DIGEST_LEN + 8];
+    uint8_t digest[NXB_DIGEST_LEN];
     size_t got = 0;
 
     if (!s->replacing)
@@ -389,30 +425,28 @@ static void recover(NxbServer *s)
     // Tried again later, as the old version must not be forgotten.
     if (r != NxbFs_Ok)
         return;
-    // Shorter if power was lost while it was written, so nothing was moved yet.
-    if (got == sizeof(raw)) {
-        uint64_t id = get_le(raw, 8);
+    hash(s, raw + NXB_DIGEST_LEN, 8, digest);
+    // Not so if power was lost while it was written. Then nothing was moved yet.
+    if (got == sizeof(raw) && memcmp(digest, raw, NXB_DIGEST_LEN) == 0) {
+        uint64_t id = get_le(raw + NXB_DIGEST_LEN, 8);
         TrashPath item = trash_path(id, "/item");
+        NxbFileInfo info = {0};
+        const char *path = (const char *)s->record + RECORD_PATH;
+        size_t len;
+        char reason;
+
         r = p->stat(p->ctx, item.text, &info);
         if (r == NxbFs_NotFound) {
             trash_forget(s, id);
-        } else if (r != NxbFs_Ok) {
+        } else if (r != NxbFs_Ok || trash_load(s, id, &reason, &len) != NxbFs_Ok) {
             return;
-        } else {
-            r = p->read(p->ctx, trash_path(id, "/info").text, 0, s->record, sizeof(s->record) - 1, &got);
-            if (r != NxbFs_Ok)
+        } else if (reason == 'R' && !info.is_dir && !nxb_path_is_root(path, len) && !is_internal(path) &&
+                   !nxb_path_is_system(path, len)) {
+            r = p->rename(p->ctx, item.text, path);
+            if (r == NxbFs_Ok)
+                trash_forget(s, id);
+            else if (r != NxbFs_AlreadyExists)
                 return;
-            // Anything else stays in the trash.
-            if (got > 1 && nxb_path_check(s->record + 1, got - 1) == NxbPath_Ok) {
-                s->record[got] = '\0';
-                if (!is_internal(s->record + 1)) {
-                    r = p->rename(p->ctx, item.text, s->record + 1);
-                    if (r == NxbFs_Ok)
-                        trash_forget(s, id);
-                    else if (r != NxbFs_AlreadyExists)
-                        return;
-                }
-            }
         }
     }
     s->replacing = p->remove(p->ctx, NXB_REPLACING_PATH) != NxbFs_Ok;
@@ -432,7 +466,7 @@ static bool take_changeable_path(NxbServer *s, size_t at)
     if (nxb_path_is_root(s->path, strlen(s->path)) || is_internal(s->path))
         return fail(s, Status_Refused, "the console does not allow changes here");
     if (nxb_path_is_system(s->path, strlen(s->path)))
-        return fail(s, Status_Refused, "this folder belongs to the console");
+        return fail(s, Status_Refused, "the console needs this");
     dir_end(s); // Not every storage can change while a folder is being read.
     return true;
 }
@@ -513,34 +547,43 @@ static bool parse_trash_id(const char *name, uint64_t *id)
     return name[16] == '\0';
 }
 
-// Adds an entry to the reply: id, reason, whether it is a folder, length, time
-// of removal, length of the path where it was, that path. The reason is 0 and
-// the path empty if they are not known any more. Returns the length used, or 0
-// if there is no item.
+#define TRASH_IS_DIR 1
+// Deleting it for good has begun, but was interrupted.
+#define TRASH_IS_PARTIAL 2
+
+// Adds an entry to the reply: id, reason, flags, length, time of removal, length
+// of the path where it was, that path. The reason is 0 and the path empty if
+// they are not known any more. Returns the length used, or 0 if there is no
+// item.
 static size_t put_trash_entry(NxbServer *s, uint64_t id, uint8_t *out)
 {
     const NxbPlatform *p = s->platform;
     NxbFileInfo item = {0}, info = {0};
-    size_t got = 0;
-    TrashPath info_path = trash_path(id, "/info");
+    size_t len;
+    char reason;
+    unsigned flags = 0;
 
-    if (p->stat(p->ctx, trash_path(id, "/item").text, &item) != NxbFs_Ok)
-        return 0;
-    if (p->stat(p->ctx, info_path.text, &info) != NxbFs_Ok)
+    if (p->stat(p->ctx, trash_path(id, "/item").text, &item) != NxbFs_Ok) {
+        if (p->stat(p->ctx, trash_path(id, "/gone").text, &item) != NxbFs_Ok)
+            return 0;
+        flags = TRASH_IS_PARTIAL;
+    }
+    if (item.is_dir)
+        flags |= TRASH_IS_DIR;
+    if (p->stat(p->ctx, trash_path(id, "/info").text, &info) != NxbFs_Ok)
         info.modified = 0;
-    if (p->read(p->ctx, info_path.text, 0, s->record, sizeof(s->record) - 1, &got) != NxbFs_Ok || got < 2 ||
-        (s->record[0] != 'D' && s->record[0] != 'R') || nxb_path_check(s->record + 1, got - 1) != NxbPath_Ok) {
-        s->record[0] = 0;
-        got = 1;
+    if (trash_load(s, id, &reason, &len) != NxbFs_Ok) {
+        reason = 0;
+        len = 0;
     }
     put_le(out, id, 8);
-    out[8] = (uint8_t)s->record[0];
-    out[9] = item.is_dir;
+    out[8] = (uint8_t)reason;
+    out[9] = (uint8_t)flags;
     put_le(out + 10, item.is_dir ? 0 : item.len, 8);
     put_le(out + 18, info.modified, 8);
-    put_le(out + 26, got - 1, 2);
-    memcpy(out + TRASH_ENTRY_FIXED_LEN, s->record + 1, got - 1);
-    return TRASH_ENTRY_FIXED_LEN + got - 1;
+    put_le(out + 26, len, 2);
+    memcpy(out + TRASH_ENTRY_FIXED_LEN, s->record + RECORD_PATH, len);
+    return TRASH_ENTRY_FIXED_LEN + len;
 }
 
 // Takes where to start, 0 at first. The reply begins with where to go on, or 0
@@ -584,14 +627,19 @@ static bool handle_restore(NxbServer *s)
 
     if (!take_changeable_path(s, 8))
         return false;
+    NxbFileInfo info;
     NxbFsResult r = p->rename(p->ctx, trash_path(id, "/item").text, s->path);
+    if (r == NxbFs_NotFound && p->stat(p->ctx, trash_path(id, "/gone").text, &info) == NxbFs_Ok)
+        return fail(s, Status_Refused, "it has been deleted in part already");
     if (r != NxbFs_Ok)
         return fail_fs(s, r);
     trash_forget(s, id);
     return ok(s, 0);
 }
 
-// Takes an id. This is the only request that destroys anything.
+// Takes an id. This is the only request that destroys anything. The item gets
+// another name first, so that what is left of it after an interruption is not
+// taken for something complete. Doing it again deletes the rest.
 static bool handle_purge(NxbServer *s)
 {
     const NxbPlatform *p = s->platform;
@@ -604,7 +652,10 @@ static bool handle_purge(NxbServer *s)
     if (s->replacing)
         return fail_fs(s, NxbFs_Failed);
     dir_end(s);
-    NxbFsResult r = p->remove_tree(p->ctx, trash_path(id, "/item").text);
+    TrashPath gone = trash_path(id, "/gone");
+    NxbFsResult r = p->rename(p->ctx, trash_path(id, "/item").text, gone.text);
+    if (r == NxbFs_Ok || r == NxbFs_NotFound)
+        r = p->remove_tree(p->ctx, gone.text);
     if (r != NxbFs_Ok)
         return fail_fs(s, r);
     trash_forget(s, id);
@@ -759,13 +810,14 @@ static bool handle_check(NxbServer *s)
 static NxbFsResult swap(NxbServer *s)
 {
     const NxbPlatform *p = s->platform;
-    uint8_t raw[8];
+    uint8_t raw[NXB_DIGEST_LEN + 8];
     uint64_t id = 0;
 
     NxbFsResult r = trash_prepare(s, s->upload_path, 'R', &id);
     if (r != NxbFs_Ok)
         return r;
-    put_le(raw, id, 8);
+    put_le(raw + NXB_DIGEST_LEN, id, 8);
+    hash(s, raw + NXB_DIGEST_LEN, 8, raw);
     s->replacing = true;
     r = p->save(p->ctx, NXB_REPLACING_PATH, raw, sizeof(raw));
     if (r == NxbFs_Ok)

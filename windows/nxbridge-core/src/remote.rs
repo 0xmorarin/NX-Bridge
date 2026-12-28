@@ -45,6 +45,9 @@ pub struct TrashItem {
     /// Whether a new version took its place, rather than being deleted.
     pub replaced: bool,
     pub is_dir: bool,
+    /// Deleting it for good was interrupted. What is left cannot be restored,
+    /// only deleted.
+    pub is_partial: bool,
     /// Length of a file, 0 for a folder.
     pub len: u64,
     /// When it was removed, in seconds since 1970, or 0 if unknown.

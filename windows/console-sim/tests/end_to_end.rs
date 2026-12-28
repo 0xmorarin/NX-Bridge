@@ -14,6 +14,7 @@ use nxbridge_core::{
     Client, Connect, DownloadError, Options, Remote, RemoteError, Store, TrashItem, UploadError, download,
     list, replace, upload,
 };
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 /// Connections that are cut after a number of bytes in either direction.
@@ -338,8 +339,9 @@ fn trash_of(sd: &Path) -> Vec<(char, String, Option<Vec<u8>>)> {
     for entry in dir {
         let entry = entry.unwrap().path();
         if entry.join("item").exists() {
-            let info = fs::read_to_string(entry.join("info")).unwrap();
-            found.push((info.chars().next().unwrap(), info[1..].into(), fs::read(entry.join("item")).ok()));
+            let info = fs::read(entry.join("info")).unwrap();
+            let path = String::from_utf8(info[41..].to_vec()).unwrap();
+            found.push((info[40].into(), path, fs::read(entry.join("item")).ok()));
         }
     }
     found.sort();
@@ -417,6 +419,7 @@ fn a_full_trash_is_listed_completely() {
 
 #[test]
 fn losing_power_while_restoring_or_emptying_is_harmless() {
+    let mut partly = 0;
     for changes in 0..8 {
         for purge in [false, true] {
             let b = Bench::new();
@@ -440,6 +443,15 @@ fn losing_power_while_restoring_or_emptying_is_harmless() {
             if purge {
                 assert!(!b.sd.path().join("d").exists(), "{why}");
                 if left {
+                    // Nothing has gone unless it says so, and then the rest
+                    // cannot be taken for something complete.
+                    let partial = items.iter().any(|i| i.id == id && i.is_partial);
+                    partly += u32::from(partial);
+                    let trash = b.sd.path().join(format!("nxbridge/trash/{id:016x}"));
+                    assert_eq!(trash.join("item/f").exists(), !partial, "{why}");
+                    if partial {
+                        assert!(matches!(c.restore(id, "/d"), Err(RemoteError::Failed(_))), "{why}");
+                    }
                     c.purge(id).unwrap();
                 }
             } else {
@@ -451,6 +463,74 @@ fn losing_power_while_restoring_or_emptying_is_harmless() {
             }
             assert_eq!(trash_items(&mut c).len(), 1, "{why}");
         }
+    }
+    assert!(partly > 0);
+}
+
+/// A record as the console stores it: checksum of the rest, id, more.
+fn record(id: u64, more: &[u8]) -> Vec<u8> {
+    let rest = [&id.to_le_bytes(), more].concat();
+    [&Sha256::digest(&rest)[..], &rest].concat()
+}
+
+/// Leaves things as if power was lost before the new version was in place.
+fn interrupted(info: &[u8], replacing: &[u8]) -> Bench {
+    let b = Bench::new();
+    let entry = b.sd.path().join("nxbridge/trash/0000000000000007");
+    fs::create_dir_all(&entry).unwrap();
+    fs::create_dir(b.sd.path().join("Nintendo")).unwrap();
+    fs::write(entry.join("item"), b"old").unwrap();
+    fs::write(entry.join("info"), info).unwrap();
+    fs::write(b.sd.path().join("nxbridge/replacing"), replacing).unwrap();
+    b
+}
+
+#[test]
+fn a_replacement_is_undone_only_by_intact_records() {
+    let (info, replacing) = (record(7, b"R/f"), record(7, b""));
+    let undone = |info: &[u8], replacing: &[u8]| {
+        let b = interrupted(info, replacing);
+        let mut c = restart(b.sd.path(), 7000);
+        let back = fs::read(b.sd.path().join("f")).is_ok_and(|f| f == b"old");
+        let items = trash_items(&mut c);
+        // Whatever the records say, the file is in one of the two places, and
+        // nothing else appears.
+        assert_eq!(items.len(), usize::from(!back));
+        assert_eq!(fs::read_dir(b.sd.path()).unwrap().count(), 2 + usize::from(back));
+        assert_eq!(fs::read_dir(b.sd.path().join("Nintendo")).unwrap().count(), 0);
+        if !back {
+            c.restore(7, "/mine").unwrap();
+            assert_eq!(fs::read(b.sd.path().join("mine")).unwrap(), b"old");
+        }
+        // It does not stay in the way.
+        c.create_dir("/new").unwrap();
+        back
+    };
+    assert!(undone(&info, &replacing));
+    for i in 0..info.len() {
+        let mut damaged = info.clone();
+        damaged[i] ^= 1;
+        assert!(!undone(&damaged, &replacing), "byte {i} of the entry");
+        assert!(!undone(&info[..i], &replacing), "the first {i} bytes of the entry");
+    }
+    for i in 0..replacing.len() {
+        let mut damaged = replacing.clone();
+        damaged[i] ^= 1;
+        assert!(!undone(&info, &damaged), "byte {i} of the note");
+        assert!(!undone(&info, &replacing[..i]), "the first {i} bytes of the note");
+    }
+    // Records that are intact, but not from a replacement of such a file.
+    for (id, more) in [
+        (8, &b"R/f"[..]),
+        (7, b"D/f"),
+        (7, b"X/f"),
+        (7, b"R/"),
+        (7, b"R/../f"),
+        (7, b"R/Nintendo/f"),
+        (7, b"R/nxbridge/f"),
+        (7, b"R/boot.dat"),
+    ] {
+        assert!(!undone(&record(id, more), &replacing), "{id} {more:?}");
     }
 }
 
@@ -464,21 +544,34 @@ fn folders_the_console_needs_are_protected() {
     }
     fs::write(at("Nintendo/f"), b"f").unwrap();
     fs::write(at("atmosphere/f"), b"f").unwrap();
+    fs::write(at("atmosphere/package3"), b"f").unwrap();
     let version = c.stat("/Nintendo/f").unwrap().version;
-    for dir in ["/Nintendo", "/nintendo", "/emuMMC", "/atmosphere", "/ATMOSPHERE", "/bootloader", "/config"] {
+    for dir in [
+        "/Nintendo",
+        "/nintendo",
+        "/emuMMC",
+        "/atmosphere",
+        "/ATMOSPHERE",
+        "/bootloader",
+        "/config",
+        "/atmosphere/contents",
+    ] {
         assert!(matches!(c.trash(dir), Err(RemoteError::Failed(_))), "{dir}");
         assert!(matches!(c.rename(dir, "/x"), Err(RemoteError::Failed(_))), "{dir}");
     }
-    for path in ["/Nintendo/f", "/Nintendo/Contents", "/emuMMC/RAW1", "/config/nx-bridge"] {
+    for path in
+        ["/Nintendo/f", "/Nintendo/Contents", "/emuMMC/RAW1", "/config/nx-bridge", "/atmosphere/package3"]
+    {
         assert!(matches!(c.trash(path), Err(RemoteError::Failed(_))), "{path}");
         assert!(matches!(c.rename(path, "/x"), Err(RemoteError::Failed(_))), "{path}");
     }
     assert!(c.begin("/config/nx-bridge/lifecycle.log", 0, 0).is_err());
     assert!(c.create_dir("/Nintendo/new").is_err() && c.begin("/Nintendo/new", 0, 0).is_err());
     assert!(c.begin_replacing("/Nintendo/f", version, 0, 0).is_err());
+    assert!(c.begin_replacing("/atmosphere/package3", version, 0, 0).is_err());
     assert!(c.rename("/atmosphere/f", "/Nintendo/g").is_err());
 
-    // Reading them, and managing what is in the other two, is fine.
+    // Reading them, and managing the rest, is fine.
     assert_eq!(names(&mut c, "/Nintendo").len(), 2);
     c.create_dir("/atmosphere/contents/new").unwrap();
     c.trash("/atmosphere/f").unwrap();

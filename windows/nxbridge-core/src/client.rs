@@ -89,11 +89,11 @@ fn is_safe_path(path: &str) -> bool {
     path.strip_prefix('/').is_some_and(|names| names.split('/').all(is_safe_name))
 }
 
-/// Decodes one item: id, reason (0 if unknown), whether it is a folder, length,
-/// time of removal, path length as `u16`, path in UTF-8.
+/// Decodes one item: id, reason (0 if unknown), flags (1 for a folder, 2 for one
+/// that is partly deleted), length, time of removal, path length as `u16`, path in UTF-8.
 fn take_trash_item(body: &mut &[u8]) -> Option<TrashItem> {
     let id = take_u64(body)?;
-    let &[reason, is_dir] = take(body, 2)? else { return None };
+    let &[reason, flags] = take(body, 2)? else { return None };
     let (len, removed) = (take_u64(body)?, take_u64(body)?);
     let path_len = u16::from_le_bytes(take(body, 2)?.try_into().unwrap());
     let path = std::str::from_utf8(take(body, path_len.into())?).ok()?;
@@ -102,11 +102,12 @@ fn take_trash_item(body: &mut &[u8]) -> Option<TrashItem> {
         b'D' | b'R' if is_safe_path(path) => Some(path.into()),
         _ => return None,
     };
-    (is_dir <= 1).then_some(TrashItem {
+    (flags <= 3).then_some(TrashItem {
         id,
         path,
         replaced: reason == b'R',
-        is_dir: is_dir == 1,
+        is_dir: flags & 1 != 0,
+        is_partial: flags & 2 != 0,
         len,
         removed,
     })

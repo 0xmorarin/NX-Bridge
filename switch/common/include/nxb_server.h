@@ -26,7 +26,8 @@
 // after its id, with "item" and "info", which holds 'D' or 'R' and the path
 // where the item was.
 #define NXB_TRASH_DIR NXB_INTERNAL_DIR "/trash"
-// Exists while a file is being replaced, and holds the id of the old version.
+// Exists while a file is being replaced, and holds the id of the old version,
+// after a checksum of it.
 #define NXB_REPLACING_PATH NXB_INTERNAL_DIR "/replacing"
 
 typedef enum {
@@ -88,7 +89,7 @@ typedef struct {
     // Deletes a file or an empty folder. Used only on the server's own ones.
     NxbFsResult (*remove)(void *ctx, const char *path);
     // Deletes a file, or a folder with all it contains. Used only on items in
-    // the trash.
+    // the trash, after they were renamed.
     NxbFsResult (*remove_tree)(void *ctx, const char *path);
 
     // SHA-256, one calculation at a time.
@@ -133,8 +134,8 @@ typedef struct {
     char path[NXB_PATH_MAX + 1];
     char child[NXB_PATH_MAX + 1];
     char name[NXB_NAME_MAX + 1];
-    // Content of an "info" file.
-    char record[1 + NXB_PATH_MAX + 1];
+    // Content of an "info" file: checksum of the rest, id, reason, path.
+    uint8_t record[NXB_DIGEST_LEN + 8 + 1 + NXB_PATH_MAX + 1];
 
     // Holds a request, then its reply.
     size_t len;

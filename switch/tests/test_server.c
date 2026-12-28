@@ -68,13 +68,24 @@ static NxbFsResult fs_volume(void *ctx, uint64_t *total, uint64_t *free)
     return maybe_fail();
 }
 
+static uint8_t g_saved[NXB_DIGEST_LEN + 9 + NXB_PATH_MAX];
+static size_t g_saved_len;
+
 static NxbFsResult fs_read(void *ctx, const char *path, uint64_t offset, void *buf, size_t len, size_t *got)
 {
     (void)ctx;
     (void)offset;
     assert(len <= NXB_MAX_DATA);
     if (is_own(path)) {
-        // Damaged records of any length.
+        // What was stored last, sometimes damaged.
+        if (rnd(3) != 0 && g_saved_len <= len) {
+            memcpy(buf, g_saved, g_saved_len);
+            *got = g_saved_len;
+            if (rnd(4) == 0 && *got != 0)
+                ((uint8_t *)buf)[rnd((uint32_t)*got)] ^= 1;
+            return maybe_fail();
+        }
+        // Or anything of any length.
         *got = rnd((uint32_t)len + 1);
         for (size_t i = 0; i < *got; i++)
             ((uint8_t *)buf)[i] = (uint8_t)(rnd(4) == 0 ? rnd(256) : i == 1 ? '/' : 'a');
@@ -190,8 +201,18 @@ static NxbFsResult create_dir(void *ctx, const char *path)
 static NxbFsResult fs_rename(void *ctx, const char *from, const char *to)
 {
     (void)ctx;
-    // Things go into the trash or out of it, but not around in it.
-    assert(!is_own(from) || !is_own(to));
+    // Things go into the trash or out of it, but not around in it, except for
+    // what is about to be deleted.
+    if (is_own(from) && is_own(to)) {
+        size_t n = strlen(from) - 5;
+        assert(strlen(to) == n + 5 && memcmp(from, to, n) == 0);
+        assert(strcmp(from + n, "/item") == 0 && strcmp(to + n, "/gone") == 0);
+        return maybe_fail();
+    }
+    if (!is_own(to))
+        assert(!nxb_path_is_system(to, strlen(to)));
+    if (!is_own(from))
+        assert(!nxb_path_is_system(from, strlen(from)) && !nxb_path_is_startup(from, strlen(from)));
     if (!is_own(from))
         check_path(from);
     if (!is_own(to))
@@ -202,10 +223,10 @@ static NxbFsResult fs_rename(void *ctx, const char *from, const char *to)
 
 static NxbFsResult save(void *ctx, const char *path, const void *data, size_t len)
 {
-    static uint8_t copy[1 + NXB_PATH_MAX];
     (void)ctx;
-    assert(is_own(path) && len <= sizeof(copy));
-    memcpy(copy, data, len);
+    assert(is_own(path) && len <= sizeof(g_saved));
+    memcpy(g_saved, data, len);
+    g_saved_len = len;
     return maybe_fail();
 }
 
@@ -221,7 +242,7 @@ static NxbFsResult fs_remove(void *ctx, const char *path)
 static NxbFsResult remove_tree(void *ctx, const char *path)
 {
     (void)ctx;
-    assert(is_own(path) && strcmp(path + strlen(path) - 5, "/item") == 0);
+    assert(is_own(path) && strcmp(path + strlen(path) - 5, "/gone") == 0);
     g_purges++;
     return maybe_fail();
 }
