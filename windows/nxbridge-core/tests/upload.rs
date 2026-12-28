@@ -164,8 +164,8 @@ impl Connect for Tcp {
     type Stream = TcpStream;
     fn connect(&mut self) -> io::Result<TcpStream> {
         let s = TcpStream::connect(self.0)?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        s.set_write_timeout(Some(Duration::from_secs(5)))?;
+        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        s.set_write_timeout(Some(Duration::from_secs(60)))?;
         s.set_nodelay(true)?;
         Ok(s)
     }

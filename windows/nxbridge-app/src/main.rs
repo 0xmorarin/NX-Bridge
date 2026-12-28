@@ -5,6 +5,8 @@ mod backups;
 mod folder_dialog;
 mod fonts;
 mod saves;
+#[cfg(feature = "writing")]
+mod trash;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -58,6 +60,8 @@ struct App {
     /// The console that the user is asked about.
     removing: Option<Fingerprint>,
     backups: Backups,
+    #[cfg(feature = "writing")]
+    trash: trash::Trash,
     saves: AllSaves,
     fonts: Vec<&'static str>,
     is_language_open: bool,
@@ -119,6 +123,8 @@ impl App {
         Self {
             backups: Backups::new(settings.clone(), context),
             saves: AllSaves::default(),
+            #[cfg(feature = "writing")]
+            trash: trash::Trash::default(),
             settings,
             texts,
             shared,
@@ -134,6 +140,10 @@ impl App {
     fn update_fonts(&mut self, context: &egui::Context) {
         let mut text: String = self.names.values().map(String::as_str).collect();
         text += &self.backups.names();
+        #[cfg(feature = "writing")]
+        {
+            text += &self.trash.names();
+        }
         if self.is_language_open {
             text.extend(LANGUAGES.iter().map(|(_, name, _)| *name));
         }
@@ -229,6 +239,8 @@ impl App {
         if is_running && matches!(status, Status::Connected(_)) {
             let shown = self.saves.show(ui, &self.texts, &self.settings, console);
             result = result.or(shown.err().map(Err));
+            #[cfg(feature = "writing")]
+            self.trash.show(ui, &self.texts, console);
         }
         if let Some(result) = result {
             self.check(result);

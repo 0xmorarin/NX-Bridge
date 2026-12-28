@@ -86,6 +86,7 @@ pub fn problem(texts: &Texts, problem: &SaveProblem) -> String {
         SaveProblem::Corrupt => "stored_wrong",
         SaveProblem::Unsupported => "unsupported_save",
         SaveProblem::Cancelled => "cancelled",
+        SaveProblem::Exists => "exists",
         SaveProblem::Other(why) => return texts.with("problem", why),
     };
     texts.get(key).into()

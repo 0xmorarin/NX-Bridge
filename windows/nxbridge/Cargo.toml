@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Lets programs change files on the console. Not part of any package yet.
+writing = ["nxbridge-drive/writing"]
+
 [dependencies]
 nxbridge-backup = { path = "../nxbridge-backup" }
 nxbridge-core = { path = "../nxbridge-core" }

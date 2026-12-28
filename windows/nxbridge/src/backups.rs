@@ -24,7 +24,7 @@ use nxbridge_backup::{
     kind_of, kind_word,
 };
 use nxbridge_core::tls::{Fingerprint, TlsConnector};
-use nxbridge_core::{RemoteError, SaveId, SaveInfo, Saves, retrying};
+use nxbridge_core::{Connect, RemoteError, SaveId, SaveInfo, Saves, retrying};
 
 use crate::pipe::{self, Listener};
 use crate::status_file::fingerprint_of;
@@ -55,10 +55,12 @@ pub enum SaveProblem {
     Corrupt,
     Unsupported,
     Cancelled,
+    /// Something exists at the place where a file should go.
+    Exists,
     Other(String),
 }
 
-const WORDS: [(&str, SaveProblem); 11] = [
+const WORDS: [(&str, SaveProblem); 12] = [
     ("not-running", SaveProblem::NotRunning),
     ("not-connected", SaveProblem::NotConnected),
     ("disconnected", SaveProblem::Disconnected),
@@ -70,6 +72,7 @@ const WORDS: [(&str, SaveProblem); 11] = [
     ("corrupt", SaveProblem::Corrupt),
     ("unsupported", SaveProblem::Unsupported),
     ("cancelled", SaveProblem::Cancelled),
+    ("exists", SaveProblem::Exists),
 ];
 
 impl SaveProblem {
@@ -100,7 +103,8 @@ impl From<RemoteError> for SaveProblem {
             RemoteError::Busy => Self::Running,
             RemoteError::NoSaves => Self::NoSaves,
             RemoteError::Failed(why) => Self::Other(why),
-            e @ (RemoteError::AlreadyExists | RemoteError::NoSpace) => Self::Other(e.to_string()),
+            RemoteError::AlreadyExists => Self::Exists,
+            e @ RemoteError::NoSpace => Self::Other(e.to_string()),
         }
     }
 }
@@ -187,9 +191,9 @@ pub struct Offer {
 }
 
 /// The console may have ended a connection that was not used for a while.
-pub(crate) fn ask<T>(
-    client: &mut Shared<TlsConnector>,
-    question: impl FnMut(&mut Shared<TlsConnector>) -> Result<T, RemoteError>,
+pub(crate) fn ask<C: Connect, T>(
+    client: &mut Shared<C>,
+    question: impl FnMut(&mut Shared<C>) -> Result<T, RemoteError>,
 ) -> Result<T, RemoteError> {
     retrying(client, Options::default().transfer.max_retries, question)
 }
@@ -281,6 +285,10 @@ impl BackupService {
             let connected = consoles.connected.get(&console).ok_or(SaveProblem::NotConnected)?;
             (connected.client.clone(), connected.turn.clone())
         };
+        #[cfg(feature = "writing")]
+        if let Some(result) = crate::trash::carry_out(request, &mut words, &mut client, out) {
+            return result;
+        }
         let _turn = lock(&turn);
         match request {
             Some("saves") => {
@@ -343,7 +351,7 @@ impl BackupClient {
         Self { name: name.into() }
     }
 
-    fn ask(&self, request: &str) -> Result<BufReader<File>, SaveProblem> {
+    pub(crate) fn ask(&self, request: &str) -> Result<BufReader<File>, SaveProblem> {
         let mut pipe = pipe::connect(&self.name).map_err(|_| SaveProblem::NotRunning)?;
         // It may end at any time.
         writeln!(pipe, "{request}").map_err(|_| SaveProblem::NotRunning)?;
@@ -351,7 +359,7 @@ impl BackupClient {
     }
 
     /// The next line that is no error.
-    fn next(answer: &mut BufReader<File>) -> Result<String, SaveProblem> {
+    pub(crate) fn next(answer: &mut BufReader<File>) -> Result<String, SaveProblem> {
         let line = read_line(answer).map_err(|_| SaveProblem::NotRunning)?;
         match line.strip_prefix("error ") {
             Some(words) => Err(SaveProblem::of(words)),

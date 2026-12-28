@@ -288,3 +288,40 @@ fn failures_of_automatic_backups_are_told() {
         assert_eq!(client.automatic(setup.id), Ok(()));
     });
 }
+
+#[cfg(feature = "writing")]
+#[test]
+fn trash_is_listed_restored_and_deleted() {
+    use nxbridge_core::Store;
+    use nxbridge_core::tls::TlsConnector;
+
+    let setup = Setup::new(false);
+    let sd = setup.dir.path().join("sd");
+    let identity = setup.settings.identity().unwrap();
+    let connector = TlsConnector::new(setup.addr, setup.id, &identity, Duration::from_secs(20)).unwrap();
+    // Deleted before the program with the drive connects.
+    let mut before = nxbridge_core::Client::new(connector);
+    before.reconnect().unwrap();
+    before.trash("/hello.txt").unwrap();
+    fs::write(sd.join("ゲーム 1.txt"), b"other").unwrap();
+    before.trash("/ゲーム 1.txt").unwrap();
+    drop(before);
+    setup.run("trash", |client, _| {
+        let id = setup.id;
+        let items = client.trash(id).unwrap();
+        let find = |path: &str| items.iter().find(|i| i.path.as_deref() == Some(path)).unwrap().id;
+        assert_eq!(items.len(), 2);
+        assert_eq!(client.restore(id, 12345, "/x"), Err(SaveProblem::NotFound));
+
+        // What took the place is kept.
+        fs::write(sd.join("hello.txt"), b"new").unwrap();
+        assert_eq!(client.restore(id, find("/hello.txt"), "/hello.txt"), Err(SaveProblem::Exists));
+        assert_eq!(fs::read(sd.join("hello.txt")).unwrap(), b"new");
+        client.restore(id, find("/hello.txt"), "/restored hello.txt").unwrap();
+        assert_eq!(fs::read(sd.join("restored hello.txt")).unwrap(), b"hello");
+
+        client.purge(id, find("/ゲーム 1.txt")).unwrap();
+        assert_eq!(client.trash(id), Ok(Vec::new()));
+        assert_eq!(client.purge(id, find("/ゲーム 1.txt")), Err(SaveProblem::NotFound));
+    });
+}

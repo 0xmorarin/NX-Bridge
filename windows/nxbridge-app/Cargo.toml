@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Lets programs change files on the console. Not part of any package yet.
+writing = ["nxbridge/writing"]
+
 [dependencies]
 # Without its fonts: those of Windows cover all languages.
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "glow"] }

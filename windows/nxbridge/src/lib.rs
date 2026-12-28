@@ -15,6 +15,8 @@ mod protect;
 mod session;
 mod settings;
 mod status_file;
+#[cfg(feature = "writing")]
+mod trash;
 
 pub use automatic::{KEPT, Pace};
 pub use autostart::Autostart;

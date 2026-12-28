@@ -83,7 +83,7 @@ pub fn find_console(
 }
 
 /// A connection used by the drive, for backups and by [`keep_connected`].
-pub struct Shared<C: Connect>(Arc<Mutex<Client<C>>>);
+pub struct Shared<C: Connect>(pub(crate) Arc<Mutex<Client<C>>>);
 
 impl<C: Connect> Clone for Shared<C> {
     fn clone(&self) -> Self {
@@ -171,6 +171,14 @@ impl<C: Connect> Saves for Shared<C> {
 
     fn close_save(&mut self) -> Result<(), RemoteError> {
         self.lock().close_save()
+    }
+}
+
+#[cfg(feature = "writing")]
+impl<C: Connect> Shared<C> {
+    /// Uses the connection for something that changes files.
+    pub(crate) fn with<T>(&mut self, act: impl FnOnce(&mut Client<C>) -> T) -> T {
+        act(&mut self.lock())
     }
 }
 
