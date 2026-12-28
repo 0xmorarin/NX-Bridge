@@ -185,3 +185,49 @@ impl Settings {
         Ok(found)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// It deletes only what it knows, so that nothing of the user is lost.
+    #[test]
+    fn the_installer_knows_all_settings() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = Settings::open_in(dir.path().into()).unwrap();
+        let console = Fingerprint([0xa5; 32]);
+        settings.identity().unwrap();
+        settings.add_console(console).unwrap();
+        settings.set_address(console, "127.0.0.1:1".parse().unwrap()).unwrap();
+        settings.set_letter(console, 'N').unwrap();
+        settings.set_name(console, "x").unwrap();
+        assert!(!settings.is_automatic(console), "only if the user wants it");
+        settings.set_automatic(console, true).unwrap();
+        settings.set_language(Some("en")).unwrap();
+        settings.set_backup_folder("C:\\x").unwrap();
+        settings.set_overview(&Overview::default()).unwrap();
+
+        let installer = include_str!("../../installer/nx-bridge.iss");
+        let known = |name: &str| -> Vec<&str> {
+            let (_, list) = installer.split_once(&format!("{name} = '")).unwrap();
+            list.split_once('\'').unwrap().0.split('|').collect()
+        };
+        let (mut files, mut folders) = (Vec::new(), Vec::new());
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if entry.path().is_dir() {
+                let notes: Vec<_> =
+                    fs::read_dir(entry.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+                assert_eq!(notes, [format!("{console:?}").as_str()]);
+                folders.push(name);
+            } else {
+                files.push(name);
+            }
+        }
+        files.sort();
+        folders.sort();
+        assert_eq!(files, known("SettingsFiles"));
+        assert_eq!(folders, known("SettingsFolders"));
+    }
+}

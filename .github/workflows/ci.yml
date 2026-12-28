@@ -121,13 +121,17 @@ jobs:
         run: |
           $version = (cargo metadata --manifest-path windows/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'nxbridge' }).version
           python windows/installer/installer_texts.py "$env:RUNNER_TEMP\texts.iss"
-          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Qp "/DVersion=$version" "/DFiles=$PWD\dist" "/DWinFsp=$env:RUNNER_TEMP\winfsp.msi" "/DTexts=$env:RUNNER_TEMP\texts.iss" "/O$PWD\setup" windows/installer/nx-bridge.iss
+          $values = "/DVersion=$version", "/DFiles=$PWD\dist", "/DWinFsp=$env:RUNNER_TEMP\winfsp.msi", "/DTexts=$env:RUNNER_TEMP\texts.iss"
+          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Qp @values "/O$PWD\setup" windows/installer/nx-bridge.iss
           if ($LASTEXITCODE -ne 0) { throw 'the installer was not made' }
+          # Only for the tests, and never uploaded.
+          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Qp @values /DSimulateWinFsp "/O$env:RUNNER_TEMP\simulated" windows/installer/nx-bridge.iss
+          if ($LASTEXITCODE -ne 0) { throw 'the installer for tests was not made' }
           Get-FileHash setup/nx-bridge-setup.exe
       - name: Install, update and remove it
         shell: pwsh
-        timeout-minutes: 8
-        run: windows/installer/test.ps1 -Setup "$PWD\setup\nx-bridge-setup.exe"
+        timeout-minutes: 12
+        run: windows/installer/test.ps1 -Setup "$PWD\setup\nx-bridge-setup.exe" -Simulated "$env:RUNNER_TEMP\simulated\nx-bridge-setup.exe"
       - name: Show what the installer did
         if: failure()
         shell: pwsh

@@ -6,7 +6,8 @@ Usage: installer_texts.py <output>
 import pathlib
 import sys
 
-KEYS = ("autostart", "install_winfsp", "delete_settings")
+KEYS = ("autostart", "install_winfsp", "delete_settings", "still_running", "winfsp_refused", "winfsp_failed",
+        "winfsp_missing")
 
 
 def main():
@@ -16,7 +17,7 @@ def main():
         texts = dict(line.split(" = ", 1) for line in path.read_text("utf-8").splitlines())
         # Names of languages have no hyphens there, and % starts a placeholder.
         name = path.stem.replace("-", "")
-        lines += [f"{name}.{key}={texts[key].replace('%', '%%')}" for key in KEYS]
+        lines += [f"{name}.{key}={texts[key].replace('%', '%%').replace('{}', '%1')}" for key in KEYS]
     pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n", "utf-8-sig")
 
 

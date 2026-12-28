@@ -44,3 +44,36 @@ impl Drop for Instance {
         unsafe { CloseHandle(self.0) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INSTALLER: &str = include_str!("../../installer/nx-bridge.iss");
+
+    fn exists(name: &str) -> bool {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+        if !handle.is_null() {
+            unsafe { CloseHandle(handle) };
+        }
+        !handle.is_null()
+    }
+
+    #[test]
+    fn the_installer_notices_running_programs() {
+        let window = INSTALLER.lines().find_map(|line| line.strip_prefix("AppMutex=")).unwrap();
+        {
+            let _window = Instance::of_window().unwrap();
+            assert!(exists(window));
+        }
+        let check = INSTALLER.split_once("CheckForMutexes('").unwrap().1;
+        let _instance = Instance::acquire().unwrap();
+        // Another program may have it already.
+        assert!(is_running() && exists(check.split_once('\'').unwrap().0));
+        // The tray program is the only one with a window of this class.
+        let tray = include_str!("bin/nxbridge-tray.rs");
+        assert!(tray.contains("lpszClassName: w!(\"NX Bridge\")"));
+        assert!(INSTALLER.contains("FindWindowByClassName('NX Bridge')"));
+    }
+}
