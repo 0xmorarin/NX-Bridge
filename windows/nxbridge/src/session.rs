@@ -103,6 +103,16 @@ impl<C: Connect> Remote for Shared<C> {
         self.lock().read_at(path, version, offset, buf)
     }
 
+    fn read_range(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
+        self.lock().read_range(path, version, offset, buf)
+    }
+
     fn volume(&mut self) -> Result<Volume, RemoteError> {
         self.lock().volume()
     }

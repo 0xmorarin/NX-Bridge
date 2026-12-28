@@ -45,12 +45,13 @@ static unsigned g_resets;
 bool net_init(void)
 {
     static const SocketInitConfig config = {
-        .tcp_tx_buf_size = 0x8000,
+        // This much can be on the way at a time.
+        .tcp_tx_buf_size = 0x20000,
         .tcp_rx_buf_size = 0x4000,
-        .tcp_tx_buf_max_size = 0x10000,
+        .tcp_tx_buf_max_size = 0x40000,
         .tcp_rx_buf_max_size = 0x8000,
         .udp_tx_buf_size = 0x2400,
-        .udp_rx_buf_size = 0xA500,
+        .udp_rx_buf_size = 0x2400,
         .sb_efficiency = 1,
         .num_bsd_sessions = 1,
         .bsd_service_type = BsdServiceType_User,
@@ -311,7 +312,7 @@ static bool wait_for(NetConnection *c, short events)
     }
 }
 
-static int socket_recv(void *ctx, void *buf, size_t len)
+static int do_recv(void *ctx, void *buf, size_t len)
 {
     NetConnection *c = ctx;
     on_tick();
@@ -332,7 +333,7 @@ static int socket_recv(void *ctx, void *buf, size_t len)
     }
 }
 
-static int socket_send(void *ctx, const void *buf, size_t len)
+static int do_send(void *ctx, const void *buf, size_t len)
 {
     NetConnection *c = ctx;
     on_tick();
@@ -347,9 +348,30 @@ static int socket_send(void *ctx, const void *buf, size_t len)
             return (int)n;
         if (errno != EAGAIN && errno != EWOULDBLOCK)
             return -1;
+        c->send_waits++;
         if (!wait_for(c, POLLOUT))
             return -1;
     }
+}
+
+static int socket_recv(void *ctx, void *buf, size_t len)
+{
+    u64 start = armGetSystemTick();
+    int n = do_recv(ctx, buf, len);
+    ((NetConnection *)ctx)->recv_ticks += armGetSystemTick() - start;
+    return n;
+}
+
+static int socket_send(void *ctx, const void *buf, size_t len)
+{
+    NetConnection *c = ctx;
+    u64 start = armGetSystemTick();
+    int n = do_send(c, buf, len);
+    c->send_ticks += armGetSystemTick() - start;
+    c->sends++;
+    if (n > 0)
+        c->sent += (u64)n;
+    return n;
 }
 
 NxbSocket net_socket(NetConnection *c)

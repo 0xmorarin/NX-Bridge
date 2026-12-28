@@ -17,6 +17,8 @@ typedef struct {
     u64 idle_limit;
     // Which net_reset it came after.
     unsigned resets;
+    // For the log.
+    u64 sent, sends, send_waits, send_ticks, recv_ticks;
 } NetConnection;
 
 // Seconds since the console was started.
