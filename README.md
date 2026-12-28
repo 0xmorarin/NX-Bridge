@@ -28,6 +28,6 @@ cargo test --manifest-path windows/Cargo.toml
 
 ## License
 
-No license has been chosen yet.
+NX Bridge is available under the [MIT License](LICENSE).
 
 NX Bridge is not affiliated with or endorsed by Nintendo.
