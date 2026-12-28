@@ -10,9 +10,10 @@ NX Bridge は開発初期段階です。利用できるリリースはまだあ�
 
 ### Switch system module
 
-Requires Docker.
+Requires Docker and Git Bash.
 
 ```
+sh switch/mbedtls/fetch.sh
 docker run --rm -v "${PWD}:/work" -w /work/switch/sysmodule devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282 make
 ```
 

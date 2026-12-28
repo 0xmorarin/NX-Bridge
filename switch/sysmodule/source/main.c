@@ -1,13 +1,26 @@
 // NX Bridge system module.
 //
-// Runs in the background and records a small lifecycle log on the SD card.
-// It opens no network ports and changes no other files.
-#include <stdarg.h>
+// Runs in the background, lets paired computers read the SD card, and records a
+// small lifecycle log there. It changes no other files. Without pairing data it
+// opens no network port.
+#include <malloc.h>
 #include <stdio.h>
 #include <string.h>
 #include <switch.h>
 
-#define INNER_HEAP_SIZE 0x8000
+#include "net.h"
+#include "sd.h"
+
+// About 0x25000 of this is shared with the network service, and a connection
+// needs up to 0x4000.
+#define INNER_HEAP_SIZE 0x40000
+// Files in the internal directory cannot be read over the network.
+#define CERT_PATH NXB_INTERNAL_DIR "/console.crt"
+#define KEY_PATH NXB_INTERNAL_DIR "/console.key"
+#define PEERS_PATH NXB_INTERNAL_DIR "/paired.bin"
+#define MAX_PEERS 8
+#define LOGIN_SECONDS 20
+#define IDLE_SECONDS 60
 #define LOG_DIR_PARENT "/config"
 #define LOG_DIR "/config/nx-bridge"
 #define LOG_PATH "/config/nx-bridge/lifecycle.log"
@@ -55,27 +68,25 @@ void __appExit(void)
 
 static Result log_append(const char *text, size_t len)
 {
-    FsFileSystem sd;
+    FsFileSystem *sd = sd_get();
     FsFile file;
     s64 size = 0;
 
-    Result rc = fsOpenSdCardFileSystem(&sd);
-    if (R_FAILED(rc))
-        return rc;
+    if (sd == NULL)
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
 
     // These fail harmlessly when the entry already exists.
-    fsFsCreateDirectory(&sd, LOG_DIR_PARENT);
-    fsFsCreateDirectory(&sd, LOG_DIR);
-    fsFsCreateFile(&sd, LOG_PATH, 0, 0);
+    fsFsCreateDirectory(sd, LOG_DIR_PARENT);
+    fsFsCreateDirectory(sd, LOG_DIR);
+    fsFsCreateFile(sd, LOG_PATH, 0, 0);
 
-    rc = fsFsOpenFile(&sd, LOG_PATH, FsOpenMode_Write | FsOpenMode_Append, &file);
+    Result rc = fsFsOpenFile(sd, LOG_PATH, FsOpenMode_Write | FsOpenMode_Append, &file);
     if (R_SUCCEEDED(rc)) {
         rc = fsFileGetSize(&file, &size);
         if (R_SUCCEEDED(rc) && size + (s64)len <= LOG_MAX_BYTES)
             rc = fsFileWrite(&file, size, text, len, FsWriteOption_Flush);
         fsFileClose(&file);
     }
-    fsFsClose(&sd);
     return rc;
 }
 
@@ -91,44 +102,117 @@ static u32 g_log_failures;
 
 static void log_event(const char *event, u64 uptime_s, u64 value)
 {
-    char line[192];
+    char line[256];
+    struct mallinfo heap = mallinfo();
     u32 hos = hosversionGet();
     int n = snprintf(line, sizeof(line),
-                     "event=%s uptime_s=%lu value=%lu mem_used=%lu mem_total=%lu hos=%u.%u.%u log_failures=%u\n",
+                     "event=%s uptime_s=%lu value=%lu mem_used=%lu mem_total=%lu heap_used=%lu heap_peak=%lu hos=%u.%u.%u log_failures=%u\n",
                      event, uptime_s, value,
                      process_info(InfoType_UsedMemorySize), process_info(InfoType_TotalMemorySize),
+                     (u64)heap.uordblks, (u64)heap.arena,
                      HOSVER_MAJOR(hos), HOSVER_MINOR(hos), HOSVER_MICRO(hos), g_log_failures);
     if (n <= 0 || (size_t)n >= sizeof(line) || R_FAILED(log_append(line, (size_t)n)))
         g_log_failures++;
 }
 
-static u64 now_seconds(void)
+u64 now_seconds(void)
 {
     return armTicksToNs(armGetSystemTick()) / 1000000000UL;
 }
 
+static u64 g_start;
+static u64 g_previous;
+static u64 g_heartbeat;
+static u64 g_connections;
+
+void on_tick(void)
+{
+    u64 now = now_seconds();
+    u64 elapsed = now - g_previous;
+    g_previous = now;
+    if (elapsed >= POLL_SECONDS + GAP_SECONDS) {
+        log_event("gap", now - g_start, elapsed);
+        net_reset();
+    }
+    if (now - g_heartbeat >= HEARTBEAT_SECONDS) {
+        g_heartbeat = now;
+        log_event("heartbeat", now - g_start, g_connections);
+    }
+}
+
+bool nxb_random(void *buf, size_t len)
+{
+    randomGet(buf, len);
+    return true;
+}
+
+static void idle(void)
+{
+    svcSleepThread(POLL_SECONDS * 1000000000LL);
+    on_tick();
+}
+
+// Loads what was stored when the console was paired. Returns false if it is not
+// paired or the files are damaged.
+static bool load_pairing(NxbTls *tls)
+{
+    static uint8_t peers[MAX_PEERS][NXB_DIGEST_LEN];
+    static uint8_t cert[1024];
+    static uint8_t key[512];
+
+    size_t cert_len = sd_load(CERT_PATH, cert, sizeof(cert));
+    size_t key_len = sd_load(KEY_PATH, key, sizeof(key));
+    size_t peers_len = sd_load(PEERS_PATH, peers, sizeof(peers));
+    bool ok = cert_len != 0 && key_len != 0 && peers_len != 0 && peers_len % NXB_DIGEST_LEN == 0 &&
+              nxb_tls_init(tls, cert, cert_len, key, key_len, (const uint8_t (*)[NXB_DIGEST_LEN])peers,
+                           peers_len / NXB_DIGEST_LEN);
+    explicit_bzero(key, sizeof(key));
+    return ok;
+}
+
+static void serve(NxbTls *tls, NxbServer *server)
+{
+    NetConnection connection;
+    NxbStream stream;
+
+    if (!net_accept(&connection, LOGIN_SECONDS))
+        return;
+    NxbSocket socket = net_socket(&connection);
+    if (nxb_tls_accept(tls, &socket, &stream)) {
+        net_trust(&connection, IDLE_SECONDS);
+        // Only the first few, so that the log is not filled up.
+        if (g_connections++ < 5)
+            log_event("connected", now_seconds() - g_start, g_connections);
+        nxb_server_run(server, &stream);
+    }
+    nxb_tls_close(tls);
+    net_close(&connection);
+}
+
 int main(int argc, char *argv[])
 {
+    static NxbServer server;
+    static NxbTls tls;
+
     (void)argc;
     (void)argv;
     if (!g_fs_ready)
         return 0;
 
-    u64 start = now_seconds();
-    u64 previous = start;
-    u64 heartbeat = start;
+    g_start = g_previous = g_heartbeat = now_seconds();
     log_event("start", 0, 0);
 
+    if (!load_pairing(&tls)) {
+        log_event("not_paired", now_seconds() - g_start, 0);
+        for (;;)
+            idle();
+    }
+    while (!net_init())
+        idle();
+    nxb_server_init(&server, &SD_PLATFORM, randomGet64());
+    log_event("ready", now_seconds() - g_start, NET_PORT);
     for (;;) {
-        svcSleepThread(POLL_SECONDS * 1000000000LL);
-        u64 now = now_seconds();
-        u64 elapsed = now - previous;
-        previous = now;
-        if (elapsed >= POLL_SECONDS + GAP_SECONDS)
-            log_event("gap", now - start, elapsed);
-        if (now - heartbeat >= HEARTBEAT_SECONDS) {
-            heartbeat = now;
-            log_event("heartbeat", now - start, 0);
-        }
+        serve(&tls, &server);
+        on_tick();
     }
 }

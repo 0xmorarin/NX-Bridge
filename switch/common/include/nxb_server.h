@@ -56,7 +56,8 @@ typedef struct {
     NxbFsResult (*dir_next)(void *ctx, char name[NXB_NAME_MAX + 1], bool *is_dir);
     void (*dir_close)(void *ctx);
 
-    // One file is received at a time, at NXB_TEMP_PATH.
+    // The rest of the file functions may all be NULL, which makes the console
+    // read-only. One file is received at a time, at NXB_TEMP_PATH.
     // temp_create replaces an earlier one and reserves len bytes.
     NxbFsResult (*temp_create)(void *ctx, uint64_t len);
     NxbFsResult (*temp_write)(void *ctx, uint64_t offset, const void *data, size_t len);
