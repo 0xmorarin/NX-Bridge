@@ -26,12 +26,20 @@ static int g_dir_left;
 static bool g_temp;
 static uint64_t g_temp_len;
 static uint8_t g_temp_data[MAX_TEMP];
-static unsigned g_commits, g_reads, g_pages;
+static unsigned g_commits, g_reads, g_pages, g_moves;
 
 static void check_path(const char *path)
 {
     assert(nxb_path_check(path, strlen(path)) == NxbPath_Ok);
     assert(!nxb_path_is_internal(path, strlen(path)));
+}
+
+// Paths of the server's own files, which no request can name.
+static bool is_own(const char *path)
+{
+    assert(nxb_path_check(path, strlen(path)) == NxbPath_Ok);
+    return strcmp(path, NXB_INTERNAL_DIR) == 0 || strncmp(path, NXB_TRASH_DIR, strlen(NXB_TRASH_DIR)) == 0 ||
+           strcmp(path, NXB_REPLACING_PATH) == 0;
 }
 
 static NxbFsResult maybe_fail(void)
@@ -42,6 +50,8 @@ static NxbFsResult maybe_fail(void)
 static NxbFsResult fs_stat(void *ctx, const char *path, NxbFileInfo *out)
 {
     (void)ctx;
+    if (is_own(path))
+        return rnd(2) ? NxbFs_NotFound : maybe_fail();
     check_path(path);
     if (strncmp(path, "/new", 4) == 0)
         return NxbFs_NotFound;
@@ -62,8 +72,15 @@ static NxbFsResult fs_read(void *ctx, const char *path, uint64_t offset, void *b
 {
     (void)ctx;
     (void)offset;
-    check_path(path);
     assert(len <= NXB_MAX_DATA);
+    if (is_own(path)) {
+        // Damaged records of any length.
+        *got = rnd((uint32_t)len + 1);
+        for (size_t i = 0; i < *got; i++)
+            ((uint8_t *)buf)[i] = (uint8_t)(rnd(4) == 0 ? rnd(256) : i == 1 ? '/' : 'a');
+        return rnd(4) == 0 ? NxbFs_NotFound : maybe_fail();
+    }
+    check_path(path);
     memset(buf, 1, len); // Sanitizers notice if it does not fit.
     *got = len;
     g_reads++;
@@ -159,6 +176,45 @@ static void temp_discard(void *ctx)
     g_temp = false;
 }
 
+static NxbFsResult create_dir(void *ctx, const char *path)
+{
+    (void)ctx;
+    if (!is_own(path))
+        check_path(path);
+    return rnd(4) == 0 ? NxbFs_AlreadyExists : maybe_fail();
+}
+
+static NxbFsResult fs_rename(void *ctx, const char *from, const char *to)
+{
+    (void)ctx;
+    // Things go into the trash or out of it, but not around in it.
+    assert(!is_own(from) || !is_own(to));
+    if (!is_own(from))
+        check_path(from);
+    if (!is_own(to))
+        check_path(to);
+    g_moves++;
+    return maybe_fail();
+}
+
+static NxbFsResult save(void *ctx, const char *path, const void *data, size_t len)
+{
+    static uint8_t copy[1 + NXB_PATH_MAX];
+    (void)ctx;
+    assert(is_own(path) && len <= sizeof(copy));
+    memcpy(copy, data, len);
+    return maybe_fail();
+}
+
+static NxbFsResult fs_remove(void *ctx, const char *path)
+{
+    (void)ctx;
+    // Only the server's own files are ever deleted.
+    assert(is_own(path) && strcmp(path, NXB_INTERNAL_DIR) != 0 && strcmp(path, NXB_TRASH_DIR) != 0);
+    assert(strstr(path, "/item") == NULL);
+    return maybe_fail();
+}
+
 // Not SHA-256, but enough to accept intact data.
 static uint8_t g_sum;
 
@@ -182,8 +238,25 @@ static void hash_end(void *ctx, uint8_t out[NXB_DIGEST_LEN])
 }
 
 static const NxbPlatform PLATFORM = {
-    NULL,        fs_stat,     fs_volume,    fs_read,    fs_dir_open, fs_dir_next, fs_dir_close, temp_create,
-    temp_write,  temp_flush,  temp_read,    temp_commit, temp_discard, hash_begin, hash_update,  hash_end,
+    .stat = fs_stat,
+    .volume = fs_volume,
+    .read = fs_read,
+    .dir_open = fs_dir_open,
+    .dir_next = fs_dir_next,
+    .dir_close = fs_dir_close,
+    .temp_create = temp_create,
+    .temp_write = temp_write,
+    .temp_flush = temp_flush,
+    .temp_read = temp_read,
+    .temp_commit = temp_commit,
+    .temp_discard = temp_discard,
+    .create_dir = create_dir,
+    .rename = fs_rename,
+    .save = save,
+    .remove = fs_remove,
+    .hash_begin = hash_begin,
+    .hash_update = hash_update,
+    .hash_end = hash_end,
 };
 
 // Makes up requests as they are asked for, mostly sensible ones.
@@ -193,6 +266,7 @@ typedef struct {
     size_t pos;
     int left;
     bool greeted;
+    bool answered;
     uint32_t next_first;
     uint64_t id;
     uint64_t stored;
@@ -213,6 +287,13 @@ static void put_path(Peer *p)
     size_t n = strlen(path);
     memcpy(p->data + p->len, path, n);
     p->len += n;
+    if (rnd(8) == 0) {
+        // The longest path there is.
+        p->len -= n;
+        for (int i = 0; i < NXB_PATH_MAX; i++)
+            p->data[p->len++] = i % (NXB_NAME_MAX_UTF16 + 1) == 0 ? '/' : 'd';
+        return;
+    }
     if (rnd(20) == 0) {
         n = rnd(2000);
         memset(p->data + p->len, 'b', n);
@@ -222,7 +303,7 @@ static void put_path(Peer *p)
 
 static void make_request(Peer *p)
 {
-    unsigned kind = p->greeted ? 2 + rnd(11) : 1;
+    unsigned kind = p->greeted ? 2 + rnd(15) : 1;
     p->len = NXB_HEADER_LEN;
     p->pos = 0;
     uint64_t id = rnd(20) == 0 ? rnd(5) : p->id;
@@ -264,6 +345,26 @@ static void make_request(Peer *p)
         put(p, rnd(10) == 0 ? UINT64_MAX - rnd(100) : rnd(1000), 8);
         put(p, rnd(10) == 0 ? 0xFFFFFFFF : rnd(1500), 4);
         break;
+    case 13:
+    case 15:
+        put_path(p);
+        break;
+    case 14: {
+        size_t at = p->len;
+        put(p, 0, 2);
+        put_path(p);
+        size_t n = rnd(20) == 0 ? rnd(65536) : p->len - at - 2;
+        p->data[at] = (uint8_t)n;
+        p->data[at + 1] = (uint8_t)(n >> 8);
+        put_path(p);
+        break;
+    }
+    case 16:
+        put(p, rnd(3) * 1000, 8);
+        put(p, 0, 8);
+        put(p, rnd(5) == 0 ? 8 : 7, 8);
+        put_path(p);
+        break;
     case 8:
     case 11:
     case 12:
@@ -286,7 +387,8 @@ static void make_request(Peer *p)
 static bool peer_recv(void *ctx, void *buf, size_t len)
 {
     Peer *p = ctx;
-    if (p->pos == p->len) {
+    if (p->answered) {
+        p->answered = false;
         if (p->left-- == 0)
             return false;
         make_request(p);
@@ -315,11 +417,11 @@ static bool peer_send(void *ctx, const void *buf, size_t len)
     assert(get(f, 4) == len - NXB_HEADER_LEN);
     assert(f[9] == 1);
     assert(memcmp(f + 4, p->data + 4, 5) == 0); // Same id and kind.
-    p->pos = p->len;
+    p->answered = true;
     p->greeted = true;
     if (get(f + 12, 2) != 0)
         return true;
-    if (f[8] == 7) {
+    if (f[8] == 7 || f[8] == 16) {
         p->id = get(f + 14, 8);
         p->stored = 0;
     } else if (f[8] == 8) {
@@ -351,11 +453,12 @@ int main(void)
         peer.len = peer.pos = 0;
         peer.left = 1 + (int)rnd(60);
         peer.greeted = false;
+        peer.answered = true;
         nxb_server_run(&server, &stream);
         assert(!g_dir_open);
     }
     // Otherwise the requests were too damaged to test much.
-    assert(g_commits > 50 && g_reads > 100 && g_pages > 100);
+    assert(g_commits > 50 && g_reads > 100 && g_pages > 100 && g_moves > 100);
     printf("server: ok (%u stored, %u reads, %u pages)\n", g_commits, g_reads, g_pages);
     return 0;
 }

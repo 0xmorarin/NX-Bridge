@@ -82,18 +82,44 @@ pub fn upload<S: Store>(
     path: &str,
     max_retries: u32,
 ) -> Result<Report, UploadError> {
+    send(remote, source, path, None, max_retries)
+}
+
+/// Like [`upload`], but takes the place of the file that exists at `path` and
+/// has the given [version](crate::Meta::version). The old file stays until the
+/// new one is complete, and moves to the console's trash then.
+pub fn replace<S: Store>(
+    remote: &mut S,
+    source: &Path,
+    path: &str,
+    version: u64,
+    max_retries: u32,
+) -> Result<Report, UploadError> {
+    send(remote, source, path, Some(version), max_retries)
+}
+
+fn send<S: Store>(
+    remote: &mut S,
+    source: &Path,
+    path: &str,
+    old_version: Option<u64>,
+    max_retries: u32,
+) -> Result<Report, UploadError> {
     let mut file = open(source)?;
     let before = file.metadata()?;
     let modified = before.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
     let modified = modified.map_or(0, |d| d.as_secs());
 
-    let id = retrying(remote, max_retries, |r| r.begin(path, before.len(), modified))?;
+    let id = retrying(remote, max_retries, |r| match old_version {
+        None => r.begin(path, before.len(), modified),
+        Some(version) => r.begin_replacing(path, version, before.len(), modified),
+    })?;
     let result = transfer(remote, &mut file, id, path, before.len(), max_retries).and_then(|report| {
         let after = file.metadata()?;
         if (after.len(), after.modified().ok()) != (before.len(), before.modified().ok()) {
             return Err(UploadError::SourceChanged);
         }
-        commit(remote, id, path, before.len(), max_retries)?;
+        commit(remote, id, path, old_version, before.len(), max_retries)?;
         Ok(report)
     });
     if result.is_err() {
@@ -155,16 +181,18 @@ fn commit<S: Store>(
     remote: &mut S,
     id: u64,
     path: &str,
+    old_version: Option<u64>,
     len: u64,
     max_retries: u32,
 ) -> Result<(), RemoteError> {
     let mut first = true;
     retrying(remote, max_retries, |r| {
         // If the reply was lost, the file may be in place already. Only a
-        // commit makes the id disappear while the transfer is still wanted.
+        // commit makes the id disappear while the transfer is still wanted, or a
+        // restart of the console, after which the old file is still there.
         if !std::mem::take(&mut first) && r.stored(id) == Err(RemoteError::NotFound) {
             return match r.stat(path)? {
-                meta if meta.len == len => Ok(()),
+                meta if meta.len == len && Some(meta.version) != old_version => Ok(()),
                 _ => Err(RemoteError::Failed(format!("could not confirm that {path} was stored"))),
             };
         }

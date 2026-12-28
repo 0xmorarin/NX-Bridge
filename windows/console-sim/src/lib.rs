@@ -66,6 +66,10 @@ struct Platform {
     temp_read: Option<unsafe extern "C" fn(&mut Host, u64, *mut u8, usize) -> FsResult>,
     temp_commit: Option<unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult>,
     temp_discard: Option<unsafe extern "C" fn(&mut Host)>,
+    create_dir: Option<unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult>,
+    rename: Option<unsafe extern "C" fn(&mut Host, *const c_char, *const c_char) -> FsResult>,
+    save: Option<unsafe extern "C" fn(&mut Host, *const c_char, *const u8, usize) -> FsResult>,
+    remove: Option<unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult>,
     hash_begin: unsafe extern "C" fn(&mut Host),
     hash_update: unsafe extern "C" fn(&mut Host, *const u8, usize),
     hash_end: unsafe extern "C" fn(&mut Host, &mut [u8; 32]),
@@ -125,6 +129,9 @@ pub struct Knobs {
     pub free: AtomicU64,
     /// Damage the next data that is written.
     pub decay: AtomicBool,
+    /// Changes to the storage that still work. All later ones fail, as if the
+    /// power had been cut.
+    pub changes: AtomicU64,
 }
 
 struct Host {
@@ -139,6 +146,15 @@ impl Host {
     unsafe fn path(&self, path: *const c_char) -> PathBuf {
         let path = unsafe { CStr::from_ptr(path) }.to_str().expect("paths are checked before use");
         self.root.join(path.strip_prefix('/').expect("paths are checked before use"))
+    }
+
+    /// Uses up one change to the storage.
+    fn change(&self) -> io::Result<()> {
+        self.knobs
+            .changes
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .map(drop)
+            .map_err(|_| io::Error::other("no power"))
     }
 
     fn temp_path(&self) -> PathBuf {
@@ -233,7 +249,9 @@ unsafe extern "C" fn temp_create(host: &mut Host, len: u64) -> FsResult {
         return FsResult::NoSpace;
     }
     let path = host.temp_path();
-    let file = fs::create_dir_all(path.parent().unwrap())
+    let file = host
+        .change()
+        .and_then(|()| fs::create_dir_all(path.parent().unwrap()))
         .and_then(|()| File::options().read(true).write(true).create(true).truncate(true).open(path))
         .and_then(|f| f.set_len(len).map(|()| f));
     answer(file.map(|f| host.temp = Some(f)))
@@ -270,7 +288,7 @@ unsafe extern "C" fn temp_commit(host: &mut Host, path: *const c_char) -> FsResu
         return FsResult::AlreadyExists;
     }
     host.temp = None;
-    match fs::rename(host.temp_path(), path) {
+    match host.change().and_then(|()| fs::rename(host.temp_path(), path)) {
         Ok(()) => FsResult::Ok,
         Err(e) => {
             host.temp = File::options().read(true).write(true).open(host.temp_path()).ok();
@@ -281,7 +299,45 @@ unsafe extern "C" fn temp_commit(host: &mut Host, path: *const c_char) -> FsResu
 
 unsafe extern "C" fn temp_discard(host: &mut Host) {
     host.temp = None;
-    let _ = fs::remove_file(host.temp_path());
+    let _ = host.change().and_then(|()| fs::remove_file(host.temp_path()));
+}
+
+unsafe extern "C" fn create_dir(host: &mut Host, path: *const c_char) -> FsResult {
+    let path = unsafe { host.path(path) };
+    // Trying again does not use up a change.
+    if path.exists() {
+        return FsResult::AlreadyExists;
+    }
+    answer(host.change().and_then(|()| fs::create_dir(path)))
+}
+
+unsafe extern "C" fn rename(host: &mut Host, from: *const c_char, to: *const c_char) -> FsResult {
+    let (from, to) = unsafe { (host.path(from), host.path(to)) };
+    if to.exists() {
+        return FsResult::AlreadyExists;
+    }
+    answer(host.change().and_then(|()| fs::rename(from, to)))
+}
+
+unsafe extern "C" fn save(host: &mut Host, path: *const c_char, data: *const u8, len: usize) -> FsResult {
+    let path = unsafe { host.path(path) };
+    let data = unsafe { std::slice::from_raw_parts(data, len) };
+    // The file and its content are stored one after the other.
+    let result = host
+        .change()
+        .and_then(|()| fs::write(&path, b""))
+        .and_then(|()| host.change())
+        .and_then(|()| fs::write(&path, data));
+    answer(result)
+}
+
+unsafe extern "C" fn remove(host: &mut Host, path: *const c_char) -> FsResult {
+    let path = unsafe { host.path(path) };
+    if !path.exists() {
+        return FsResult::NotFound;
+    }
+    let result = host.change();
+    answer(result.and_then(|()| if path.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) }))
 }
 
 unsafe extern "C" fn hash_begin(host: &mut Host) {
@@ -331,23 +387,39 @@ pub struct Console {
 impl Console {
     /// Accepts anyone, without encryption.
     pub fn start(root: &Path, first_id: u64) -> io::Result<Self> {
-        Self::run(root, first_id, None, true)
+        Self::run(root, first_id, None, true, u64::MAX)
     }
 
     /// Like `start`, but stores nothing.
     pub fn start_read_only(root: &Path) -> io::Result<Self> {
-        Self::run(root, 1, None, false)
+        Self::run(root, 1, None, false, u64::MAX)
+    }
+
+    /// Like `start`, but the power fails after a number of changes to the
+    /// storage.
+    pub fn start_with(root: &Path, first_id: u64, changes: u64) -> io::Result<Self> {
+        Self::run(root, first_id, None, true, changes)
     }
 
     /// Accepts only paired computers.
     pub fn start_paired(root: &Path, first_id: u64, pairing: Pairing) -> io::Result<Self> {
-        Self::run(root, first_id, Some(pairing), true)
+        Self::run(root, first_id, Some(pairing), true, u64::MAX)
     }
 
-    fn run(root: &Path, first_id: u64, pairing: Option<Pairing>, writable: bool) -> io::Result<Self> {
+    fn run(
+        root: &Path,
+        first_id: u64,
+        pairing: Option<Pairing>,
+        writable: bool,
+        changes: u64,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        let knobs = Arc::new(Knobs { free: AtomicU64::new(32 << 30), decay: AtomicBool::new(false) });
+        let knobs = Arc::new(Knobs {
+            free: AtomicU64::new(32 << 30),
+            decay: AtomicBool::new(false),
+            changes: AtomicU64::new(changes),
+        });
         let host =
             Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };
         thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref(), writable));
@@ -370,6 +442,10 @@ fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<
         temp_read: writable.then_some(temp_read),
         temp_commit: writable.then_some(temp_commit),
         temp_discard: writable.then_some(temp_discard),
+        create_dir: writable.then_some(create_dir),
+        rename: writable.then_some(rename),
+        save: writable.then_some(save),
+        remove: writable.then_some(remove),
         hash_begin,
         hash_update,
         hash_end,

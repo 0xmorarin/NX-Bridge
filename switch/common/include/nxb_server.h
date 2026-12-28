@@ -22,6 +22,13 @@
 // Where platforms keep a file that is still being received.
 #define NXB_TEMP_PATH NXB_INTERNAL_DIR "/incoming.tmp"
 
+// Files and folders that were deleted or replaced. Each has a folder named
+// after its id, with "item" and "info", which holds 'D' or 'R' and the path
+// where the item was.
+#define NXB_TRASH_DIR NXB_INTERNAL_DIR "/trash"
+// Exists while a file is being replaced, and holds the id of the old version.
+#define NXB_REPLACING_PATH NXB_INTERNAL_DIR "/replacing"
+
 typedef enum {
     NxbFs_Ok = 0,
     NxbFs_NotFound,
@@ -70,6 +77,17 @@ typedef struct {
     // Deletes the received file, if there is one.
     void (*temp_discard)(void *ctx);
 
+    // These are available whenever temp_create is.
+    // Fails with NxbFs_AlreadyExists if anything exists there.
+    NxbFsResult (*create_dir)(void *ctx, const char *path);
+    // Moves a file or a folder with all it contains. Must fail if anything
+    // exists at to.
+    NxbFsResult (*rename)(void *ctx, const char *from, const char *to);
+    // Writes a small file and makes sure that it is stored.
+    NxbFsResult (*save)(void *ctx, const char *path, const void *data, size_t len);
+    // Deletes a file or an empty folder. Used only on the server's own ones.
+    NxbFsResult (*remove)(void *ctx, const char *path);
+
     // SHA-256, one calculation at a time.
     void (*hash_begin)(void *ctx);
     void (*hash_update)(void *ctx, const void *data, size_t len);
@@ -99,18 +117,27 @@ typedef struct {
     uint64_t upload_len;
     uint64_t upload_stored;
     bool upload_dirty;
+    // Whether it takes the place of the file with this version.
+    bool upload_replaces;
+    uint64_t upload_old_version;
     char upload_path[NXB_PATH_MAX + 1];
+
+    // NXB_REPLACING_PATH may exist.
+    bool replacing;
 
     char path[NXB_PATH_MAX + 1];
     char child[NXB_PATH_MAX + 1];
     char name[NXB_NAME_MAX + 1];
+    // Content of an "info" file.
+    char record[1 + NXB_PATH_MAX + 1];
 
     // Holds a request, then its reply.
     size_t len;
     uint8_t frame[NXB_HEADER_LEN + NXB_MAX_PAYLOAD];
 } NxbServer;
 
-// Also deletes what an interrupted upload left behind. first_id must be random,
+// Also deletes what an interrupted upload left behind, and puts back a file
+// whose replacement was interrupted. first_id must be random,
 // so that ids from before a restart are not taken for new ones.
 void nxb_server_init(NxbServer *s, const NxbPlatform *platform, uint64_t first_id);
 

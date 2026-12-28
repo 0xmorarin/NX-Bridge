@@ -89,18 +89,34 @@ pub trait Remote {
 /// Consoles that accept new files.
 ///
 /// A file is collected out of sight and appears at its path only when
-/// committed. There is no way to replace a file that exists.
+/// committed. Nothing is ever destroyed: what is deleted or replaced moves to
+/// the console's trash.
 pub trait Store: Remote {
     /// Prepares to store a file of `len` bytes, and returns an id for it.
     fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError>;
+    /// Like [`begin`](Self::begin), for a new version of a file that exists and
+    /// has the given [version](Meta::version). It stays until the commit.
+    fn begin_replacing(
+        &mut self,
+        path: &str,
+        version: u64,
+        len: u64,
+        modified: u64,
+    ) -> Result<u64, RemoteError>;
     /// Number of bytes stored so far.
     fn stored(&mut self, id: u64) -> Result<u64, RemoteError>;
     /// Adds `data`, which belongs at `offset`, the current end.
     fn append(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), RemoteError>;
     /// SHA-256 of a range, read back from the storage.
     fn check(&mut self, id: u64, offset: u64, len: u32) -> Result<Digest, RemoteError>;
-    /// Makes the complete file appear at its path, unless one exists there.
+    /// Makes the complete file appear at its path, unless another exists there.
     fn commit(&mut self, id: u64) -> Result<(), RemoteError>;
     /// Forgets the file and what was stored of it.
     fn abort(&mut self, id: u64) -> Result<(), RemoteError>;
+    /// Creates a folder in one that exists.
+    fn create_dir(&mut self, path: &str) -> Result<(), RemoteError>;
+    /// Moves a file or folder. Fails if anything exists at `to`.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError>;
+    /// Moves a file, or a folder with all it contains, to the trash.
+    fn trash(&mut self, path: &str) -> Result<(), RemoteError>;
 }

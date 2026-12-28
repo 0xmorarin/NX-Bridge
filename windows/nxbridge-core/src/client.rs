@@ -204,6 +204,35 @@ impl<C: Connect> Store for Client<C> {
         Ok(u64::from_le_bytes(body.try_into().unwrap()))
     }
 
+    fn begin_replacing(
+        &mut self,
+        path: &str,
+        version: u64,
+        len: u64,
+        modified: u64,
+    ) -> Result<u64, RemoteError> {
+        let payload =
+            [&len.to_le_bytes(), &modified.to_le_bytes(), &version.to_le_bytes(), path.as_bytes()].concat();
+        let body = self.request(Kind::Replace, payload, 8..=8)?;
+        Ok(u64::from_le_bytes(body.try_into().unwrap()))
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), RemoteError> {
+        self.request(Kind::CreateDir, path.into(), 0..=0).map(drop)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError> {
+        let Ok(from_len) = u16::try_from(from.len()) else {
+            return Err(RemoteError::Failed("the path is too long".into()));
+        };
+        let payload = [&from_len.to_le_bytes(), from.as_bytes(), to.as_bytes()].concat();
+        self.request(Kind::Move, payload, 0..=0).map(drop)
+    }
+
+    fn trash(&mut self, path: &str) -> Result<(), RemoteError> {
+        self.request(Kind::Trash, path.into(), 8..=8).map(drop)
+    }
+
     fn stored(&mut self, id: u64) -> Result<u64, RemoteError> {
         let body = self.request(Kind::Stored, id.to_le_bytes().into(), 8..=8)?;
         Ok(u64::from_le_bytes(body.try_into().unwrap()))

@@ -35,10 +35,14 @@ pub enum Kind {
     Check = 10,
     Commit = 11,
     Abort = 12,
+    CreateDir = 13,
+    Move = 14,
+    Trash = 15,
+    Replace = 16,
 }
 
 impl Kind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 16] = [
         Self::Hello,
         Self::Ping,
         Self::Stat,
@@ -51,6 +55,10 @@ impl Kind {
         Self::Check,
         Self::Commit,
         Self::Abort,
+        Self::CreateDir,
+        Self::Move,
+        Self::Trash,
+        Self::Replace,
     ];
 
     fn from_byte(b: u8) -> Option<Self> {

@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use console_sim::Console;
 use nxbridge_core::{
-    Client, Connect, DownloadError, Options, Remote, RemoteError, Store, UploadError, download, list, upload,
+    Client, Connect, DownloadError, Options, Remote, RemoteError, Store, UploadError, download, list,
+    replace, upload,
 };
 use tempfile::TempDir;
 
@@ -225,6 +226,10 @@ fn the_internal_directory_cannot_be_seen_or_changed() {
         assert_eq!(c.stat(&file), Err(RemoteError::NotFound));
         assert_eq!(c.read_at(&file, 0, 0, &mut [0; 8]), Err(RemoteError::NotFound));
         assert_eq!(c.list_page(dir, 0), Err(RemoteError::NotFound));
+        assert!(c.trash(dir).is_err() && c.trash(&file).is_err());
+        assert!(c.rename(&file, "/stolen").is_err() && c.rename("/visible", &file).is_err());
+        assert!(c.rename(dir, "/stolen").is_err() && c.create_dir(&format!("{dir}/sub")).is_err());
+        assert!(c.begin_replacing(&file, 0, 1, 0).is_err());
         for path in [dir.to_string(), format!("{dir}/new")] {
             assert!(matches!(c.begin(&path, 1, 0), Err(RemoteError::Failed(_))), "{path}");
         }
@@ -242,6 +247,8 @@ fn paths_cannot_leave_the_sd_card() {
         assert!(c.stat(path).is_err(), "{path:?}");
         assert!(c.begin(path, 1, 0).is_err(), "{path:?}");
         assert!(c.read_at(path, 0, 0, &mut [0; 8]).is_err(), "{path:?}");
+        assert!(c.trash(path).is_err() && c.create_dir(path).is_err(), "{path:?}");
+        assert!(c.rename(path, "/ok").is_err() && c.rename("/ok", path).is_err(), "{path:?}");
     }
     c.ping().unwrap();
 }
@@ -307,6 +314,12 @@ fn a_read_only_console_stores_nothing() {
     let mut c = Client::new(Cutting { addr: console.addr, budgets: vec![usize::MAX], next: 0 });
     c.reconnect().unwrap();
     assert!(matches!(c.begin("/new", 1, 0), Err(RemoteError::Failed(why)) if why.contains("turned off")));
+    fs::write(sd.path().join("f"), b"f").unwrap();
+    assert!(c.trash("/f").is_err() && c.rename("/f", "/g").is_err() && c.create_dir("/d").is_err());
+    let version = c.stat("/f").unwrap().version;
+    assert!(c.begin_replacing("/f", version, 1, 0).is_err());
+    assert_eq!(fs::read(sd.path().join("f")).unwrap(), b"f");
+    fs::remove_file(sd.path().join("f")).unwrap();
     for id in [0, 1] {
         assert_eq!(c.append(id, 0, b"x"), Err(RemoteError::NotFound));
         assert_eq!(c.commit(id), Err(RemoteError::NotFound));
@@ -314,6 +327,176 @@ fn a_read_only_console_stores_nothing() {
     }
     assert_eq!(names(&mut c, "/"), HashSet::new());
     assert!(sd.path().join("nxbridge/incoming.tmp").exists());
+}
+
+/// What is in the trash: why, where it was, and its content if it is a file.
+fn trash_of(sd: &Path) -> Vec<(char, String, Option<Vec<u8>>)> {
+    let Ok(dir) = fs::read_dir(sd.join("nxbridge/trash")) else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in dir {
+        let entry = entry.unwrap().path();
+        if entry.join("item").exists() {
+            let info = fs::read_to_string(entry.join("info")).unwrap();
+            found.push((info.chars().next().unwrap(), info[1..].into(), fs::read(entry.join("item")).ok()));
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn folders_and_files_can_be_moved() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let at = |p: &str| b.sd.path().join(p);
+    c.create_dir("/a").unwrap();
+    c.create_dir("/a/新しい").unwrap();
+    assert_eq!(c.create_dir("/a"), Err(RemoteError::AlreadyExists));
+    assert_eq!(c.create_dir("/missing/b"), Err(RemoteError::NotFound));
+    fs::write(at("a/新しい/f"), b"f").unwrap();
+    fs::write(at("keep"), b"keep").unwrap();
+
+    c.rename("/a/新しい", "/b").unwrap();
+    c.rename("/b/f", "/b/g").unwrap();
+    assert_eq!(fs::read(at("b/g")).unwrap(), b"f");
+    assert_eq!(c.rename("/b/g", "/keep"), Err(RemoteError::AlreadyExists));
+    assert_eq!(c.rename("/none", "/x"), Err(RemoteError::NotFound));
+    assert!(matches!(c.rename("/b", "/b/c"), Err(RemoteError::Failed(why)) if why.contains("into itself")));
+    c.rename("/b", "/bc").unwrap();
+    assert_eq!(fs::read(at("keep")).unwrap(), b"keep");
+    assert_eq!(names(&mut c, "/"), HashSet::from(["a".into(), "bc".into(), "keep".into()]));
+}
+
+#[test]
+fn deleted_things_move_to_the_trash() {
+    let b = Bench::new();
+    let mut c = b.client();
+    fs::create_dir_all(b.sd.path().join("d/e")).unwrap();
+    fs::write(b.sd.path().join("d/e/f"), b"inside").unwrap();
+    for content in [b"1", b"2"] {
+        fs::write(b.sd.path().join("f"), content).unwrap();
+        c.trash("/f").unwrap();
+    }
+    c.trash("/d").unwrap();
+    assert_eq!(c.trash("/f"), Err(RemoteError::NotFound));
+    assert_eq!(names(&mut c, "/"), HashSet::new());
+    let trash = trash_of(b.sd.path());
+    assert_eq!(
+        trash,
+        [
+            ('D', "/d".into(), None),
+            ('D', "/f".into(), Some(b"1".into())),
+            ('D', "/f".into(), Some(b"2".into())),
+        ]
+    );
+}
+
+#[test]
+fn a_replaced_file_moves_to_the_trash() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let file = b.sd.path().join("f");
+    fs::write(&file, b"old").unwrap();
+    let version = c.stat("/f").unwrap().version;
+    replace(&mut c, &b.source(b"newer"), "/f", version, 2).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"newer");
+    assert_eq!(trash_of(b.sd.path()), [('R', "/f".into(), Some(b"old".into()))]);
+
+    // Neither a file nobody has seen nor a folder is replaced.
+    let source = b.source(b"x");
+    let result = replace(&mut c, &source, "/f", version, 2);
+    assert!(matches!(result, Err(UploadError::Remote(RemoteError::Changed))));
+    let version = c.stat("/f").unwrap().version;
+    let id = c.begin_replacing("/f", version, 0, 0).unwrap();
+    fs::write(&file, b"changed meanwhile").unwrap();
+    assert_eq!(c.commit(id), Err(RemoteError::Changed));
+    c.abort(id).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"changed meanwhile");
+    assert_eq!(c.begin_replacing("/none", 0, 0, 0), Err(RemoteError::NotFound));
+    c.create_dir("/d").unwrap();
+    assert!(c.begin_replacing("/d", 0, 0, 0).is_err());
+    assert_eq!(trash_of(b.sd.path()).len(), 1);
+}
+
+#[test]
+fn a_replacement_survives_a_cut_at_every_byte() {
+    let b = Bench::new();
+    let source = b.source(b"new");
+    for cut in 38..500 {
+        let name = format!("{cut}.bin");
+        // Of the same length, so that only the version tells them apart.
+        fs::write(b.sd.path().join(&name), b"old").unwrap();
+        let version = b.client().stat(&format!("/{name}")).unwrap().version;
+        replace(&mut b.cut_after(vec![cut, usize::MAX]), &source, &format!("/{name}"), version, 3)
+            .unwrap_or_else(|e| panic!("cut after {cut} bytes: {e}"));
+        assert_eq!(fs::read(b.sd.path().join(name)).unwrap(), b"new");
+    }
+    assert_eq!(trash_of(b.sd.path()).len(), 500 - 38);
+}
+
+/// Starts the console again and connects to it.
+fn restart(sd: &Path, first_id: u64) -> Client<Cutting> {
+    let console = Console::start(sd, first_id).unwrap();
+    let mut c = Client::new(Cutting { addr: console.addr, budgets: vec![usize::MAX], next: 0 });
+    c.reconnect().unwrap();
+    c
+}
+
+#[test]
+fn losing_power_never_loses_a_file() {
+    let mut outcomes = HashSet::new();
+    let mut gaps = 0;
+    for changes in 0..40 {
+        for again in [None, Some(0), Some(1), Some(2)] {
+            let b = Bench::new();
+            let at = |p: &str| b.sd.path().join(p);
+            fs::write(at("replaced"), b"old").unwrap();
+            fs::create_dir(at("deleted")).unwrap();
+            fs::write(at("deleted/f"), b"inside").unwrap();
+            let mut c = b.client();
+            let version = c.stat("/replaced").unwrap().version;
+            b.console.knobs.changes.store(changes, Ordering::SeqCst);
+            let replaced = replace(&mut c, &b.source(b"new"), "/replaced", version, 0).is_ok();
+            let deleted = c.trash("/deleted").is_ok();
+
+            gaps += u32::from(!at("replaced").exists());
+
+            // Power may be lost once more while the console recovers.
+            if let Some(changes) = again {
+                Console::start_with(b.sd.path(), 5000, changes).unwrap();
+                Client::new(Cutting {
+                    addr: Console::start_with(b.sd.path(), 6000, changes).unwrap().addr,
+                    budgets: vec![usize::MAX],
+                    next: 0,
+                })
+                .reconnect()
+                .unwrap();
+            }
+            let mut c = restart(b.sd.path(), 7000);
+            let why = format!("after {changes} changes, then {again:?}");
+            let now = fs::read(at("replaced")).unwrap_or_else(|e| panic!("{why}: {e}"));
+            let trash = trash_of(b.sd.path());
+            let old_in_trash = trash.contains(&('R', "/replaced".into(), Some(b"old".into())));
+            match &now[..] {
+                b"new" => assert!(old_in_trash, "{why}"),
+                b"old" => assert!(!replaced && !old_in_trash, "{why}"),
+                _ => panic!("{why}: damaged"),
+            }
+            let in_trash = trash.contains(&('D', "/deleted".into(), None));
+            assert_ne!(at("deleted/f").exists(), in_trash, "{why}");
+            assert!(!deleted || in_trash, "{why}");
+            assert!(!at("nxbridge/replacing").exists() && !at("nxbridge/incoming.tmp").exists(), "{why}");
+
+            // Everything still works.
+            let version = c.stat("/replaced").unwrap().version;
+            replace(&mut c, &b.source(b"third"), "/replaced", version, 0).unwrap();
+            outcomes.insert((now, replaced, deleted));
+        }
+    }
+    // Power was lost before, between, and after both changes, and while neither
+    // version was in place.
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert!(gaps > 0);
 }
 
 #[test]
@@ -367,7 +550,7 @@ fn malformed_requests_end_the_connection() {
     ends(&[&[0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]], 0); // no greeting
     ends(&[&hello, &hello], 1);
     ends(&[&hello, &[0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 2, 0, 0, 0]], 1); // too long
-    ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 13, 0, 0, 0]], 1); // unknown kind
+    ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 17, 0, 0, 0]], 1); // unknown kind
     ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 2, 1, 0, 0]], 1); // a reply
     ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 1, 0]], 1); // reserved
     ends(&[&hello, &[7, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0], &[0; 7]], 1); // short
