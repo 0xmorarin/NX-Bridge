@@ -299,7 +299,8 @@ static bool handle_volume(NxbServer *s)
 
 static void upload_drop(NxbServer *s)
 {
-    s->platform->temp_discard(s->platform->ctx);
+    if (s->platform->temp_create != NULL)
+        s->platform->temp_discard(s->platform->ctx);
     s->upload_id = 0;
 }
 
@@ -309,6 +310,8 @@ static bool handle_begin(NxbServer *s)
     uint64_t len = get_le(payload(s), 8);
     NxbFileInfo info = {0};
 
+    if (p->temp_create == NULL)
+        return fail(s, Status_Refused, "storing files is turned off on the console");
     // The time of modification, at 8, cannot be set on the console.
     if (!take_path(s, 16))
         return false;

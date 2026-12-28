@@ -3,7 +3,7 @@
   "program_id": "0x42004E5842524700",
   "program_id_range_min": "0x42004E5842524700",
   "program_id_range_max": "0x42004E5842524700",
-  "main_thread_stack_size": "0x00004000",
+  "main_thread_stack_size": "0x00010000",
   "main_thread_priority": 49,
   "default_cpu_id": 3,
   "is_retail": true,
@@ -14,6 +14,7 @@
     "permissions": "0x0000000000200000"
   },
   "service_access": [
+    "bsd:u",
     "fsp-srv",
     "set:sys"
   ],
@@ -37,6 +38,7 @@
         "svcQueryMemory": "0x06",
         "svcExitProcess": "0x07",
         "svcSleepThread": "0x0b",
+        "svcCreateTransferMemory": "0x15",
         "svcCloseHandle": "0x16",
         "svcArbitrateLock": "0x1a",
         "svcArbitrateUnlock": "0x1b",
@@ -46,7 +48,8 @@
         "svcSendSyncRequest": "0x21",
         "svcBreak": "0x26",
         "svcReturnFromException": "0x28",
-        "svcGetInfo": "0x29"
+        "svcGetInfo": "0x29",
+        "svcUnmapTransferMemory": "0x52"
       }
     },
     {
