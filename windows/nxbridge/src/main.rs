@@ -13,8 +13,8 @@ usage:
       for example as E:\\
   nxbridge connect <address> [<letter>]
       Show the SD card of a paired console as a read-only drive.
-      The console's address is in its internet settings. It is remembered for
-      nxbridge-tray, which keeps the drive available in the background.";
+      The console's address is in its internet settings. Use this if
+      nxbridge-tray, which does the same in the background, does not find it.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

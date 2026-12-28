@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use console_sim::{Console, Pairing};
-use nxbridge::{Settings, Status, Timing, keep_connected, pair};
+use nxbridge::{Settings, Status, Timing, ask, keep_connected, pair};
 use nxbridge_core::Remote;
 use nxbridge_drive::{Drive, MountError, MountOptions};
 use tempfile::TempDir;
@@ -121,10 +121,10 @@ fn the_drive_follows_the_console() {
             assert_eq!(client.stat("/hello.txt").unwrap().len, 5);
             Ok((FakeDrive(events.clone()), "X:".to_string()))
         };
-        keep_connected(&settings, &TIMING, &stopped, mount, |s| report.send(s.clone()).unwrap());
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
     });
 
-    assert!(is_waiting(next(&statuses), "address is not known"));
+    assert!(is_waiting(next(&statuses), "no console was found"));
     f.settings.set_address(f.cable.addr).unwrap();
     assert_eq!(next(&statuses), Status::Connected("X:".into()));
     // It stays while nothing happens.
@@ -152,7 +152,7 @@ fn a_short_interruption_keeps_the_drive() {
     let settings = f.settings.clone();
     let worker = thread::spawn(move || {
         let mount = |_| Ok((FakeDrive(events.clone()), "X:".to_string()));
-        keep_connected(&settings, &TIMING, &stopped, mount, |s| report.send(s.clone()).unwrap());
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
     });
     assert_eq!(next(&statuses), Status::Connected("X:".into()));
     for _ in 0..3 {
@@ -168,6 +168,50 @@ fn a_short_interruption_keeps_the_drive() {
 }
 
 #[test]
+fn a_console_that_moved_is_found() {
+    let f = paired();
+    // Neither the remembered place nor the first answer is the console.
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let impostor = TcpListener::bind("127.0.0.1:0").unwrap();
+    let places = vec![impostor.local_addr().unwrap(), f.cable.addr];
+    thread::spawn(move || impostor.incoming().for_each(drop));
+    f.settings.set_address(nobody).unwrap();
+
+    let (stop, stopped) = channel();
+    let (report, statuses) = channel();
+    let settings = f.settings.clone();
+    let worker = thread::spawn(move || {
+        let mount = |_| Ok(((), "X:".to_string()));
+        let search = || places.clone();
+        keep_connected(&settings, &TIMING, &stopped, search, mount, |s| report.send(s.clone()).unwrap());
+    });
+    assert_eq!(next(&statuses), Status::Connected("X:".into()));
+    assert_eq!(f.settings.address().unwrap(), Some(f.cable.addr));
+    drop(stop);
+    worker.join().unwrap();
+}
+
+#[test]
+fn only_proper_answers_count() {
+    let device = |answer: &'static [u8]| {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buf = [0; 64];
+            let (len, from) = socket.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..len], b"NXBRIDGE-FIND-1\0");
+            for _ in 0..2 {
+                socket.send_to(answer, from).unwrap();
+            }
+        });
+        addr
+    };
+    let console = device(b"NXBRIDGE-HERE-1\0");
+    let targets = [device(b"NXBRIDGE-HERE-1\0 and more"), device(b""), device(b"NXBRIDGE-FIND-1\0"), console];
+    assert_eq!(ask(&targets, Duration::from_millis(500)).unwrap(), [console]);
+}
+
+#[test]
 fn problems_are_reported_once() {
     let home = TempDir::new().unwrap();
     let settings = Settings::open_in(home.path().into()).unwrap();
@@ -175,7 +219,7 @@ fn problems_are_reported_once() {
     let (report, statuses) = channel();
     let worker = thread::spawn(move || {
         let mount = |_| -> Result<((), String), MountError> { unreachable!() };
-        keep_connected(&settings, &TIMING, &stopped, mount, |s| report.send(s.clone()).unwrap());
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
     });
     assert!(is_waiting(next(&statuses), "no console is paired"));
     thread::sleep(TIMING.retry * 5);
@@ -198,7 +242,7 @@ fn a_real_drive_comes_and_goes() {
             let place = drive.mount_point();
             Ok((drive, place))
         };
-        keep_connected(&settings, &TIMING, &stopped, mount, |s| report.send(s.clone()).unwrap());
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |s| report.send(s.clone()).unwrap());
     });
     for _ in 0..2 {
         let Status::Connected(place) = next(&statuses) else { panic!("not connected") };

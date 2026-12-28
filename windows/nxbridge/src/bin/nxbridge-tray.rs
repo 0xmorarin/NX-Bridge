@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nxbridge::{Instance, Settings, Status, Timing, keep_connected};
+use nxbridge::{Instance, Settings, Status, Timing, keep_connected, search};
 use nxbridge_drive::{Drive, MountOptions};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -182,7 +182,7 @@ fn main() {
             let place = drive.mount_point();
             Ok((drive, place))
         };
-        keep_connected(&settings, &Timing::default(), &stopped, mount, |status| {
+        keep_connected(&settings, &Timing::default(), &stopped, search, mount, |status| {
             STATE.lock().unwrap().status = status.clone();
             unsafe { PostMessageW(target as HWND, WM_STATUS, 0, 0) };
         });

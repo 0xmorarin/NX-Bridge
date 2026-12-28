@@ -18,8 +18,8 @@ pub const PORT: u16 = 28771;
 pub enum ConnectError {
     /// This computer is not paired with any console.
     NothingPaired,
-    /// It is not known where the console is.
-    NoAddress,
+    /// No console answered, and none has been used before.
+    NotFound,
     /// The console is off, asleep or elsewhere.
     Unreachable,
     /// What answered is not a console paired with this computer.
@@ -31,7 +31,7 @@ impl fmt::Display for ConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NothingPaired => f.write_str("no console is paired with this computer yet"),
-            Self::NoAddress => f.write_str("the console's address is not known yet"),
+            Self::NotFound => f.write_str("no console was found in this network"),
             Self::Unreachable => f.write_str("the console cannot be reached"),
             Self::Refused(why) => write!(f, "this console and this computer are not paired ({why})"),
             Self::Local(e) => e.fmt(f),
@@ -151,12 +151,16 @@ impl Default for Timing {
 /// Shows a drive whenever the console can be reached, until `stop` receives
 /// something or is closed.
 ///
+/// `search` returns where consoles may be. The place where one was last found
+/// is tried as well, since some networks do not let devices search.
+///
 /// `mount` creates the drive and says where it is. Dropping what it returns has
 /// to remove the drive. `report` is called when the status changes.
 pub fn keep_connected<D>(
     settings: &Settings,
     timing: &Timing,
     stop: &Receiver<()>,
+    mut search: impl FnMut() -> Vec<SocketAddr>,
     mut mount: impl FnMut(Shared<TlsConnector>) -> Result<(D, String), MountError>,
     mut report: impl FnMut(&Status),
 ) {
@@ -168,13 +172,30 @@ pub fn keep_connected<D>(
         }
     };
     let stops_within = |time| !matches!(stop.recv_timeout(time), Err(RecvTimeoutError::Timeout));
-    let connect = || {
+    let mut connect = || {
         // Read again each time, since pairing happens in another program.
         if settings.consoles()?.is_empty() {
             return Err(ConnectError::NothingPaired);
         }
-        let addr = settings.address()?.ok_or(ConnectError::NoAddress)?;
-        find_console(settings, addr, timing.timeout)
+        let known = settings.address()?;
+        let mut places = search();
+        if let Some(known) = known {
+            // It goes first if it answered, and last if it did not.
+            let answered = places.contains(&known);
+            places.retain(|p| *p != known);
+            places.insert(if answered { 0 } else { places.len() }, known);
+        }
+        let mut result = Err(ConnectError::NotFound);
+        for place in places {
+            result = find_console(settings, place, timing.timeout);
+            if result.is_ok() {
+                if known != Some(place) {
+                    settings.set_address(place)?;
+                }
+                break;
+            }
+        }
+        result
     };
     loop {
         match connect() {
