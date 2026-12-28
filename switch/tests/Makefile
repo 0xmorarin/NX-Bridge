@@ -16,9 +16,10 @@ build/test_server: test_server.c $(wildcard ../common/source/*.c ../common/inclu
 	$(CC) $(CFLAGS) test_server.c ../common/source/nxb_path.c ../common/source/nxb_server.c -o $@
 
 # The network code of the system module, with stand-ins for the system's headers.
+# _FORTIFY_SOURCE would call other functions than those that are wrapped.
 build/test_net: test_net.c $(wildcard fake/*.h ../sysmodule/source/net.*) ../common/source/nxb_gate.c ../common/include/nxb_gate.h
 	mkdir -p build
-	$(CC) $(CFLAGS) -D_GNU_SOURCE -Ifake -I../sysmodule/source test_net.c ../sysmodule/source/net.c ../common/source/nxb_gate.c -lpthread \
+	$(CC) $(CFLAGS) -U_FORTIFY_SOURCE -D_GNU_SOURCE -Ifake -I../sysmodule/source test_net.c ../sysmodule/source/net.c ../common/source/nxb_gate.c -lpthread \
 		-Wl,--wrap=accept,--wrap=poll,--wrap=send,--wrap=setsockopt -o $@
 
 clean:

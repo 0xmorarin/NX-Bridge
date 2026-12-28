@@ -134,7 +134,9 @@ fn an_incomplete_identity_is_replaced_only_before_the_first_pairing() {
     assert_eq!(a.identity().unwrap().cert(), old.cert());
     b.identity().unwrap();
     let at = |name: &str| dir_a.path().join(name);
-    let mix_up = || fs::copy(dir_b.path().join("identity.key"), at("identity.key")).unwrap();
+    let mix_up = || {
+        fs::copy(dir_b.path().join("identity.key"), at("identity.key")).unwrap();
+    };
     mix_up();
     let new = a.identity().unwrap();
     assert!(new.is_complete() && new.cert() != old.cert());
@@ -145,7 +147,7 @@ fn an_incomplete_identity_is_replaced_only_before_the_first_pairing() {
     let list = fs::read(sd.path().join("nxbridge/paired.bin")).unwrap();
     let key = fs::read(at("identity.key")).unwrap();
     let missing = || fs::remove_file(at("identity.crt")).unwrap();
-    let damage: [&dyn Fn(); 2] = [&|| drop(mix_up()), &missing];
+    let damage: [&dyn Fn(); 2] = [&mix_up, &missing];
     for damage in damage {
         damage();
         assert!(a.identity().is_err() && pair(&a, sd.path()).is_err() && unpair(&a, sd.path()).is_err());
