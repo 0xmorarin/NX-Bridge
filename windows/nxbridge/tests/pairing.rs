@@ -220,3 +220,16 @@ fn other_folders_and_damaged_lists_are_left_alone() {
     assert_eq!(fs::read(&list).unwrap(), [1; 256]);
     assert!(settings.consoles().unwrap().is_empty());
 }
+
+#[test]
+fn the_folder_for_backups_can_be_chosen() {
+    let dir = TempDir::new().unwrap();
+    let settings = Settings::open_in(dir.path().into()).unwrap();
+    let (first, is_chosen) = settings.backup_folder().unwrap();
+    assert!(first.is_absolute() && !is_chosen);
+    settings.set_backup_folder(r"X:\セーブ").unwrap();
+    assert_eq!(settings.backup_folder().unwrap(), (r"X:\セーブ".into(), true));
+    // One that depends on where a program was started could be anywhere.
+    settings.set_backup_folder("backups").unwrap();
+    assert_eq!(settings.backup_folder().unwrap(), (first, false));
+}

@@ -1,9 +1,12 @@
 //! The window for pairing consoles, naming them and seeing their state.
 #![windows_subsystem = "windows"]
 
+mod backups;
+mod folder_dialog;
 mod fonts;
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use backups::Backups;
 use eframe::egui::{self, Color32};
 use nxbridge::{
     Autostart, LANGUAGES, Overview, Problem, Settings, Status, Texts, cards, default_name, is_running, pair,
@@ -47,6 +51,7 @@ struct App {
     names: HashMap<Fingerprint, String>,
     /// The console that the user is asked about.
     removing: Option<Fingerprint>,
+    backups: Backups,
     fonts: Vec<&'static str>,
     is_language_open: bool,
     problem: Option<String>,
@@ -65,7 +70,7 @@ fn autostart() -> io::Result<Autostart> {
 }
 
 /// Opens a drive or an address the way the user is used to.
-fn open(what: &str) -> io::Result<()> {
+fn open(what: impl AsRef<OsStr>) -> io::Result<()> {
     Command::new("explorer").arg(what).spawn().map(drop)
 }
 
@@ -105,6 +110,7 @@ impl App {
         });
         let texts = Texts::new(&settings);
         Self {
+            backups: Backups::new(settings.clone(), context),
             settings,
             texts,
             shared,
@@ -119,6 +125,7 @@ impl App {
     /// Loads the fonts that the texts need. They are used from the next frame on.
     fn update_fonts(&mut self, context: &egui::Context) {
         let mut text: String = self.names.values().map(String::as_str).collect();
+        text += &self.backups.names();
         if self.is_language_open {
             text.extend(LANGUAGES.iter().map(|(_, name, _)| *name));
         }
@@ -167,7 +174,7 @@ impl App {
             .entry(console)
             .or_insert_with(|| settings.name(console).ok().flatten().unwrap_or_default());
         let mut result = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let label = ui.label(self.texts.get("name"));
             let edit = egui::TextEdit::singleline(name).hint_text(default_name(console)).desired_width(240.0);
             if ui.add(edit).labelled_by(label.id).lost_focus() {
@@ -178,7 +185,7 @@ impl App {
             if let Status::Connected(place) = status
                 && ui.button(format!("{} {place}", self.texts.get("open"))).clicked()
             {
-                result = Some(open(&format!("{place}\\")));
+                result = Some(open(format!("{place}\\")));
             }
             if self.removing != Some(console) && ui.button(self.texts.get("remove")).clicked() {
                 self.removing = Some(console);
@@ -301,6 +308,9 @@ impl eframe::App for App {
         let outside = lock(&self.shared).outside.clone();
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if let Some(problem) = self.backups.take_problem() {
+                    self.check(Err(problem));
+                }
                 if let Some(problem) = &self.problem {
                     ui.colored_label(ui.visuals().error_fg_color, problem);
                 }
@@ -308,6 +318,9 @@ impl eframe::App for App {
                 ui.add_space(16.0);
                 self.show_pairing(ui, &outside);
                 ui.add_space(16.0);
+                if self.backups.show(ui, &self.texts) {
+                    ui.add_space(16.0);
+                }
                 ui.separator();
                 self.show_settings(ui, &outside);
             });

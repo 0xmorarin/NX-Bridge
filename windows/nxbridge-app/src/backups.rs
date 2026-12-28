@@ -1,0 +1,281 @@
+//! The part of the window with the backups.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use eframe::egui;
+use nxbridge::{Settings, Texts, default_name};
+use nxbridge_backup::{Damage, Environment, Folders, Kind, Manifest, check, local_time};
+
+use crate::folder_dialog::choose_folder;
+
+const REFRESH: Duration = Duration::from_secs(5);
+
+/// A backup in the list.
+#[derive(Clone, PartialEq)]
+struct Listed {
+    folder: PathBuf,
+    /// `None` if its description is damaged.
+    about: Option<About>,
+}
+
+/// What the list shows of a [`Manifest`].
+#[derive(Clone, PartialEq)]
+struct About {
+    console: String,
+    time: String,
+    title: u64,
+    kind: Kind,
+    environment: Environment,
+    len: u64,
+}
+
+#[derive(Clone)]
+enum Check {
+    Running,
+    Done(Arc<Result<Manifest, Damage>>),
+}
+
+#[derive(Default)]
+struct State {
+    root: PathBuf,
+    is_chosen: bool,
+    list: Vec<Listed>,
+    checks: HashMap<PathBuf, Check>,
+    is_choosing: bool,
+    problem: Option<io::Error>,
+}
+
+pub struct Backups {
+    settings: Arc<Settings>,
+    state: Arc<Mutex<State>>,
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn about(settings: &Settings, manifest: &Manifest) -> About {
+    let save = &manifest.save;
+    About {
+        console: settings.name(save.console).ok().flatten().unwrap_or_else(|| default_name(save.console)),
+        time: local_time(manifest.created).unwrap_or_default().replace('.', ":"),
+        title: save.title,
+        kind: save.kind,
+        environment: save.environment,
+        len: manifest.len(),
+    }
+}
+
+fn refresh(settings: &Settings, state: &Mutex<State>) -> bool {
+    let Ok((root, is_chosen)) = settings.backup_folder() else { return false };
+    let found = Folders::new(root.clone()).list().unwrap_or_default();
+    let list: Vec<_> = found
+        .into_iter()
+        .map(|b| Listed { folder: b.folder, about: b.content.ok().map(|m| about(settings, &m)) })
+        .collect();
+    let mut state = lock(state);
+    let is_new = (&state.root, state.is_chosen, &state.list) != (&root, is_chosen, &list);
+    (state.root, state.is_chosen, state.list) = (root, is_chosen, list);
+    is_new
+}
+
+fn size(len: u64) -> String {
+    match len as f64 {
+        n if n < 1e6 => format!("{:.0} KB", (n / 1e3).ceil()),
+        n if n < 1e9 => format!("{:.1} MB", n / 1e6),
+        n => format!("{:.1} GB", n / 1e9),
+    }
+}
+
+fn describe(texts: &Texts, about: &About) -> String {
+    let kind = texts.get(match about.kind {
+        Kind::Account => "kind_account",
+        Kind::Device => "kind_device",
+        Kind::Bcat => "kind_bcat",
+        Kind::Cache => "kind_cache",
+    });
+    let environment = match about.environment {
+        Environment::SysMmc => "sysMMC".into(),
+        Environment::EmuMmc(id) => format!("emuMMC {id:08X}"),
+    };
+    let title = texts.with("title_id", &format!("{:016X}", about.title));
+    format!("{title}\n{kind} · {} · {environment} · {}", about.console, size(about.len))
+}
+
+fn damage(texts: &Texts, damage: &Damage) -> String {
+    let what = match damage {
+        Damage::Manifest => texts.get("damage_manifest").into(),
+        Damage::Missing(path) => texts.with("damage_missing", path),
+        Damage::Different(path) => texts.with("damage_different", path),
+        Damage::Extra(path) => texts.with("damage_extra", &path.display().to_string()),
+        Damage::Local(e) => return texts.with("problem", &e.to_string()),
+    };
+    texts.with("check_bad", &what)
+}
+
+impl Backups {
+    pub fn new(settings: Arc<Settings>, context: &egui::Context) -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let (s, to, ctx) = (settings.clone(), state.clone(), context.clone());
+        // The folder can be on a slow drive, which must not stop the window.
+        thread::spawn(move || {
+            loop {
+                if refresh(&s, &to) {
+                    ctx.request_repaint();
+                }
+                thread::sleep(REFRESH);
+            }
+        });
+        Self { settings, state }
+    }
+
+    /// Everything shown that is not from the [`Texts`].
+    pub fn names(&self) -> String {
+        let state = lock(&self.state);
+        let mut text = state.root.display().to_string();
+        text.extend(state.list.iter().filter_map(|b| b.about.as_ref()).map(|a| a.console.as_str()));
+        for result in state.checks.values() {
+            let Check::Done(result) = result else { continue };
+            match &**result {
+                Err(Damage::Missing(path) | Damage::Different(path)) => text += path,
+                Err(Damage::Extra(path)) => text += &path.to_string_lossy(),
+                _ => {}
+            }
+        }
+        text
+    }
+
+    pub fn take_problem(&self) -> Option<io::Error> {
+        lock(&self.state).problem.take()
+    }
+
+    /// Returns whether there was anything to show. Without backups there is not,
+    /// as consoles do not offer their saves yet.
+    pub fn show(&self, ui: &mut egui::Ui, texts: &Texts) -> bool {
+        let mut state = lock(&self.state);
+        if state.list.is_empty() && !state.is_chosen {
+            return false;
+        }
+        ui.heading(texts.get("backups"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(texts.with("backup_folder", &state.root.display().to_string()));
+            let button = egui::Button::new(texts.get("change_folder"));
+            if ui.add_enabled(!state.is_choosing, button).clicked() {
+                state.is_choosing = true;
+                self.choose(texts.get("backups"), ui.ctx().clone());
+            }
+        });
+        if state.list.iter().any(|b| b.about.is_some()) {
+            ui.label(texts.get("unverified"));
+        }
+        let State { list, checks, problem, .. } = &mut *state;
+        for backup in list {
+            ui.push_id(&backup.folder, |ui| {
+                ui.group(|ui| {
+                    ui.set_width(ui.available_width());
+                    let result = checks.get(&backup.folder).cloned();
+                    match self.show_backup(ui, texts, backup, result) {
+                        Some(Action::Check) => {
+                            checks.insert(backup.folder.clone(), Check::Running);
+                            self.check(backup.folder.clone(), ui.ctx().clone());
+                        }
+                        Some(Action::Open) => *problem = crate::open(&backup.folder).err(),
+                        None => {}
+                    }
+                });
+            });
+        }
+        true
+    }
+
+    fn show_backup(
+        &self,
+        ui: &mut egui::Ui,
+        texts: &Texts,
+        backup: &Listed,
+        result: Option<Check>,
+    ) -> Option<Action> {
+        let mut action = None;
+        let name = backup.folder.file_name().unwrap_or_default().to_string_lossy();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(backup.about.as_ref().map_or(&*name, |a| &a.time));
+            if ui.button(texts.get("open")).clicked() {
+                action = Some(Action::Open);
+            }
+            let button = egui::Button::new(texts.get("check"));
+            if ui.add_enabled(!matches!(result, Some(Check::Running)), button).clicked() {
+                action = Some(Action::Check);
+            }
+        });
+        let error = ui.visuals().error_fg_color;
+        match &backup.about {
+            Some(about) => drop(ui.label(describe(texts, about))),
+            None => drop(ui.colored_label(error, damage(texts, &Damage::Manifest))),
+        }
+        match result {
+            Some(Check::Running) => drop(ui.label(texts.get("checking"))),
+            Some(Check::Done(result)) => match &*result {
+                Ok(_) => drop(ui.label(texts.get("check_good"))),
+                // Shown above already.
+                Err(Damage::Manifest) if backup.about.is_none() => {}
+                Err(why) => drop(ui.colored_label(error, damage(texts, why))),
+            },
+            None => {}
+        }
+        action
+    }
+
+    fn check(&self, folder: PathBuf, context: egui::Context) {
+        let state = self.state.clone();
+        thread::spawn(move || {
+            let result = Check::Done(Arc::new(check(&folder)));
+            lock(&state).checks.insert(folder, result);
+            context.request_repaint();
+        });
+    }
+
+    fn choose(&self, title: &'static str, context: egui::Context) {
+        let (settings, state) = (self.settings.clone(), self.state.clone());
+        thread::spawn(move || {
+            let result = choose_folder(title).map_or(Ok(()), |folder| settings.set_backup_folder(&folder));
+            refresh(&settings, &state);
+            let mut state = lock(&state);
+            state.is_choosing = false;
+            state.problem = result.err();
+            context.request_repaint();
+        });
+    }
+}
+
+enum Action {
+    Open,
+    Check,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_readable() {
+        assert_eq!(
+            [0, 1, 999_999, 1_000_000, 2_500_000_000].map(size),
+            ["0 KB", "1 KB", "1000 KB", "1.0 MB", "2.5 GB"]
+        );
+    }
+
+    #[test]
+    fn damage_is_described_in_every_language() {
+        for (code, ..) in &nxbridge::LANGUAGES {
+            let texts = Texts::for_names([*code]);
+            assert!(damage(&texts, &Damage::Missing("/save".into())).contains("/save"), "{code}");
+            assert!(damage(&texts, &Damage::Extra("x".into())).contains('x'), "{code}");
+            assert!(!damage(&texts, &Damage::Manifest).contains("{}"), "{code}");
+        }
+    }
+}

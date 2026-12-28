@@ -8,4 +8,12 @@ publish = false
 # Without its fonts: those of Windows cover all languages.
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "glow"] }
 nxbridge = { path = "../nxbridge" }
+nxbridge-backup = { path = "../nxbridge-backup" }
 nxbridge-core = { path = "../nxbridge-core" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

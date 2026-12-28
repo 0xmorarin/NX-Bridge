@@ -118,6 +118,25 @@ impl Settings {
         files::write(&self.dir.join("language"), code.unwrap_or_default().as_bytes())
     }
 
+    /// Where backups are kept, and whether the user chose it.
+    ///
+    /// Without a choice they are next to the user's documents rather than among
+    /// them, as those are often copied to other computers.
+    pub fn backup_folder(&self) -> io::Result<(PathBuf, bool)> {
+        let data = files::read(&self.dir.join("backup-folder"))?;
+        let chosen = data.and_then(|d| String::from_utf8(d).ok()).map(PathBuf::from);
+        if let Some(folder) = chosen.filter(|f| f.is_absolute()) {
+            return Ok((folder, true));
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "USERPROFILE is not set"))?;
+        Ok((PathBuf::from(home).join("NX Bridge Backups"), false))
+    }
+
+    pub fn set_backup_folder(&self, folder: &str) -> io::Result<()> {
+        files::write(&self.dir.join("backup-folder"), folder.as_bytes())
+    }
+
     /// Tells other programs what [`crate::keep_connected`] is doing.
     pub fn set_overview(&self, overview: &Overview) -> io::Result<()> {
         files::write(&self.dir.join("status"), status_file::write(overview).as_bytes())
