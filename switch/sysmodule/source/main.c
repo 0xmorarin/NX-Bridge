@@ -4,9 +4,12 @@
 // small lifecycle log there. It changes no other files. Without pairing data it
 // opens no network port.
 #include <malloc.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
 #include <switch.h>
+#include <sys/socket.h>
 
 #include "net.h"
 #include "sd.h"
@@ -128,18 +131,30 @@ static u64 to_ms(u64 ticks)
     return armTicksToNs(ticks) / 1000000;
 }
 
-// Shows what limits the speed. The rest of busy_ms is mostly encryption.
+// Shows what limits the speed. The rest of busy_ms is mostly encryption. If
+// wait_ms is most of send_ms, it is the network. No more than the smallest of
+// cwnd, window and sndbuf can be on the way during each rtt_us.
 static void log_transfer(const NetConnection *c, u64 ticks)
 {
     static unsigned count;
-    char line[256];
+    char line[384];
+    struct tcp_info info = {0};
+    socklen_t info_len = sizeof(info);
+    int sndbuf = 0;
+    socklen_t sndbuf_len = sizeof(sndbuf);
 
     if (c->sent < LOG_TRANSFER_BYTES || count++ >= LOG_TRANSFERS)
         return;
+    // They stay 0 if the system does not tell.
+    getsockopt(c->fd, IPPROTO_TCP, TCP_INFO, &info, &info_len);
+    getsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &sndbuf_len);
     int n = snprintf(line, sizeof(line),
-                     "event=transfer sent=%lu busy_ms=%lu read_ms=%lu stat_ms=%lu hash_ms=%lu send_ms=%lu sends=%lu send_waits=%lu\n",
+                     "event=transfer sent=%lu busy_ms=%lu read_ms=%lu stat_ms=%lu hash_ms=%lu send_ms=%lu sends=%lu send_waits=%lu "
+                     "wait_ms=%lu rtt_us=%u cwnd=%u window=%u resent=%u sndbuf=%d\n",
                      c->sent, to_ms(ticks - c->recv_ticks), to_ms(g_sd_times.read), to_ms(g_sd_times.stat),
-                     to_ms(g_sd_times.hash), to_ms(c->send_ticks), c->sends, c->send_waits);
+                     to_ms(g_sd_times.hash), to_ms(c->send_ticks), c->sends, c->send_waits, to_ms(c->wait_ticks),
+                     (unsigned)info.tcpi_rtt, (unsigned)info.tcpi_snd_cwnd, (unsigned)info.tcpi_snd_wnd,
+                     (unsigned)info.tcpi_snd_rexmitpack, sndbuf);
     log_line(line, n, sizeof(line));
 }
 
@@ -212,7 +227,7 @@ static void serve(NxbTls *tls, NxbServer *server)
         if (g_connections++ < 5)
             log_event("connected", now_seconds() - g_start, g_connections);
         g_sd_times = (SdTimes){0};
-        connection.recv_ticks = connection.send_ticks = 0;
+        connection.recv_ticks = connection.send_ticks = connection.wait_ticks = 0;
         u64 start = armGetSystemTick();
         nxb_server_run(server, &stream);
         log_transfer(&connection, armGetSystemTick() - start);

@@ -18,7 +18,7 @@ typedef struct {
     // Which net_reset it came after.
     unsigned resets;
     // For the log.
-    u64 sent, sends, send_waits, send_ticks, recv_ticks;
+    u64 sent, sends, send_waits, send_ticks, wait_ticks, recv_ticks;
 } NetConnection;
 
 // Seconds since the console was started.

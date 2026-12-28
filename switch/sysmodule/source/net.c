@@ -348,8 +348,11 @@ static int do_send(void *ctx, const void *buf, size_t len)
             return (int)n;
         if (errno != EAGAIN && errno != EWOULDBLOCK)
             return -1;
+        u64 start = armGetSystemTick();
+        bool ready = wait_for(c, POLLOUT);
+        c->wait_ticks += armGetSystemTick() - start;
         c->send_waits++;
-        if (!wait_for(c, POLLOUT))
+        if (!ready)
             return -1;
     }
 }
