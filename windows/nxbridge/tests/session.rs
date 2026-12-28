@@ -5,7 +5,7 @@ use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -70,13 +70,19 @@ impl Cable {
     }
 }
 
+/// Held while a console runs. Its encryption is not made for several consoles
+/// in one process.
+static ONE_CONSOLE: Mutex<()> = Mutex::new(());
+
 struct Fixture {
+    _turn: MutexGuard<'static, ()>,
     _dirs: (TempDir, TempDir),
     settings: Arc<Settings>,
     cable: Cable,
 }
 
 fn paired() -> Fixture {
+    let turn = ONE_CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
     let (sd, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     fs::create_dir(sd.path().join("atmosphere")).unwrap();
     fs::write(sd.path().join("hello.txt"), b"hello").unwrap();
@@ -89,7 +95,7 @@ fn paired() -> Fixture {
         peers: fs::read(dir.join("paired.bin")).unwrap().as_chunks().0.to_vec(),
     };
     let console = Console::start_paired(sd.path(), 1, pairing).unwrap();
-    Fixture { _dirs: (sd, home), settings: Arc::new(settings), cable: Cable::new(console.addr) }
+    Fixture { _turn: turn, _dirs: (sd, home), settings: Arc::new(settings), cable: Cable::new(console.addr) }
 }
 
 /// Says when it is dropped, like a drive that is removed.

@@ -43,21 +43,54 @@ impl From<io::Error> for PairError {
     }
 }
 
+/// Fingerprints of the computers the console is paired with, one after another.
+fn read_paired(sd: &Path) -> Result<Vec<u8>, PairError> {
+    if !sd.join("atmosphere").is_dir() {
+        return Err(PairError::NotAnSdCard);
+    }
+    let paired = files::read(&sd.join("nxbridge/paired.bin"))?.unwrap_or_default();
+    if paired.len().is_multiple_of(FINGERPRINT_LEN) { Ok(paired) } else { Err(PairError::Damaged) }
+}
+
+/// Keeps only the computers for which `keep` is true. Returns how many went.
+fn retain(sd: &Path, keep: impl Fn(&[u8]) -> bool) -> Result<usize, PairError> {
+    let paired = read_paired(sd)?;
+    let kept: Vec<u8> = paired.chunks(FINGERPRINT_LEN).filter(|f| keep(f)).collect::<Vec<_>>().concat();
+    if kept.len() != paired.len() {
+        // With an empty list, the console does not open its port at all.
+        files::write(&sd.join("nxbridge/paired.bin"), &kept)?;
+    }
+    Ok((paired.len() - kept.len()) / FINGERPRINT_LEN)
+}
+
+/// Ends the pairing of this computer with the console that `sd` is the SD card
+/// of. Returns whether there was one. The console notices when it is next
+/// started.
+pub fn unpair(settings: &Settings, sd: &Path) -> Result<bool, PairError> {
+    let own = Fingerprint::of(settings.identity()?.cert());
+    let removed = retain(sd, |f| f != own.0)?;
+    if let Some(cert) = files::read(&sd.join("nxbridge/console.crt"))? {
+        settings.remove_console(Fingerprint::of(&cert))?;
+    }
+    Ok(removed > 0)
+}
+
+/// Ends the pairings of all other computers, for example of one that was lost.
+/// Returns how many there were.
+pub fn remove_others(settings: &Settings, sd: &Path) -> Result<usize, PairError> {
+    let own = Fingerprint::of(settings.identity()?.cert());
+    retain(sd, |f| f == own.0)
+}
+
 /// Pairs this computer with the console that `sd` is the SD card of.
 ///
 /// The card has to be in this computer: whoever holds it can already read and
 /// change everything on it, so nothing else needs to be proved. Computers that
 /// are paired already stay so. The console notices when it is next started.
 pub fn pair(settings: &Settings, sd: &Path) -> Result<Fingerprint, PairError> {
-    if !sd.join("atmosphere").is_dir() {
-        return Err(PairError::NotAnSdCard);
-    }
     let dir = sd.join("nxbridge");
     let paired_path = dir.join("paired.bin");
-    let mut paired = files::read(&paired_path)?.unwrap_or_default();
-    if !paired.len().is_multiple_of(FINGERPRINT_LEN) {
-        return Err(PairError::Damaged);
-    }
+    let mut paired = read_paired(sd)?;
     let own = Fingerprint::of(settings.identity()?.cert());
     let known = paired.chunks(FINGERPRINT_LEN).any(|f| f == own.0);
     if !known && paired.len() >= MAX_COMPUTERS * FINGERPRINT_LEN {

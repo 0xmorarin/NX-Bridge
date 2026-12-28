@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nxbridge::{Instance, Settings, Status, Timing, keep_connected, search};
+use nxbridge::{Autostart, Instance, Settings, Status, Timing, keep_connected, search};
 use nxbridge_drive::{Drive, MountOptions};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,6 +24,7 @@ const WM_ICON: u32 = WM_APP;
 const WM_STATUS: u32 = WM_APP + 1;
 const COMMAND_OPEN: usize = 1;
 const COMMAND_QUIT: usize = 2;
+const COMMAND_AUTOSTART: usize = 3;
 /// How long quitting may wait for a request to the console.
 const QUIT_LIMIT: Duration = Duration::from_secs(3);
 
@@ -81,16 +82,30 @@ fn open_drive() {
     }
 }
 
+fn is_autostart_enabled() -> bool {
+    Autostart::new("NX Bridge").and_then(|a| a.is_enabled()).unwrap_or(false)
+}
+
+fn toggle_autostart() {
+    let result =
+        Autostart::new("NX Bridge").and_then(|a| if a.is_enabled()? { a.disable() } else { a.enable() });
+    if let Err(e) = result {
+        show_error(&format!("The setting cannot be changed: {e}"));
+    }
+}
+
 fn show_menu(window: HWND) {
     let status = status();
     // "&" would underline the next letter.
     let text = wide(&describe(&status).replace('&', "&&"));
     let openable = if matches!(status, Status::Connected(_)) { MF_ENABLED } else { MF_GRAYED };
+    let autostart = if is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
     unsafe {
         let menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, text.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING | openable, COMMAND_OPEN, w!("Open"));
+        AppendMenuW(menu, MF_STRING | autostart, COMMAND_AUTOSTART, w!("Start with Windows"));
         AppendMenuW(menu, MF_STRING, COMMAND_QUIT, w!("Quit"));
         SetMenuDefaultItem(menu, COMMAND_OPEN as u32, 0);
         let mut at = POINT::default();
@@ -112,6 +127,7 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: L
         WM_STATUS => update_icon(window, NIM_MODIFY),
         WM_COMMAND => match w & 0xFFFF {
             COMMAND_OPEN => open_drive(),
+            COMMAND_AUTOSTART => toggle_autostart(),
             COMMAND_QUIT => unsafe {
                 DestroyWindow(window);
             },

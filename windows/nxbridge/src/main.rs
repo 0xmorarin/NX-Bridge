@@ -1,9 +1,9 @@
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nxbridge::{Instance, PORT, Settings, Timing, find_console, pair};
+use nxbridge::{Instance, PORT, Settings, Timing, find_console, pair, remove_others, unpair};
 use nxbridge_drive::{Drive, MountOptions};
 
 const USAGE: &str = "\
@@ -11,6 +11,10 @@ usage:
   nxbridge pair <drive>
       Pair this computer with a console. Its SD card must be in this computer,
       for example as E:\\
+  nxbridge unpair <drive>
+      End the pairing of this computer.
+  nxbridge unpair-others <drive>
+      End the pairings of all other computers, for example of a lost one.
   nxbridge connect <address> [<letter>]
       Show the SD card of a paired console as a read-only drive.
       The console's address is in its internet settings. Use this if
@@ -21,6 +25,8 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["pair", sd] => pair_with(sd),
+        ["unpair", sd] => unpair_from(sd),
+        ["unpair-others", sd] => remove_others_from(sd),
         ["connect", address] => connect(address, None),
         ["connect", address, letter] => connect(address, Some(letter)),
         _ => {
@@ -37,10 +43,25 @@ fn main() -> ExitCode {
     }
 }
 
+/// "E:" alone would mean the current folder of that drive.
+fn root(drive: &str) -> PathBuf {
+    if drive.ends_with(':') { format!("{drive}\\").into() } else { drive.into() }
+}
+
+fn unpair_from(sd: &str) -> Result<(), Box<dyn Error>> {
+    let was_paired = unpair(&Settings::open()?, &root(sd))?;
+    println!("{}", if was_paired { "The pairing has ended." } else { "This computer was not paired." });
+    Ok(())
+}
+
+fn remove_others_from(sd: &str) -> Result<(), Box<dyn Error>> {
+    let count = remove_others(&Settings::open()?, &root(sd))?;
+    println!("Pairings ended: {count}");
+    Ok(())
+}
+
 fn pair_with(sd: &str) -> Result<(), Box<dyn Error>> {
-    // "E:" alone means the current folder of that drive.
-    let sd = if sd.ends_with(':') { format!("{sd}\\") } else { sd.into() };
-    pair(&Settings::open()?, Path::new(&sd))?;
+    pair(&Settings::open()?, &root(sd))?;
     println!("Paired. Put the SD card back and start the console.");
     Ok(())
 }

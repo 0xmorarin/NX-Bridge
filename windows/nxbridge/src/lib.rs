@@ -1,6 +1,7 @@
 //! Pairs this computer with consoles and keeps it connected to them.
 #![cfg(windows)]
 
+mod autostart;
 mod discovery;
 mod files;
 mod instance;
@@ -9,8 +10,9 @@ mod protect;
 mod session;
 mod settings;
 
+pub use autostart::Autostart;
 pub use discovery::{ask, search};
 pub use instance::Instance;
-pub use pairing::{PairError, pair};
+pub use pairing::{PairError, pair, remove_others, unpair};
 pub use session::{ConnectError, PORT, Shared, Status, Timing, find_console, keep_connected};
 pub use settings::Settings;

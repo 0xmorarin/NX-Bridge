@@ -1,13 +1,18 @@
 #![cfg(windows)]
 
 use std::fs;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use console_sim::{Console, Pairing};
-use nxbridge::{PairError, Settings, pair};
+use nxbridge::{PairError, Settings, pair, remove_others, unpair};
 use nxbridge_core::tls::{Fingerprint, TlsConnector};
 use nxbridge_core::{Client, Remote};
 use tempfile::TempDir;
+
+/// Held while a console runs. Its encryption is not made for several consoles
+/// in one process.
+static ONE_CONSOLE: Mutex<()> = Mutex::new(());
 
 fn sd_card() -> TempDir {
     let sd = TempDir::new().unwrap();
@@ -40,6 +45,7 @@ fn can_connect(console: &Console, settings: &Settings, expected: Fingerprint) ->
 
 #[test]
 fn paired_computers_can_connect() {
+    let _turn = ONE_CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
     let (sd, (dir_a, a), (_dir_b, b), (_dir_c, stranger)) = (sd_card(), computer(), computer(), computer());
     let console = pair(&a, sd.path()).unwrap();
     assert_eq!(pair(&b, sd.path()).unwrap(), console);
@@ -54,6 +60,35 @@ fn paired_computers_can_connect() {
     assert!(can_connect(&running, &a, console));
     assert!(can_connect(&running, &b, console));
     assert!(!can_connect(&running, &stranger, console));
+}
+
+#[test]
+fn pairings_can_be_ended() {
+    let _turn = ONE_CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (sd, (_dir_a, a), (_dir_b, b), (_dir_c, c)) = (sd_card(), computer(), computer(), computer());
+    let list = sd.path().join("nxbridge/paired.bin");
+    assert!(!unpair(&a, sd.path()).unwrap());
+    assert!(!list.exists());
+    for settings in [&a, &b, &c] {
+        pair(settings, sd.path()).unwrap();
+    }
+    let console = a.consoles().unwrap()[0];
+
+    assert!(unpair(&b, sd.path()).unwrap());
+    assert!(!unpair(&b, sd.path()).unwrap());
+    assert!(b.consoles().unwrap().is_empty());
+    assert_eq!(remove_others(&a, sd.path()).unwrap(), 1);
+    assert_eq!(remove_others(&a, sd.path()).unwrap(), 0);
+    let running = start(&sd);
+    assert!(can_connect(&running, &a, console));
+    assert!(!can_connect(&running, &b, console));
+    assert!(!can_connect(&running, &c, console));
+
+    assert!(unpair(&a, sd.path()).unwrap());
+    assert_eq!(fs::read(&list).unwrap(), []);
+    fs::write(&list, [1; 33]).unwrap();
+    assert!(matches!(unpair(&a, sd.path()), Err(PairError::Damaged)));
+    assert_eq!(fs::read(&list).unwrap(), [1; 33]);
 }
 
 #[test]

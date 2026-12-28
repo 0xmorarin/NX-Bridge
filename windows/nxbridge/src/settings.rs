@@ -55,6 +55,14 @@ impl Settings {
         files::write(&self.dir.join("consoles").join(format!("{console:?}")), &console.0)
     }
 
+    /// Forgets a console. It is not an error if it is not known.
+    pub fn remove_console(&self, console: Fingerprint) -> io::Result<()> {
+        match fs::remove_file(self.dir.join("consoles").join(format!("{console:?}"))) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// All paired consoles.
     pub fn consoles(&self) -> io::Result<Vec<Fingerprint>> {
         let mut found = Vec::new();
