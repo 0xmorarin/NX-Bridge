@@ -1,0 +1,8 @@
+build/
+target/
+*.elf
+*.nso
+*.nsp
+*.npdm
+*.map
+__pycache__/
