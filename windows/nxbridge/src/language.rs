@@ -5,7 +5,7 @@
 
 use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 
-use crate::{Problem, Settings, Status};
+use crate::{PairError, Problem, Settings, Status};
 
 /// Code, name in the language itself, and texts.
 type Language = (&'static str, &'static str, &'static str);
@@ -97,6 +97,17 @@ impl Texts {
             Problem::Other(why) => return self.with("problem", why),
         };
         self.get(key).into()
+    }
+
+    pub fn pair_error(&self, error: &PairError) -> String {
+        let why = match error {
+            PairError::NotAnSdCard => self.get("not_a_card").into(),
+            PairError::TooManyComputers => self.get("too_many_computers").into(),
+            PairError::Damaged => self.get("damaged_list").into(),
+            PairError::DamagedIdentity => self.get("damaged_key").into(),
+            PairError::Local(e) => e.to_string(),
+        };
+        self.with("pair_failed", &why)
     }
 
     pub fn status(&self, status: &Status) -> String {

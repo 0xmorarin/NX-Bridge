@@ -45,6 +45,8 @@ struct App {
     shared: Arc<Mutex<Shared>>,
     /// Names as they are being edited.
     names: HashMap<Fingerprint, String>,
+    /// The console that the user is asked about.
+    removing: Option<Fingerprint>,
     fonts: Vec<&'static str>,
     is_language_open: bool,
     problem: Option<String>,
@@ -70,10 +72,13 @@ fn open(what: &str) -> io::Result<()> {
 fn look_outside(settings: &Settings) -> Outside {
     let is_running = is_running();
     let mut overview = if is_running { settings.overview().unwrap_or_default() } else { Overview::default() };
-    // Also those that were paired a moment ago, or while nothing runs.
-    for console in settings.consoles().unwrap_or_default() {
-        if overview.consoles.iter().all(|(c, _)| *c != console) {
-            overview.consoles.push((console, Status::Waiting(Problem::Starting)));
+    // The overview may not know yet what was paired or removed a moment ago.
+    if let Ok(consoles) = settings.consoles() {
+        overview.consoles.retain(|(c, _)| consoles.contains(c));
+        for console in consoles {
+            if overview.consoles.iter().all(|(c, _)| *c != console) {
+                overview.consoles.push((console, Status::Waiting(Problem::Starting)));
+            }
         }
     }
     overview.consoles.sort_by_key(|(c, _)| c.0);
@@ -104,6 +109,7 @@ impl App {
             texts,
             shared,
             names: HashMap::new(),
+            removing: None,
             fonts: Vec::new(),
             is_language_open: false,
             problem: None,
@@ -174,7 +180,25 @@ impl App {
             {
                 result = Some(open(&format!("{place}\\")));
             }
+            if self.removing != Some(console) && ui.button(self.texts.get("remove")).clicked() {
+                self.removing = Some(console);
+            }
         });
+        if self.removing == Some(console) {
+            ui.label(self.texts.get("remove_question"));
+            ui.horizontal(|ui| {
+                // First, so that it is not hit by clicking twice.
+                if ui.button(self.texts.get("cancel")).clicked() {
+                    self.removing = None;
+                }
+                if ui.button(self.texts.get("remove")).clicked() {
+                    result = Some(settings.remove_console(console));
+                    self.removing = None;
+                    self.names.remove(&console);
+                    lock(&self.shared).outside.overview.consoles.retain(|(c, _)| *c != console);
+                }
+            });
+        }
         if is_running {
             let color = match status {
                 Status::Connected(_) => Color32::from_rgb(0x2e, 0x8b, 0x57),
@@ -217,15 +241,13 @@ impl App {
         }
         match paired {
             Some(Ok(())) => ui.label(self.texts.get("paired")),
-            Some(Err(why)) => {
-                ui.colored_label(ui.visuals().error_fg_color, self.texts.with("pair_failed", &why))
-            }
+            Some(Err(why)) => ui.colored_label(ui.visuals().error_fg_color, why),
             None => return,
         };
     }
 
     fn pair(&self, card: String, context: egui::Context) {
-        let (settings, shared) = (self.settings.clone(), self.shared.clone());
+        let (settings, shared, texts) = (self.settings.clone(), self.shared.clone(), self.texts);
         {
             let mut shared = lock(&shared);
             shared.pairing = Some(card.clone());
@@ -233,7 +255,7 @@ impl App {
         }
         // Cards can be slow.
         thread::spawn(move || {
-            let result = pair(&settings, card.as_ref()).map(drop).map_err(|e| e.to_string());
+            let result = pair(&settings, card.as_ref()).map(drop).map_err(|e| texts.pair_error(&e));
             let mut shared = lock(&shared);
             shared.pairing = None;
             shared.paired = Some(result);
