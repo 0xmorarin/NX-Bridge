@@ -134,7 +134,6 @@ static void answer_question(void)
     struct sockaddr_in from;
     socklen_t from_len = sizeof(from);
 
-    g_answers++;
     ssize_t n = recvfrom(g_discovery, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len);
     if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         // Opened again before the next connection.
@@ -142,6 +141,8 @@ static void answer_question(void)
         g_discovery = -1;
         return;
     }
+    if (n >= 0)
+        g_answers++;
     if (n == sizeof(QUESTION) && memcmp(buf, QUESTION, sizeof(QUESTION)) == 0)
         sendto(g_discovery, ANSWER, sizeof(ANSWER), 0, (const struct sockaddr *)&from, from_len);
 }
