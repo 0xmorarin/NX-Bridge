@@ -1,6 +1,6 @@
 #pragma once
-// The parts of the real libnx that build and read messages, to run both system
-// modules on a computer. test_ipc.c stands in for the system behind them.
+// The parts of the real libnx that build and read messages, to run the system
+// modules on a computer. test_ipc.c and test_sd.c stand in for the system.
 #include <stdalign.h>
 #include <string.h>
 
@@ -19,6 +19,7 @@ void *fake_tls(void);
 #include <switch/services/pm.h>
 #include <switch/services/sm.h>
 #include <switch/services/spl.h>
+#include <switch/crypto/sha256.h>
 #include <switch/runtime/hosversion.h>
 
 enum { AppletType_None = -2 };

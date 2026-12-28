@@ -40,6 +40,10 @@ MODULES = {
 # lists of services and system calls.
 SERVICES = re.compile(r"^(fs|pm|spl|ns|ncm|acc|bpc|bsd|socket|nifm|ssl|usb|ldr|ro|set|i2c|gpio|psc|es|lr)[a-z]*[A-Z]")
 
+# What changes the SD card, apart from the module's own log. It stays out until it
+# has been checked on a console.
+CHANGES = re.compile(r"^(sd_(temp|create|rename|save|remove)|fsFs(Rename|DeleteDirectory|CleanDirectory))")
+
 
 def read_npdm(data):
     """Returns program id, rights to files, used services and offered services."""
@@ -74,7 +78,7 @@ def main():
         if len(names) < 100:
             errors.append(f"{path}: too few names to tell anything")
         if wanted["functions"] is None:
-            bad = {n for n in names if "SaveData" in n}
+            bad = {n for n in names if "SaveData" in n or CHANGES.match(n)}
         else:
             bad = {n for n in names if SERVICES.match(n)} - wanted["functions"]
         if bad:

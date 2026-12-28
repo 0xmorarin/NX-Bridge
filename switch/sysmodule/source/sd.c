@@ -2,6 +2,10 @@
 
 #include <string.h>
 
+#ifdef NXB_SD_WRITE
+#include "sd_write.h"
+#endif
+
 #define DIR_BATCH 4
 
 static FsFileSystem g_sd;
@@ -22,14 +26,19 @@ FsFileSystem *sd_get(void)
     return g_sd_open ? &g_sd : NULL;
 }
 
-static NxbFsResult to_result(Result rc)
+NxbFsResult sd_result(Result rc)
 {
     if (R_SUCCEEDED(rc))
         return NxbFs_Ok;
-    // 2002-0001: the path does not exist.
-    if (R_MODULE(rc) == 2 && R_DESCRIPTION(rc) == 1)
+    // Those of the file system.
+    if (R_MODULE(rc) != 2)
+        return NxbFs_Failed;
+    u32 why = R_DESCRIPTION(rc);
+    if (why == 1)
         return NxbFs_NotFound;
-    return NxbFs_Failed;
+    if (why == 2)
+        return NxbFs_AlreadyExists;
+    return why >= 30 && why < 46 ? NxbFs_NoSpace : NxbFs_Failed;
 }
 
 // Reads up to len bytes at offset, fewer only at the end of the file.
@@ -78,7 +87,7 @@ static NxbFsResult do_stat(void *ctx, const char *path, NxbFileInfo *out)
         return NxbFs_Failed;
     Result rc = fsFsGetEntryType(&g_sd, path, &type);
     if (R_FAILED(rc))
-        return to_result(rc);
+        return sd_result(rc);
     memset(out, 0, sizeof(*out));
     out->is_dir = type == FsDirEntryType_Dir;
     if (out->is_dir)
@@ -86,11 +95,11 @@ static NxbFsResult do_stat(void *ctx, const char *path, NxbFileInfo *out)
 
     rc = fsFsOpenFile(&g_sd, path, FsOpenMode_Read, &file);
     if (R_FAILED(rc))
-        return to_result(rc);
+        return sd_result(rc);
     rc = fsFileGetSize(&file, &size);
     fsFileClose(&file);
     if (R_FAILED(rc))
-        return to_result(rc);
+        return sd_result(rc);
     if (R_SUCCEEDED(fsFsGetFileTimeStampRaw(&g_sd, path, &time)) && time.is_valid)
         out->modified = time.modified;
     out->len = (u64)size;
@@ -119,7 +128,7 @@ static NxbFsResult sd_volume(void *ctx, uint64_t *total, uint64_t *free)
         rc = fsFsGetFreeSpace(&g_sd, "/", &free_size);
     *total = (u64)total_size;
     *free = (u64)free_size;
-    return to_result(rc);
+    return sd_result(rc);
 }
 
 static NxbFsResult sd_read(void *ctx, const char *path, uint64_t offset, void *buf, size_t len, size_t *got)
@@ -130,7 +139,7 @@ static NxbFsResult sd_read(void *ctx, const char *path, uint64_t offset, void *b
     u64 start = armGetSystemTick();
     Result rc = read_at(path, offset, buf, len, got);
     g_sd_times.read += armGetSystemTick() - start;
-    return to_result(rc);
+    return sd_result(rc);
 }
 
 static NxbFsResult sd_dir_open(void *ctx, const char *path)
@@ -139,7 +148,7 @@ static NxbFsResult sd_dir_open(void *ctx, const char *path)
     if (sd_get() == NULL)
         return NxbFs_Failed;
     g_entry_count = g_entry_next = 0;
-    return to_result(fsFsOpenDirectory(
+    return sd_result(fsFsOpenDirectory(
         &g_sd, path, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles | FsDirOpenMode_NoFileSize, &g_dir));
 }
 
@@ -193,7 +202,6 @@ static void sd_hash_end(void *ctx, uint8_t out[NXB_DIGEST_LEN])
     sha256ContextGetHash(&g_hash, out);
 }
 
-// The functions for storing files are left out on purpose.
 const NxbPlatform SD_PLATFORM = {
     .stat = sd_stat,
     .volume = sd_volume,
@@ -201,6 +209,19 @@ const NxbPlatform SD_PLATFORM = {
     .dir_open = sd_dir_open,
     .dir_next = sd_dir_next,
     .dir_close = sd_dir_close,
+#ifdef NXB_SD_WRITE
+    .temp_create = sd_temp_create,
+    .temp_write = sd_temp_write,
+    .temp_flush = sd_temp_flush,
+    .temp_read = sd_temp_read,
+    .temp_commit = sd_temp_commit,
+    .temp_discard = sd_temp_discard,
+    .create_dir = sd_create_dir,
+    .rename = sd_rename,
+    .save = sd_save,
+    .remove = sd_remove,
+    .remove_tree = sd_remove_tree,
+#endif
     .hash_begin = sd_hash_begin,
     .hash_update = sd_hash_update,
     .hash_end = sd_hash_end,
