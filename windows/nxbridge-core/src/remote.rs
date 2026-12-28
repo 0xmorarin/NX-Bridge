@@ -36,6 +36,29 @@ pub struct Page {
     pub entries: Vec<Entry>,
 }
 
+/// Something in the console's trash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashItem {
+    pub id: u64,
+    /// Where it was, or `None` if that is not known any more.
+    pub path: Option<String>,
+    /// Whether a new version took its place, rather than being deleted.
+    pub replaced: bool,
+    pub is_dir: bool,
+    /// Length of a file, 0 for a folder.
+    pub len: u64,
+    /// When it was removed, in seconds since 1970, or 0 if unknown.
+    pub removed: u64,
+}
+
+/// Part of the listing of the trash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashPage {
+    /// Where the listing goes on, or `None` at the end.
+    pub next: Option<u32>,
+    pub items: Vec<TrashItem>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteError {
     /// The connection was lost; the request may succeed after reconnecting.
@@ -89,8 +112,8 @@ pub trait Remote {
 /// Consoles that accept new files.
 ///
 /// A file is collected out of sight and appears at its path only when
-/// committed. Nothing is ever destroyed: what is deleted or replaced moves to
-/// the console's trash.
+/// committed. What is deleted or replaced moves to the console's trash, and only
+/// [`purge`](Self::purge) destroys anything.
 pub trait Store: Remote {
     /// Prepares to store a file of `len` bytes, and returns an id for it.
     fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError>;
@@ -119,4 +142,10 @@ pub trait Store: Remote {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError>;
     /// Moves a file, or a folder with all it contains, to the trash.
     fn trash(&mut self, path: &str) -> Result<(), RemoteError>;
+    /// Lists the trash, starting at `first`, which is 0 or from the page before.
+    fn trash_page(&mut self, first: u32) -> Result<TrashPage, RemoteError>;
+    /// Moves something from the trash to `path`. Fails if anything exists there.
+    fn restore(&mut self, id: u64, path: &str) -> Result<(), RemoteError>;
+    /// Destroys something in the trash for good.
+    fn purge(&mut self, id: u64) -> Result<(), RemoteError>;
 }

@@ -106,10 +106,11 @@ static uint32_t fold(uint32_t cp)
     return cp;
 }
 
-bool nxb_path_is_internal(const char *path, size_t len)
+// Whether the first name in a path is name, which is in lower case, or anything
+// the file system might treat as the same.
+static bool starts_with(const char *path, size_t len, const char *name)
 {
-    static const char name[] = NXB_INTERNAL_NAME;
-    const size_t name_len = sizeof(name) - 1;
+    const size_t name_len = strlen(name);
     size_t count = 0;
     size_t exact = 0;
     bool same = true;
@@ -140,4 +141,25 @@ bool nxb_path_is_internal(const char *path, size_t len)
     // Names mostly in another script are not lookalikes. Short names look
     // like "NXBRID~1" or "NX1A2B~1".
     return (same && count == name_len && exact >= name_len / 2) || (prefix && count > 2 && tilde);
+}
+
+bool nxb_path_is_internal(const char *path, size_t len)
+{
+    return starts_with(path, len, NXB_INTERNAL_NAME);
+}
+
+bool nxb_path_is_system(const char *path, size_t len)
+{
+    if (starts_with(path, len, "nintendo") || starts_with(path, len, "emummc"))
+        return true;
+    const char *next = memchr(path + 1, '/', len - 1);
+    return next != NULL && starts_with(path, len, "config") &&
+           starts_with(next, len - (size_t)(next - path), "nx-bridge");
+}
+
+bool nxb_path_is_startup(const char *path, size_t len)
+{
+    return memchr(path + 1, '/', len - 1) == NULL &&
+           (starts_with(path, len, "atmosphere") || starts_with(path, len, "bootloader") ||
+            starts_with(path, len, "config"));
 }

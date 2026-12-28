@@ -26,7 +26,7 @@ static int g_dir_left;
 static bool g_temp;
 static uint64_t g_temp_len;
 static uint8_t g_temp_data[MAX_TEMP];
-static unsigned g_commits, g_reads, g_pages, g_moves;
+static unsigned g_commits, g_reads, g_pages, g_moves, g_purges, g_trash_entries;
 
 static void check_path(const char *path)
 {
@@ -90,7 +90,8 @@ static NxbFsResult fs_read(void *ctx, const char *path, uint64_t offset, void *b
 static NxbFsResult fs_dir_open(void *ctx, const char *path)
 {
     (void)ctx;
-    check_path(path);
+    if (strcmp(path, NXB_TRASH_DIR) != 0)
+        check_path(path);
     assert(!g_dir_open);
     NxbFsResult r = maybe_fail();
     g_dir_open = r == NxbFs_Ok;
@@ -112,6 +113,8 @@ static NxbFsResult fs_dir_next(void *ctx, char name[NXB_NAME_MAX + 1], bool *is_
         name[rnd((uint32_t)n)] = (char)(1 + rnd(255));
     if (rnd(8) == 0)
         strcpy(name, NXB_INTERNAL_NAME);
+    if (rnd(4) == 0)
+        strcpy(name, "0123456789abcdef");
     *is_dir = rnd(2);
     return rnd(100000) == 0 ? NxbFs_Failed : NxbFs_Ok;
 }
@@ -215,6 +218,14 @@ static NxbFsResult fs_remove(void *ctx, const char *path)
     return maybe_fail();
 }
 
+static NxbFsResult remove_tree(void *ctx, const char *path)
+{
+    (void)ctx;
+    assert(is_own(path) && strcmp(path + strlen(path) - 5, "/item") == 0);
+    g_purges++;
+    return maybe_fail();
+}
+
 // Not SHA-256, but enough to accept intact data.
 static uint8_t g_sum;
 
@@ -254,6 +265,7 @@ static const NxbPlatform PLATFORM = {
     .rename = fs_rename,
     .save = save,
     .remove = fs_remove,
+    .remove_tree = remove_tree,
     .hash_begin = hash_begin,
     .hash_update = hash_update,
     .hash_end = hash_end,
@@ -303,7 +315,7 @@ static void put_path(Peer *p)
 
 static void make_request(Peer *p)
 {
-    unsigned kind = p->greeted ? 2 + rnd(15) : 1;
+    unsigned kind = p->greeted ? 2 + rnd(18) : 1;
     p->len = NXB_HEADER_LEN;
     p->pos = 0;
     uint64_t id = rnd(20) == 0 ? rnd(5) : p->id;
@@ -364,6 +376,16 @@ static void make_request(Peer *p)
         put(p, 0, 8);
         put(p, rnd(5) == 0 ? 8 : 7, 8);
         put_path(p);
+        break;
+    case 17:
+        put(p, rnd(3) == 0 ? rnd(400) : 0, 4);
+        break;
+    case 18:
+        put(p, rnd(100), 8);
+        put_path(p);
+        break;
+    case 19:
+        put(p, rnd(100), 8);
         break;
     case 8:
     case 11:
@@ -438,6 +460,14 @@ static bool peer_send(void *ctx, const void *buf, size_t len)
         assert(at == len);
         p->next_first = entries;
         g_pages++;
+    } else if (f[8] == 17) {
+        size_t at = 18;
+        while (at < len) {
+            assert(at + 28 <= len);
+            at += 28 + (size_t)get(f + at + 26, 2);
+            g_trash_entries++;
+        }
+        assert(at == len);
     }
     return rnd(200) != 0;
 }
@@ -458,7 +488,7 @@ int main(void)
         assert(!g_dir_open);
     }
     // Otherwise the requests were too damaged to test much.
-    assert(g_commits > 50 && g_reads > 100 && g_pages > 100 && g_moves > 100);
+    assert(g_commits > 50 && g_reads > 100 && g_pages > 100 && g_moves > 100 && g_purges > 100 && g_trash_entries > 1000);
     printf("server: ok (%u stored, %u reads, %u pages)\n", g_commits, g_reads, g_pages);
     return 0;
 }

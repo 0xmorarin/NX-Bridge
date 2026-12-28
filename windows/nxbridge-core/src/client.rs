@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Digest, Entry, Meta, Page, Remote, RemoteError, Store, Volume};
+use crate::{Digest, Entry, Meta, Page, Remote, RemoteError, Store, TrashItem, TrashPage, Volume};
 
 const STATUS_OK: u16 = 0;
 const STATUS_NOT_FOUND: u16 = 1;
@@ -83,6 +83,46 @@ fn decode_page(mut body: &[u8]) -> Option<Page> {
         entries.push(take_entry(&mut body)?);
     }
     Some(Page { total, entries })
+}
+
+fn is_safe_path(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|names| names.split('/').all(is_safe_name))
+}
+
+/// Decodes one item: id, reason (0 if unknown), whether it is a folder, length,
+/// time of removal, path length as `u16`, path in UTF-8.
+fn take_trash_item(body: &mut &[u8]) -> Option<TrashItem> {
+    let id = take_u64(body)?;
+    let &[reason, is_dir] = take(body, 2)? else { return None };
+    let (len, removed) = (take_u64(body)?, take_u64(body)?);
+    let path_len = u16::from_le_bytes(take(body, 2)?.try_into().unwrap());
+    let path = std::str::from_utf8(take(body, path_len.into())?).ok()?;
+    let path = match reason {
+        0 if path.is_empty() => None,
+        b'D' | b'R' if is_safe_path(path) => Some(path.into()),
+        _ => return None,
+    };
+    (is_dir <= 1).then_some(TrashItem {
+        id,
+        path,
+        replaced: reason == b'R',
+        is_dir: is_dir == 1,
+        len,
+        removed,
+    })
+}
+
+fn decode_trash_page(mut body: &[u8], first: u32) -> Option<TrashPage> {
+    let next = u32::from_le_bytes(take(&mut body, 4)?.try_into().unwrap());
+    // Otherwise the listing might never end.
+    if next != 0 && next <= first {
+        return None;
+    }
+    let mut items = Vec::new();
+    while !body.is_empty() {
+        items.push(take_trash_item(&mut body)?);
+    }
+    Some(TrashPage { next: (next != 0).then_some(next), items })
 }
 
 impl<C: Connect> Client<C> {
@@ -231,6 +271,23 @@ impl<C: Connect> Store for Client<C> {
 
     fn trash(&mut self, path: &str) -> Result<(), RemoteError> {
         self.request(Kind::Trash, path.into(), 8..=8).map(drop)
+    }
+
+    fn trash_page(&mut self, first: u32) -> Result<TrashPage, RemoteError> {
+        let body = self.request(Kind::TrashList, first.to_le_bytes().into(), 4..=MAX_PAYLOAD)?;
+        decode_trash_page(&body, first).ok_or_else(|| {
+            self.stream = None;
+            protocol_error("bad listing of the trash")
+        })
+    }
+
+    fn restore(&mut self, id: u64, path: &str) -> Result<(), RemoteError> {
+        let payload = [&id.to_le_bytes(), path.as_bytes()].concat();
+        self.request(Kind::Restore, payload, 0..=0).map(drop)
+    }
+
+    fn purge(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.request(Kind::Purge, id.to_le_bytes().into(), 0..=0).map(drop)
     }
 
     fn stored(&mut self, id: u64) -> Result<u64, RemoteError> {

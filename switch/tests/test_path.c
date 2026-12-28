@@ -72,6 +72,25 @@ int main(void)
 
     CHECK(nxb_path_is_root("/", 1));
     CHECK(!nxb_path_is_root("/a", 2));
+    CHECK(nxb_path_is_system("/Nintendo", 9));
+    CHECK(nxb_path_is_system("/nintendo/Contents/x", 20));
+    CHECK(nxb_path_is_system("/emuMMC/RAW1", 12));
+    CHECK(!nxb_path_is_system("/", 1));
+    CHECK(nxb_path_is_system("/config/nx-bridge", 17));
+    CHECK(nxb_path_is_system("/Config/NX-Bridge/lifecycle.log", 31));
+    CHECK(nxb_path_is_system("/config/NX-BRI~1/x", 18));
+    CHECK(!nxb_path_is_system("/config", 7));
+    CHECK(!nxb_path_is_system("/config/other/nx-bridge", 23));
+    CHECK(!nxb_path_is_system("/a/nx-bridge", 12));
+    CHECK(nxb_path_is_startup("/config", 7));
+    CHECK(!nxb_path_is_startup("/config/other", 13));
+    CHECK(!nxb_path_is_system("/a/Nintendo", 11));
+    CHECK(!nxb_path_is_system("/Nintendo2", 10));
+    CHECK(nxb_path_is_startup("/Atmosphere", 11));
+    CHECK(nxb_path_is_startup("/ATMOSP~1", 9));
+    CHECK(nxb_path_is_startup("/bootloader", 11));
+    CHECK(!nxb_path_is_startup("/atmosphere/contents", 20));
+    CHECK(!nxb_path_is_startup("/", 1));
     CHECK(internal(NXB_INTERNAL_DIR));
     CHECK(internal("/NXBridge/trash/x"));
     CHECK(internal("/nxbr\xC4\xB1" "dge/x"));

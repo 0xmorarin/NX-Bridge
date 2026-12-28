@@ -19,7 +19,10 @@ enum {
     Kind_Move = 14,
     Kind_Trash = 15,
     Kind_Replace = 16,
-    Kind_Last = Kind_Replace,
+    Kind_TrashList = 17,
+    Kind_Restore = 18,
+    Kind_Purge = 19,
+    Kind_Last = Kind_Purge,
 };
 
 typedef enum {
@@ -36,6 +39,7 @@ typedef enum {
 #define STATUS_LEN 2
 #define MAX_BODY (NXB_MAX_PAYLOAD - STATUS_LEN)
 #define ENTRY_FIXED_LEN 27
+#define TRASH_ENTRY_FIXED_LEN 28
 
 static const uint8_t MAGIC[4] = {'N', 'X', 'B', 'R'};
 
@@ -427,7 +431,19 @@ static bool take_changeable_path(NxbServer *s, size_t at)
         return false;
     if (nxb_path_is_root(s->path, strlen(s->path)) || is_internal(s->path))
         return fail(s, Status_Refused, "the console does not allow changes here");
+    if (nxb_path_is_system(s->path, strlen(s->path)))
+        return fail(s, Status_Refused, "this folder belongs to the console");
     dir_end(s); // Not every storage can change while a folder is being read.
+    return true;
+}
+
+// Like take_changeable_path, for something that would be gone from there.
+static bool take_removable_path(NxbServer *s, size_t at)
+{
+    if (!take_changeable_path(s, at))
+        return false;
+    if (nxb_path_is_startup(s->path, strlen(s->path)))
+        return fail(s, Status_Refused, "the console needs this folder");
     return true;
 }
 
@@ -451,7 +467,7 @@ static bool handle_move(NxbServer *s)
         return false;
     memcpy(s->child, s->path, sizeof(s->child));
     s->len = 2 + from_len;
-    if (!take_changeable_path(s, 2))
+    if (!take_removable_path(s, 2))
         return false;
     // Where the case of a name does not matter, the storage has to notice.
     if (strncmp(s->child, s->path, from_len) == 0 && s->child[from_len] == '/')
@@ -466,7 +482,7 @@ static bool handle_trash(NxbServer *s)
     NxbFileInfo info = {0};
     uint64_t id = 0;
 
-    if (!take_changeable_path(s, 0))
+    if (!take_removable_path(s, 0))
         return false;
     NxbFsResult r = p->stat(p->ctx, s->path, &info);
     if (r == NxbFs_Ok)
@@ -480,6 +496,119 @@ static bool handle_trash(NxbServer *s)
     }
     put_le(body(s), id, 8);
     return ok(s, 8);
+}
+
+static bool parse_trash_id(const char *name, uint64_t *id)
+{
+    *id = 0;
+    for (size_t i = 0; i < 16; i++) {
+        char c = name[i];
+        if (c >= '0' && c <= '9')
+            *id = *id << 4 | (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            *id = *id << 4 | (uint64_t)(c - 'a' + 10);
+        else
+            return false;
+    }
+    return name[16] == '\0';
+}
+
+// Adds an entry to the reply: id, reason, whether it is a folder, length, time
+// of removal, length of the path where it was, that path. The reason is 0 and
+// the path empty if they are not known any more. Returns the length used, or 0
+// if there is no item.
+static size_t put_trash_entry(NxbServer *s, uint64_t id, uint8_t *out)
+{
+    const NxbPlatform *p = s->platform;
+    NxbFileInfo item = {0}, info = {0};
+    size_t got = 0;
+    TrashPath info_path = trash_path(id, "/info");
+
+    if (p->stat(p->ctx, trash_path(id, "/item").text, &item) != NxbFs_Ok)
+        return 0;
+    if (p->stat(p->ctx, info_path.text, &info) != NxbFs_Ok)
+        info.modified = 0;
+    if (p->read(p->ctx, info_path.text, 0, s->record, sizeof(s->record) - 1, &got) != NxbFs_Ok || got < 2 ||
+        (s->record[0] != 'D' && s->record[0] != 'R') || nxb_path_check(s->record + 1, got - 1) != NxbPath_Ok) {
+        s->record[0] = 0;
+        got = 1;
+    }
+    put_le(out, id, 8);
+    out[8] = (uint8_t)s->record[0];
+    out[9] = item.is_dir;
+    put_le(out + 10, item.is_dir ? 0 : item.len, 8);
+    put_le(out + 18, info.modified, 8);
+    put_le(out + 26, got - 1, 2);
+    memcpy(out + TRASH_ENTRY_FIXED_LEN, s->record + 1, got - 1);
+    return TRASH_ENTRY_FIXED_LEN + got - 1;
+}
+
+// Takes where to start, 0 at first. The reply begins with where to go on, or 0
+// at the end.
+static bool handle_trash_list(NxbServer *s)
+{
+    const NxbPlatform *p = s->platform;
+    uint32_t first = (uint32_t)get_le(payload(s), 4);
+    uint32_t pos = 0;
+    size_t used = 4;
+    uint64_t id;
+    bool is_dir;
+
+    dir_end(s);
+    NxbFsResult r = p->dir_open(p->ctx, NXB_TRASH_DIR);
+    if (r == NxbFs_NotFound) {
+        put_le(body(s), 0, 4);
+        return ok(s, used);
+    }
+    if (r != NxbFs_Ok)
+        return fail_fs(s, r);
+    while (used + TRASH_ENTRY_FIXED_LEN + NXB_PATH_MAX <= MAX_BODY) {
+        r = p->dir_next(p->ctx, s->name, &is_dir);
+        if (r != NxbFs_Ok)
+            break;
+        if (pos++ >= first && parse_trash_id(s->name, &id))
+            used += put_trash_entry(s, id, body(s) + used);
+    }
+    p->dir_close(p->ctx);
+    if (r != NxbFs_Ok && r != NxbFs_NotFound)
+        return fail_fs(s, r);
+    put_le(body(s), r == NxbFs_Ok ? pos : 0, 4);
+    return ok(s, used);
+}
+
+// Takes an id and the path to put the item at.
+static bool handle_restore(NxbServer *s)
+{
+    const NxbPlatform *p = s->platform;
+    uint64_t id = get_le(payload(s), 8);
+
+    if (!take_changeable_path(s, 8))
+        return false;
+    NxbFsResult r = p->rename(p->ctx, trash_path(id, "/item").text, s->path);
+    if (r != NxbFs_Ok)
+        return fail_fs(s, r);
+    trash_forget(s, id);
+    return ok(s, 0);
+}
+
+// Takes an id. This is the only request that destroys anything.
+static bool handle_purge(NxbServer *s)
+{
+    const NxbPlatform *p = s->platform;
+    uint64_t id = get_le(payload(s), 8);
+
+    if (p->temp_create == NULL)
+        return fail(s, Status_Refused, "changing files is turned off on the console");
+    // It may need the item.
+    recover(s);
+    if (s->replacing)
+        return fail_fs(s, NxbFs_Failed);
+    dir_end(s);
+    NxbFsResult r = p->remove_tree(p->ctx, trash_path(id, "/item").text);
+    if (r != NxbFs_Ok)
+        return fail_fs(s, r);
+    trash_forget(s, id);
+    return ok(s, 0);
 }
 
 static void upload_drop(NxbServer *s)
@@ -711,6 +840,9 @@ static const struct {
     [Kind_Move] = {handle_move, 2, NXB_MAX_PAYLOAD},
     [Kind_Trash] = {handle_trash, 0, NXB_MAX_PAYLOAD},
     [Kind_Replace] = {handle_replace, 24, NXB_MAX_PAYLOAD},
+    [Kind_TrashList] = {handle_trash_list, 4, 4},
+    [Kind_Restore] = {handle_restore, 8, NXB_MAX_PAYLOAD},
+    [Kind_Purge] = {handle_purge, 8, 8},
 };
 
 // Receives a request. Returns its kind, or 0 if the connection must end.

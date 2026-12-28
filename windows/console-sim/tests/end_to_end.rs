@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use console_sim::Console;
 use nxbridge_core::{
-    Client, Connect, DownloadError, Options, Remote, RemoteError, Store, UploadError, download, list,
-    replace, upload,
+    Client, Connect, DownloadError, Options, Remote, RemoteError, Store, TrashItem, UploadError, download,
+    list, replace, upload,
 };
 use tempfile::TempDir;
 
@@ -318,6 +318,8 @@ fn a_read_only_console_stores_nothing() {
     assert!(c.trash("/f").is_err() && c.rename("/f", "/g").is_err() && c.create_dir("/d").is_err());
     let version = c.stat("/f").unwrap().version;
     assert!(c.begin_replacing("/f", version, 1, 0).is_err());
+    assert!(c.restore(1, "/g").is_err() && c.purge(1).is_err());
+    assert_eq!(c.trash_page(0).unwrap().items, []);
     assert_eq!(fs::read(sd.path().join("f")).unwrap(), b"f");
     fs::remove_file(sd.path().join("f")).unwrap();
     for id in [0, 1] {
@@ -342,6 +344,144 @@ fn trash_of(sd: &Path) -> Vec<(char, String, Option<Vec<u8>>)> {
     }
     found.sort();
     found
+}
+
+fn trash_items(c: &mut impl Store) -> Vec<TrashItem> {
+    let (mut items, mut next) = (Vec::new(), Some(0));
+    while let Some(first) = next {
+        let page = c.trash_page(first).unwrap();
+        items.extend(page.items);
+        next = page.next;
+    }
+    items
+}
+
+#[test]
+fn the_trash_can_be_listed_restored_and_emptied() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let at = |p: &str| b.sd.path().join(p);
+    assert_eq!(trash_items(&mut c), []);
+    fs::create_dir_all(at("d/e")).unwrap();
+    fs::write(at("d/e/f"), b"inside").unwrap();
+    fs::write(at("f"), b"old").unwrap();
+    c.trash("/d").unwrap();
+    let version = c.stat("/f").unwrap().version;
+    replace(&mut c, &b.source(b"new"), "/f", version, 0).unwrap();
+
+    let items = trash_items(&mut c);
+    assert_eq!(items.len(), 2);
+    let dir = items.iter().find(|i| i.is_dir).unwrap();
+    let file = items.iter().find(|i| !i.is_dir).unwrap();
+    assert_eq!((dir.path.as_deref(), dir.replaced), (Some("/d"), false));
+    assert_eq!((file.path.as_deref(), file.replaced, file.len), (Some("/f"), true, 3));
+    assert!(file.removed > 0);
+
+    // Nothing is overwritten, and the item stays if it cannot be restored.
+    assert_eq!(c.restore(file.id, "/f"), Err(RemoteError::AlreadyExists));
+    assert!(c.restore(file.id, "/nxbridge/x").is_err() && c.restore(file.id, "/Nintendo/x").is_err());
+    assert_eq!(c.restore(file.id, "/missing/f"), Err(RemoteError::NotFound));
+    c.restore(file.id, "/f.old").unwrap();
+    assert_eq!((fs::read(at("f")).unwrap(), fs::read(at("f.old")).unwrap()), (b"new".into(), b"old".into()));
+    c.restore(dir.id, "/d").unwrap();
+    assert_eq!(fs::read(at("d/e/f")).unwrap(), b"inside");
+    assert_eq!(trash_items(&mut c), []);
+    assert_eq!(c.restore(dir.id, "/x"), Err(RemoteError::NotFound));
+
+    c.trash("/d").unwrap();
+    // An item stays usable if the record of where it was is damaged.
+    let id = trash_items(&mut c)[0].id;
+    fs::write(at(&format!("nxbridge/trash/{id:016x}/info")), b"D../x").unwrap();
+    assert_eq!(trash_items(&mut c)[0].path, None);
+    c.purge(id).unwrap();
+    assert_eq!(c.purge(id), Err(RemoteError::NotFound));
+    assert_eq!(fs::read_dir(at("nxbridge/trash")).unwrap().count(), 0);
+    assert_eq!(names(&mut c, "/"), HashSet::from(["f".into(), "f.old".into()]));
+}
+
+#[test]
+fn a_full_trash_is_listed_completely() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let name = "n".repeat(200);
+    let expected: HashSet<_> = (0..400).map(|i| format!("/{name}{i}")).collect();
+    for path in &expected {
+        fs::write(b.sd.path().join(&path[1..]), b"x").unwrap();
+        c.trash(path).unwrap();
+    }
+    assert!(c.trash_page(0).unwrap().next.is_some());
+    let items = trash_items(&mut c);
+    assert_eq!(items.len(), 400);
+    assert_eq!(items.into_iter().map(|i| i.path.unwrap()).collect::<HashSet<_>>(), expected);
+}
+
+#[test]
+fn losing_power_while_restoring_or_emptying_is_harmless() {
+    for changes in 0..8 {
+        for purge in [false, true] {
+            let b = Bench::new();
+            let mut c = b.client();
+            fs::create_dir(b.sd.path().join("d")).unwrap();
+            fs::write(b.sd.path().join("d/f"), b"inside").unwrap();
+            fs::write(b.sd.path().join("other"), b"other").unwrap();
+            c.trash("/d").unwrap();
+            c.trash("/other").unwrap();
+            let items = trash_items(&mut c);
+            let id = items.iter().find(|i| i.is_dir).unwrap().id;
+            b.console.knobs.changes.store(changes, Ordering::SeqCst);
+            let done = if purge { c.purge(id) } else { c.restore(id, "/d") }.is_ok();
+
+            let mut c = restart(b.sd.path(), 7000);
+            let items = trash_items(&mut c);
+            let left = items.iter().any(|i| i.id == id);
+            let why = format!("after {changes} changes, purge: {purge}");
+            assert!(items.iter().any(|i| i.path.as_deref() == Some("/other")), "{why}");
+            assert!(!done || !left, "{why}");
+            if purge {
+                assert!(!b.sd.path().join("d").exists(), "{why}");
+                if left {
+                    c.purge(id).unwrap();
+                }
+            } else {
+                assert_ne!(b.sd.path().join("d/f").exists(), left, "{why}");
+                if left {
+                    c.restore(id, "/d").unwrap();
+                }
+                assert_eq!(fs::read(b.sd.path().join("d/f")).unwrap(), b"inside", "{why}");
+            }
+            assert_eq!(trash_items(&mut c).len(), 1, "{why}");
+        }
+    }
+}
+
+#[test]
+fn folders_the_console_needs_are_protected() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let at = |p: &str| b.sd.path().join(p);
+    for dir in ["Nintendo/Contents", "emuMMC/RAW1", "atmosphere/contents", "bootloader", "config/nx-bridge"] {
+        fs::create_dir_all(at(dir)).unwrap();
+    }
+    fs::write(at("Nintendo/f"), b"f").unwrap();
+    fs::write(at("atmosphere/f"), b"f").unwrap();
+    let version = c.stat("/Nintendo/f").unwrap().version;
+    for dir in ["/Nintendo", "/nintendo", "/emuMMC", "/atmosphere", "/ATMOSPHERE", "/bootloader", "/config"] {
+        assert!(matches!(c.trash(dir), Err(RemoteError::Failed(_))), "{dir}");
+        assert!(matches!(c.rename(dir, "/x"), Err(RemoteError::Failed(_))), "{dir}");
+    }
+    for path in ["/Nintendo/f", "/Nintendo/Contents", "/emuMMC/RAW1", "/config/nx-bridge"] {
+        assert!(matches!(c.trash(path), Err(RemoteError::Failed(_))), "{path}");
+        assert!(matches!(c.rename(path, "/x"), Err(RemoteError::Failed(_))), "{path}");
+    }
+    assert!(c.begin("/config/nx-bridge/lifecycle.log", 0, 0).is_err());
+    assert!(c.create_dir("/Nintendo/new").is_err() && c.begin("/Nintendo/new", 0, 0).is_err());
+    assert!(c.begin_replacing("/Nintendo/f", version, 0, 0).is_err());
+    assert!(c.rename("/atmosphere/f", "/Nintendo/g").is_err());
+
+    // Reading them, and managing what is in the other two, is fine.
+    assert_eq!(names(&mut c, "/Nintendo").len(), 2);
+    c.create_dir("/atmosphere/contents/new").unwrap();
+    c.trash("/atmosphere/f").unwrap();
 }
 
 #[test]
@@ -544,7 +684,8 @@ fn losing_power_never_loses_a_file() {
 
             // Everything still works.
             let version = c.stat("/replaced").unwrap().version;
-            replace(&mut c, &b.source(b"third"), "/replaced", version, 0).unwrap();
+            replace(&mut c, &b.source(b"third"), "/replaced", version, 0)
+                .unwrap_or_else(|e| panic!("{why}: {e}"));
             outcomes.insert((now, replaced, deleted));
         }
     }
@@ -605,7 +746,7 @@ fn malformed_requests_end_the_connection() {
     ends(&[&[0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]], 0); // no greeting
     ends(&[&hello, &hello], 1);
     ends(&[&hello, &[0xFF, 0xFF, 0xFF, 0xFF, 2, 0, 0, 0, 2, 0, 0, 0]], 1); // too long
-    ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 17, 0, 0, 0]], 1); // unknown kind
+    ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 20, 0, 0, 0]], 1); // unknown kind
     ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 2, 1, 0, 0]], 1); // a reply
     ends(&[&hello, &[0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 1, 0]], 1); // reserved
     ends(&[&hello, &[7, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0], &[0; 7]], 1); // short

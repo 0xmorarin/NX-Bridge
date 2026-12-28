@@ -37,3 +37,12 @@ bool nxb_path_is_root(const char *path, size_t len);
 // might treat as the same directory. The path must already have passed
 // nxb_path_check.
 bool nxb_path_is_internal(const char *path, size_t len);
+
+// True for the folders of the system's own data, where installed software and
+// an emulated system are kept, and everything in them. Any change there could
+// make them unusable. Also true for the log of NX Bridge itself.
+bool nxb_path_is_system(const char *path, size_t len);
+
+// True for folders that must stay where they are because the console starts from
+// them, or because the log is in there, but not for what is in them.
+bool nxb_path_is_startup(const char *path, size_t len);

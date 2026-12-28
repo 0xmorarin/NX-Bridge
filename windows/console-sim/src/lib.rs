@@ -70,6 +70,7 @@ struct Platform {
     rename: Option<unsafe extern "C" fn(&mut Host, *const c_char, *const c_char) -> FsResult>,
     save: Option<unsafe extern "C" fn(&mut Host, *const c_char, *const u8, usize) -> FsResult>,
     remove: Option<unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult>,
+    remove_tree: Option<unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult>,
     hash_begin: unsafe extern "C" fn(&mut Host),
     hash_update: unsafe extern "C" fn(&mut Host, *const u8, usize),
     hash_end: unsafe extern "C" fn(&mut Host, &mut [u8; 32]),
@@ -333,6 +334,27 @@ unsafe extern "C" fn save(host: &mut Host, path: *const c_char, data: *const u8,
     answer(result)
 }
 
+/// Deletes one thing at a time, so that power can fail in the middle.
+fn delete_tree(host: &Host, path: &Path) -> io::Result<()> {
+    if !path.is_dir() {
+        host.change()?;
+        return fs::remove_file(path);
+    }
+    for entry in fs::read_dir(path)? {
+        delete_tree(host, &entry?.path())?;
+    }
+    host.change()?;
+    fs::remove_dir(path)
+}
+
+unsafe extern "C" fn remove_tree(host: &mut Host, path: *const c_char) -> FsResult {
+    let path = unsafe { host.path(path) };
+    if !path.exists() {
+        return FsResult::NotFound;
+    }
+    answer(delete_tree(host, &path))
+}
+
 unsafe extern "C" fn remove(host: &mut Host, path: *const c_char) -> FsResult {
     let path = unsafe { host.path(path) };
     if !path.exists() {
@@ -448,6 +470,7 @@ fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<
         rename: writable.then_some(rename),
         save: writable.then_some(save),
         remove: writable.then_some(remove),
+        remove_tree: writable.then_some(remove_tree),
         hash_begin,
         hash_update,
         hash_end,

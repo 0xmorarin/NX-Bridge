@@ -87,6 +87,9 @@ typedef struct {
     NxbFsResult (*save)(void *ctx, const char *path, const void *data, size_t len);
     // Deletes a file or an empty folder. Used only on the server's own ones.
     NxbFsResult (*remove)(void *ctx, const char *path);
+    // Deletes a file, or a folder with all it contains. Used only on items in
+    // the trash.
+    NxbFsResult (*remove_tree)(void *ctx, const char *path);
 
     // SHA-256, one calculation at a time.
     void (*hash_begin)(void *ctx);
