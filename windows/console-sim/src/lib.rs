@@ -150,11 +150,12 @@ impl Host {
 
     /// Uses up one change to the storage.
     fn change(&self) -> io::Result<()> {
-        self.knobs
-            .changes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .map(drop)
-            .map_err(|_| io::Error::other("no power"))
+        match self.knobs.changes.load(Ordering::SeqCst) {
+            0 => return Err(io::Error::other("no power")),
+            u64::MAX => {}
+            n => self.knobs.changes.store(n - 1, Ordering::SeqCst),
+        }
+        Ok(())
     }
 
     fn temp_path(&self) -> PathBuf {
