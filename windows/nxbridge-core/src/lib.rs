@@ -1,7 +1,10 @@
-//! Transfer logic for NX Bridge, independent of the connection used.
+//! Transfer logic and protocol for NX Bridge.
 
+mod client;
 mod download;
+pub mod frame;
 mod remote;
 
+pub use client::{Client, Connect};
 pub use download::{DownloadError, Options, Report, download};
 pub use remote::{Digest, Meta, Remote, RemoteError};

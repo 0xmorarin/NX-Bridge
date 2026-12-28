@@ -1,0 +1,80 @@
+//! Wire format shared by requests and replies.
+//!
+//! Every frame is a 12-byte header followed by the payload. All integers are
+//! little-endian:
+//!
+//! | bytes | field                                   |
+//! |-------|-----------------------------------------|
+//! | 0..4  | payload length, at most [`MAX_PAYLOAD`] |
+//! | 4..8  | request id, repeated in the reply       |
+//! | 8     | kind                                    |
+//! | 9     | 0 for a request, 1 for a reply          |
+//! | 10..12| reserved, zero                          |
+
+use std::io::{self, Read, Write};
+
+pub const HEADER_LEN: usize = 12;
+pub const MAX_PAYLOAD: usize = 64 * 1024;
+/// Largest read whose reply, including its status, fits in one frame.
+pub const MAX_READ: usize = MAX_PAYLOAD - 2;
+pub const MAGIC: [u8; 4] = *b"NXBR";
+pub const VERSION: u16 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Hello = 1,
+    Ping = 2,
+    Stat = 3,
+    Read = 4,
+    Sha256 = 5,
+}
+
+impl Kind {
+    fn from_byte(b: u8) -> Option<Self> {
+        [Self::Hello, Self::Ping, Self::Stat, Self::Read, Self::Sha256].into_iter().find(|k| *k as u8 == b)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub id: u32,
+    pub kind: Kind,
+    pub reply: bool,
+    pub payload: Vec<u8>,
+}
+
+fn invalid(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+pub fn write_frame(w: &mut impl Write, frame: &Frame) -> io::Result<()> {
+    if frame.payload.len() > MAX_PAYLOAD {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "payload too long"));
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + frame.payload.len());
+    out.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&frame.id.to_le_bytes());
+    out.extend_from_slice(&[frame.kind as u8, frame.reply as u8, 0, 0]);
+    out.extend_from_slice(&frame.payload);
+    w.write_all(&out)?;
+    w.flush()
+}
+
+/// Reads one frame. A malformed frame gives `InvalidData`, after which the
+/// stream position is meaningless and the connection must be dropped.
+pub fn read_frame(r: &mut impl Read) -> io::Result<Frame> {
+    let mut h = [0u8; HEADER_LEN];
+    r.read_exact(&mut h)?;
+    let len = u32::from_le_bytes(h[0..4].try_into().unwrap()) as usize;
+    // Checked before allocating.
+    if len > MAX_PAYLOAD {
+        return Err(invalid("payload too long"));
+    }
+    let kind = Kind::from_byte(h[8]).ok_or_else(|| invalid("unknown kind"))?;
+    if h[9] > 1 || h[10] != 0 || h[11] != 0 {
+        return Err(invalid("bad header"));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(Frame { id: u32::from_le_bytes(h[4..8].try_into().unwrap()), kind, reply: h[9] == 1, payload })
+}
