@@ -1,0 +1,44 @@
+name: Release
+
+# A tag such as v1.2.3 makes a draft, which is looked at before it is published.
+# Started by hand, it only shows that everything works.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+
+  draft:
+    name: Draft
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get what was built
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -D built
+      - name: Package
+        run: python3 tools/package_release.py built release
+      - name: Show it
+        run: cat release/SHA256SUMS
+      - name: Make the draft
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 tools/package_release.py --version)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then echo "the tag is not v$version"; exit 1; fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "NX Bridge $version" \
+            --notes-file "docs/releases/$version.md" release/*

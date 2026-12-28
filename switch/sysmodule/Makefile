@@ -53,6 +53,13 @@ INCLUDES	:=	../common/include ../tls ../mbedtls $(MBEDTLS)/include $(MBEDTLS)/li
 #---------------------------------------------------------------------------------
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
+# The same as that of the programs for Windows.
+VERSION	:=	$(shell sed -n 's/^version = "\(.*\)"/\1/p' $(TOPDIR)/../../windows/nxbridge/Cargo.toml)
+ifeq ($(VERSION),)
+$(error windows/nxbridge/Cargo.toml has no version)
+endif
+DEFINES	:=	-DNXB_VERSION='"$(VERSION)"'
+
 CFLAGS	:=	-g -Wall -Wextra -Werror -O2 -ffunction-sections \
 			$(ARCH) $(DEFINES)
 

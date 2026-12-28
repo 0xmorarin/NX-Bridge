@@ -119,11 +119,11 @@ static void log_line(const char *line, int n, size_t size)
 
 static void log_event(const char *event, u64 uptime_s, u64 value)
 {
-    char line[256];
+    char line[320];
     struct mallinfo heap = mallinfo();
     u32 hos = hosversionGet();
     int n = snprintf(line, sizeof(line),
-                     "event=%s uptime_s=%lu value=%lu mem_used=%lu mem_total=%lu heap_used=%lu heap_peak=%lu hos=%u.%u.%u log_failures=%u\n",
+                     "event=%s uptime_s=%lu value=%lu mem_used=%lu mem_total=%lu heap_used=%lu heap_peak=%lu hos=%u.%u.%u log_failures=%u version=" NXB_VERSION "\n",
                      event, uptime_s, value,
                      process_info(InfoType_UsedMemorySize), process_info(InfoType_TotalMemorySize),
                      (u64)heap.uordblks, (u64)heap.arena,

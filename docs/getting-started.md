@@ -15,7 +15,7 @@ NX Bridge has been tried on the first model of the Switch with system version 23
 ## Installing
 
 1. **Computer:** run `nx-bridge-setup.exe`. It installs NX Bridge for you only. Administrator rights are needed just for WinFsp, which shows the drive.
-2. **Console:** turn it off and put its SD card into the computer. Copy the folder `atmosphere` from the Switch package to the card. Folders with the same name are merged, and nothing else has to be replaced.
+2. **Console:** turn it off and put its SD card into the computer. Copy the folder `atmosphere` from `nx-bridge-switch.zip` to the card. Folders with the same name are merged, and nothing else has to be replaced.
 3. **Pairing:** in the window of NX Bridge, choose the SD card under *Add a console* and select **Pair**.
 4. Eject the card, put it back into the console and turn the console on.
 
@@ -49,7 +49,7 @@ The console is not reachable while it sleeps. The drive comes back by itself aft
 ## Updating
 
 - **Computer:** run the new installer. Settings and pairings stay. It closes the program in the notification area by itself. If that does not end, or the window of NX Bridge is open, nothing is changed and you are asked to close it.
-- **Console:** turn it off and copy the folder `atmosphere` from the new package to the SD card. It stays paired.
+- **Console:** turn it off and copy the folder `atmosphere` from the new `nx-bridge-switch.zip` to the SD card. It stays paired.
 
 ## Removing
 
@@ -91,7 +91,7 @@ If you lose a paired computer, put the SD card into the one you still use and en
 ## インストール
 
 1. **PC:** `nx-bridge-setup.exe` を実行します。NX Bridgeは、現在のユーザーだけにインストールされます。管理者の許可が必要なのは、ドライブの表示に使うWinFspだけです。
-2. **Switch:** 電源を切り、SDカードをPCに入れます。Switch用パッケージの `atmosphere` フォルダーを、SDカードへコピーします。同じ名前のフォルダーは統合されます。ほかのファイルを置き換える必要はありません。
+2. **Switch:** 電源を切り、SDカードをPCに入れます。`nx-bridge-switch.zip` の中の `atmosphere` フォルダーを、SDカードへコピーします。同じ名前のフォルダーは統合されます。ほかのファイルを置き換える必要はありません。
 3. **登録:** NX Bridgeの画面の「Switchを追加」でSDカードを選び、登録します。
 4. SDカードを取り出してSwitchに戻し、電源を入れます。
 
@@ -125,7 +125,7 @@ NX Bridge自体はインストールされますが、WinFspを入れるまでSD
 ## 更新
 
 - **PC:** 新しいインストーラーを実行します。設定と登録は残ります。通知領域のプログラムは自動で終了します。終了できない場合や、NX Bridgeの画面が開いている場合は、何も変更せずに、閉じるよう案内します。
-- **Switch:** 電源を切り、新しいパッケージの `atmosphere` フォルダーをSDカードへコピーします。登録は残ります。
+- **Switch:** 電源を切り、新しい `nx-bridge-switch.zip` の中の `atmosphere` フォルダーをSDカードへコピーします。登録は残ります。
 
 ## 削除
 
