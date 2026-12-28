@@ -16,7 +16,7 @@ mod session;
 mod settings;
 mod status_file;
 
-pub use automatic::Pace;
+pub use automatic::{KEPT, Pace};
 pub use autostart::Autostart;
 pub use backups::{BackupClient, BackupService, Offer, SaveProblem};
 pub use cards::cards;

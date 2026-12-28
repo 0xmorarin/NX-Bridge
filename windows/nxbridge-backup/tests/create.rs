@@ -439,17 +439,18 @@ fn only_interrupted_backups_are_removed() {
     assert_nothing_new(&folders, 2);
 }
 
+fn junction(from: &Path, to: &Path) {
+    let command = ["/c", "mklink", "/j"].map(std::ffi::OsStr::new);
+    let status = std::process::Command::new("cmd").args(command).arg(from).arg(to).output().unwrap();
+    assert!(status.status.success());
+}
+
 /// Links could lead the files to anywhere, or show others as part of a backup.
 #[test]
 fn links_are_not_followed() {
     let dir = TempDir::new().unwrap();
     let outside = TempDir::new().unwrap();
     let folders = Folders::new(dir.path().into());
-    let junction = |from: &Path, to: &Path| {
-        let command = ["/c", "mklink", "/j"].map(std::ffi::OsStr::new);
-        let status = std::process::Command::new("cmd").args(command).arg(from).arg(to).output().unwrap();
-        assert!(status.status.success());
-    };
     junction(&dir.path().join("a5".repeat(8)), outside.path());
     assert!(matches!(create(&folders, &mut Source::example()), Err(BackupError::Local(_))));
     assert_eq!(contents(outside.path()), BTreeMap::new());
@@ -494,7 +495,7 @@ fn only_old_automatic_backups_of_the_same_save_are_deleted() {
 
     // An unknown system may be a different one each time.
     assert!(folders.of_save(&unknown_system).unwrap().is_empty());
-    assert_eq!(folders.thin(&unknown_system, 1, &newest).unwrap(), 0);
+    assert!(folders.thin(&unknown_system, 1, &newest).is_err());
     assert_eq!(fs::read_dir(dir.path().join(".incomplete")).unwrap().count(), 0);
 }
 
@@ -509,4 +510,168 @@ fn a_backup_in_use_is_not_deleted_partly() {
     drop(file);
     folders.delete(&backup).unwrap();
     assert!(folders.list().unwrap().is_empty());
+}
+
+/// Makes automatic backups, the oldest first.
+fn make_automatic(folders: &Folders, save: Save, count: usize) -> Vec<PathBuf> {
+    let options = Options { is_automatic: true, ..options() };
+    let mut source = Source::new(&[("/a", Some(b"x"))]);
+    (0..count).map(|_| folders.create(save, &mut source, options, |_, _| true).unwrap().0).collect()
+}
+
+/// Puts a backup there as a version before automatic backups made it.
+fn put_old(folders: &Folders, name: &str, manifest: &str) -> PathBuf {
+    let folder = folders.root().join("a5".repeat(8)).join("0100000000010000").join(name);
+    fs::create_dir_all(folder.join("files/folder")).unwrap();
+    fs::write(folder.join("manifest.txt"), manifest).unwrap();
+    fs::write(folder.join("files/save.dat"), b"progress").unwrap();
+    fs::write(folder.join("files/%1"), b"device").unwrap();
+    fs::write(folder.join("files/folder/セーブ"), b"abc").unwrap();
+    folder
+}
+
+/// The descriptions were written by those versions.
+#[test]
+fn backups_of_earlier_versions_are_kept_and_understood() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let place = Environment::EmuMmc(Some(0x1234));
+    let old = [
+        ("1", include_str!("old/sysmmc.txt"), Environment::SysMmc),
+        // Its number could be that of another one as well.
+        ("2", include_str!("old/emummc-number.txt"), Environment::EmuMmc(None)),
+        ("3", include_str!("old/emummc-place.txt"), place),
+    ];
+    let put = old.map(|(name, manifest, _)| put_old(&folders, name, manifest));
+    let before = put.each_ref().map(|folder| contents(folder));
+
+    let list = folders.list().unwrap();
+    assert_eq!(list.len(), 3);
+    for (folder, (_, _, environment)) in put.iter().zip(old) {
+        let manifest = check(folder).unwrap();
+        assert_eq!(manifest.save, Save { environment, ..SAVE });
+        assert_eq!((manifest.created, manifest.revision), (1_798_469_795, Some(0x1234)));
+        assert!(!manifest.is_automatic, "nobody knows");
+        assert_eq!(manifest.folders[0].path, "/folder");
+        let files: Vec<_> = manifest.files.iter().map(|f| (&*f.path, &*f.stored, f.len)).collect();
+        assert_eq!(
+            files,
+            [("/con", "%1", 6), ("/save.dat", "save.dat", 8), ("/folder/セーブ", "folder/セーブ", 3)]
+        );
+        assert!(list.iter().any(|b| b.folder == *folder && *b.content.as_ref().unwrap() == manifest));
+    }
+
+    // They are neither counted nor deleted, and nothing rewrites them.
+    for environment in [Environment::SysMmc, place] {
+        let save = Save { environment, ..SAVE };
+        assert_eq!(folders.of_save(&save).unwrap().len(), 1);
+        let new = make_automatic(&folders, save, 3);
+        assert_eq!(folders.thin(&save, 1, &new[2]).unwrap(), 2);
+    }
+    assert_eq!(folders.remove_interrupted().unwrap(), 0);
+    assert_eq!(put.each_ref().map(|folder| contents(folder)), before);
+
+    // They can still be damaged, and what they lack does not excuse the new ones.
+    fs::write(put[0].join("files/save.dat"), b"progresz").unwrap();
+    assert!(matches!(check(&put[0]), Err(Damage::Different(path)) if path == "/save.dat"));
+    for (_, manifest, _) in old {
+        assert!(Manifest::read(&manifest.replacen("index 0", "index 1", 1)).is_none());
+    }
+}
+
+#[test]
+fn nothing_is_deleted_without_the_new_backup() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let made = make_automatic(&folders, SAVE, 4);
+    let before = contents(dir.path());
+    assert!(folders.thin(&SAVE, 1, &dir.path().join("none")).is_err());
+    assert_eq!(contents(dir.path()), before);
+    let manifest = fs::read_to_string(made[3].join("manifest.txt")).unwrap();
+    fs::write(made[3].join("manifest.txt"), &manifest[1..]).unwrap();
+    assert!(folders.thin(&SAVE, 1, &made[3]).is_err());
+    assert!(made.iter().all(|f| f.exists()));
+    // Nor by a backup that fails.
+    let mut full = Source::new(&[("/a", Some(b"x"))]);
+    full.extra_len = 1 << 60;
+    assert!(matches!(create(&folders, &mut full), Err(BackupError::NoSpace)));
+    assert!(made.iter().all(|f| f.exists()));
+}
+
+#[test]
+fn a_backup_that_cannot_be_deleted_stays_whole() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let made = make_automatic(&folders, SAVE, 4);
+    let file = fs::File::open(made[1].join("files/a")).unwrap();
+    assert!(folders.thin(&SAVE, 1, &made[3]).is_err());
+    check(&made[1]).unwrap();
+    assert_eq!(made.iter().map(|f| f.exists()).collect::<Vec<_>>(), [false, true, false, true]);
+    drop(file);
+    assert_eq!(folders.thin(&SAVE, 1, &made[3]).unwrap(), 1);
+}
+
+#[test]
+fn several_programs_can_delete_at_the_same_time() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let made = make_automatic(&folders, SAVE, 24);
+    let newest = made.last().unwrap();
+    let count: usize = std::thread::scope(|scope| {
+        let threads: Vec<_> =
+            (0..4).map(|_| scope.spawn(|| folders.thin(&SAVE, 4, newest).unwrap())).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    // Windows can let two of them take the same one.
+    assert!(count >= 20);
+    // Then what one of them leaves is deleted later.
+    folders.remove_interrupted().unwrap();
+    let left: Vec<_> = folders.of_save(&SAVE).unwrap();
+    assert!(left.len() == 4 && left.iter().all(|(folder, _)| check(folder).is_ok()) && newest.exists());
+    assert_eq!(fs::read_dir(dir.path().join(".incomplete")).unwrap().count(), 0);
+}
+
+#[test]
+fn deleting_does_not_reach_through_links() {
+    let (dir, outside) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let folders = Folders::new(dir.path().into());
+    let elsewhere = Folders::new(outside.path().into());
+    let theirs = make_automatic(&elsewhere, SAVE, 3);
+    let title = theirs[0].parent().unwrap();
+    let console = title.parent().unwrap();
+    let before = contents(outside.path());
+
+    // The folder of the console, that of the title, and a backup.
+    let (console_name, title_name) = (console.file_name().unwrap(), title.file_name().unwrap());
+    junction(&dir.path().join(console_name), console);
+    assert!(folders.of_save(&SAVE).unwrap().is_empty() && folders.list().unwrap().is_empty());
+    fs::remove_dir(dir.path().join(console_name)).unwrap();
+    fs::create_dir(dir.path().join(console_name)).unwrap();
+    let place = dir.path().join(console_name).join(title_name);
+    junction(&place, title);
+    assert!(folders.of_save(&SAVE).unwrap().is_empty() && folders.list().unwrap().is_empty());
+    fs::remove_dir(&place).unwrap();
+    let made = make_automatic(&folders, SAVE, 3);
+    junction(&place.join("0"), &theirs[0]);
+    // Something in a backup leads out of it.
+    junction(&made[0].join("files/link"), &theirs[1]);
+    assert_eq!(folders.thin(&SAVE, 1, &made[2]).unwrap(), 2);
+    assert!(!made[0].exists() && place.join("0").exists());
+    assert_eq!(contents(outside.path()), before);
+}
+
+/// The names of folders have only a part of the console's fingerprint.
+#[test]
+fn consoles_with_similar_fingerprints_are_told_apart() {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let mut similar = [0xa5; 32];
+    similar[8] = 0;
+    let other = Save { console: Fingerprint(similar), ..SAVE };
+    let (ours, theirs) = (make_automatic(&folders, SAVE, 3), make_automatic(&folders, other, 3));
+    assert_eq!(ours[0].parent(), theirs[0].parent());
+    assert_eq!(folders.of_save(&SAVE).unwrap().len(), 3);
+    assert_eq!(folders.thin(&SAVE, 1, &ours[2]).unwrap(), 2);
+    assert!(theirs.iter().all(|f| check(f).unwrap().save == other));
+    assert_eq!(folders.list().unwrap().len(), 4);
 }

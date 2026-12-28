@@ -1,0 +1,15 @@
+NX Bridge backup 1
+console a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+environment emummc 0000000000001234
+title 0100000000010000
+kind account
+user 00000000000000000000000000000001
+index 0
+created 1798469795
+revision 0000000000001234
+consistency unverified
+folder	folder	/folder
+file	6	263a4dbe41488fb87214b0032339dbb9f0c8da14c16dfcf13084bf3c2552eca5	%251	/con
+file	8	b5f90a96e680140d51e2ba945461716e44cc385940aee21f66020e66193647b7	save.dat	/save.dat
+file	3	ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad	folder/セーブ	/folder/セーブ
+sha256 895adf5aef5093e0f3a521c6f1decf9cb9d5c4bbe34b656ba6dbe21759ba609f

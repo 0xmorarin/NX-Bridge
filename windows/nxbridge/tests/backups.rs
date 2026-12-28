@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use console_sim::{Console, Pairing, SimSave, SimSaves};
 use nxbridge::{
-    BackupClient, BackupService, Pace, SaveProblem, Settings, Shared, Timing, keep_connected, pair,
+    BackupClient, BackupService, KEPT, Pace, SaveProblem, Settings, Shared, Timing, keep_connected, pair,
 };
 use nxbridge_backup::{Environment, Folders, Kind, check};
 use nxbridge_core::tls::Fingerprint;
@@ -225,6 +225,36 @@ fn changed_saves_are_backed_up_automatically() {
         setup.wait_for_backups(4);
         let made = setup.backups().iter().map(|b| check(b).unwrap().is_automatic).collect::<Vec<_>>();
         assert_eq!(made.iter().filter(|a| **a).count(), 3);
+    });
+}
+
+#[test]
+fn only_automatic_backups_make_room() {
+    let setup = Setup::new(true);
+    setup.run("generations", |client, _| {
+        client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
+        let own = setup.backups().remove(0);
+        setup.settings.set_automatic(setup.id, true).unwrap();
+        for n in 1..=KEPT + 3 {
+            let revision = {
+                let mut saves = setup.saves.lock().unwrap();
+                saves.saves[0].revision += 1;
+                saves.saves[0].revision
+            };
+            let start = Instant::now();
+            loop {
+                let list = Folders::new(setup.dir.path().join("backups")).list().unwrap();
+                assert!(list.len() > (n - 1).min(KEPT), "one was deleted too early");
+                if list.iter().any(|b| b.content.as_ref().is_ok_and(|m| m.revision == Some(revision))) {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        setup.wait_for_backups(1 + KEPT);
+        assert!(!check(&own).unwrap().is_automatic);
+        assert_eq!(client.automatic(setup.id), Ok(()));
     });
 }
 

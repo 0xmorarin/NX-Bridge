@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use eframe::egui;
-use nxbridge::{BackupClient, SaveProblem, Settings, Texts};
+use nxbridge::{BackupClient, KEPT, SaveProblem, Settings, Texts};
 use nxbridge_backup::Environment;
 use nxbridge_core::tls::Fingerprint;
 use nxbridge_core::{SaveId, SaveInfo};
@@ -166,6 +166,7 @@ impl AllSaves {
             result = settings.set_automatic(id, console.is_automatic);
             console.is_automatic = settings.is_automatic(id);
         }
+        ui.label(egui::RichText::new(texts.with("automatic_hint", &KEPT.to_string())).small());
         if let Some(why) = console.failure.as_ref().filter(|_| console.is_automatic) {
             let text = texts.with("automatic_failed", &problem(texts, why));
             ui.colored_label(ui.visuals().error_fg_color, text);

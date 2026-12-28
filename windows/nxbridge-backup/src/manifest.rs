@@ -45,6 +45,11 @@ pub fn environment_of(words: &str) -> Option<Environment> {
     }
 }
 
+fn is_old_emummc(words: &str) -> bool {
+    let number = words.strip_prefix("emummc ").unwrap_or_default();
+    number.len() == 8 && number.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Tells a save apart from all others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Save {
@@ -84,8 +89,8 @@ pub struct Manifest {
     pub save: Save,
     /// When the backup was made, in seconds since 1970.
     pub created: u64,
-    /// Whether it was made without being asked for. Only those are ever deleted
-    /// without being asked for.
+    /// Whether it is known that it was made without being asked for. Only those
+    /// are ever deleted without being asked for.
     pub is_automatic: bool,
     /// The console's number for this version of the save. It was the same before
     /// and after reading. `None` if the console did not tell it.
@@ -181,6 +186,10 @@ impl Manifest {
     }
 
     /// Returns `None` if the text is damaged in any way.
+    ///
+    /// Earlier versions did not write how the backup was made. The first ones also
+    /// had a number of eight digits for an emuMMC, which could be the same for
+    /// different ones, so it counts as unknown. Their files are never rewritten.
     pub fn read(text: &str) -> Option<Self> {
         let end = text.strip_suffix('\n')?.rfind('\n')? + 1;
         let (content, last) = text.split_at(end);
@@ -193,19 +202,24 @@ impl Manifest {
         if lines.next()? != FIRST_LINE {
             return None;
         }
+        let has_origin = content.lines().nth(8).is_some_and(|line| line.starts_with("made "));
         let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix(' ');
         let console = Fingerprint(from_hex(field("console")?)?);
-        let environment = environment_of(field("environment")?)?;
+        let environment = match field("environment")? {
+            words if !has_origin && is_old_emummc(words) => Environment::EmuMmc(None),
+            words => environment_of(words)?,
+        };
         let title = u64::from_str_radix(field("title")?, 16).ok()?;
         let kind = kind_of(field("kind")?)?;
         let user = u128::from_str_radix(field("user")?, 16).ok()?;
         let index = field("index")?.parse().ok()?;
         let created = field("created")?.parse().ok()?;
-        let is_automatic = match field("made")? {
-            "automatically" => true,
-            "by-user" => false,
-            _ => return None,
-        };
+        let is_automatic = has_origin
+            && match field("made")? {
+                "automatically" => true,
+                "by-user" => false,
+                _ => return None,
+            };
         let revision = match field("revision")? {
             "unknown" => None,
             number => Some(u64::from_str_radix(number, 16).ok()?),

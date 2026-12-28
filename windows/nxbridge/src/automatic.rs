@@ -16,7 +16,7 @@ use crate::backups::{Connected, ask, lock};
 use crate::{BackupService, SaveProblem, Shared};
 
 /// Automatic backups that are kept of each save.
-const KEPT: usize = 20;
+pub const KEPT: usize = 20;
 
 /// How often the saves are looked at.
 #[derive(Clone, Copy, Debug)]
