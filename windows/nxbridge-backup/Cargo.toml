@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Putting backups back. No program uses it yet, see src/restore.rs.
+restoring = []
+
 [dependencies]
 nxbridge-core = { path = "../nxbridge-core" }
 sha2 = "0.10"
@@ -16,3 +20,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 console-sim = { path = "../console-sim" }
 tempfile = "3"
+
+[[test]]
+name = "restore"
+required-features = ["restoring"]

@@ -138,15 +138,15 @@ impl<S: Remote, F: FnMut(u64, u64) -> bool> Remote for Watched<'_, S, F> {
 
 /// A file or folder of the save.
 #[derive(PartialEq)]
-struct Item {
-    path: String,
+pub(crate) struct Item {
+    pub path: String,
     stored: String,
-    is_dir: bool,
-    meta: Meta,
+    pub is_dir: bool,
+    pub meta: Meta,
 }
 
 /// Finds everything in the save. Folders come before what they contain.
-fn walk<R: Remote>(remote: &mut R, retries: u32) -> Result<Vec<Item>, BackupError> {
+pub(crate) fn walk<R: Remote>(remote: &mut R, retries: u32) -> Result<Vec<Item>, BackupError> {
     let mut items: Vec<Item> = Vec::new();
     let mut waiting = vec![(String::new(), String::new(), 0)];
     while let Some((path, stored, depth)) = waiting.pop() {

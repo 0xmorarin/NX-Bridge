@@ -1,0 +1,553 @@
+//! Restores into a save in memory that keeps changes only when they are
+//! committed. That a console does the same is assumed here, not shown.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use nxbridge_backup::{
+    BackupError, Environment, Folders, Kind, Options, RestoreError, Restored, Room, Save, SaveSource,
+    SaveTarget, check,
+};
+use nxbridge_core::tls::Fingerprint;
+use nxbridge_core::{Digest, Entry, Meta, Page, Remote, RemoteError, Volume};
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+
+const SAVE: Save = Save {
+    console: Fingerprint([0xa5; 32]),
+    environment: Environment::SysMmc,
+    title: 0x0100_0000_0001_0000,
+    kind: Kind::Account,
+    user: 1,
+    index: 0,
+};
+const BLOCK: u64 = 16 * 1024;
+
+type Items = BTreeMap<String, Option<Vec<u8>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Event {
+    /// The connection is lost, and comes back when asked for.
+    Cut,
+    /// It never comes back.
+    CutForGood,
+    /// The user starts the title, which writes its save.
+    TitleStarts,
+    /// The request is refused.
+    Fails,
+    /// The console does what it was asked for, but the answer is lost.
+    AnswerLost,
+    /// A byte arrives wrong.
+    Damages,
+    /// The title ran for a moment and wrote its save.
+    SaveChanges,
+}
+
+struct Console {
+    kept: Items,
+    /// With changes that are not committed.
+    open: Option<Items>,
+    revision: Option<u64>,
+    room: Room,
+    calls: usize,
+    event: Option<(usize, Event)>,
+    is_running: bool,
+    is_connected: bool,
+    is_gone: bool,
+    answer_lost: bool,
+    damages: bool,
+    commits: usize,
+}
+
+impl Console {
+    fn new(items: &Items) -> Self {
+        Self {
+            kept: items.clone(),
+            open: None,
+            revision: Some(1),
+            room: Room { total: 100 * BLOCK, step: 60 * BLOCK, block: BLOCK },
+            calls: 0,
+            event: None,
+            is_running: false,
+            is_connected: true,
+            is_gone: false,
+            answer_lost: false,
+            damages: false,
+            commits: 0,
+        }
+    }
+
+    fn call(&mut self) -> Result<(), RemoteError> {
+        self.calls += 1;
+        if let Some((at, event)) = self.event
+            && at == self.calls
+        {
+            match event {
+                Event::Cut => self.is_connected = false,
+                Event::CutForGood => (self.is_connected, self.is_gone) = (false, true),
+                Event::TitleStarts => {
+                    self.open = None;
+                    self.is_running = true;
+                }
+                Event::Fails => return Err(RemoteError::Failed("test".into())),
+                Event::AnswerLost => self.answer_lost = true,
+                Event::Damages => self.damages = true,
+                Event::SaveChanges => {
+                    self.open = None;
+                    self.kept = changed();
+                    self.revision = Some(50);
+                }
+            }
+        }
+        if !self.is_connected {
+            self.open = None;
+            return Err(RemoteError::Disconnected);
+        }
+        if self.is_running { Err(RemoteError::Busy) } else { Ok(()) }
+    }
+
+    fn answer<T>(&mut self, value: T) -> Result<T, RemoteError> {
+        if std::mem::take(&mut self.answer_lost) {
+            self.is_connected = false;
+            self.open = None;
+            return Err(RemoteError::Disconnected);
+        }
+        Ok(value)
+    }
+
+    fn items(&self) -> &Items {
+        self.open.as_ref().unwrap_or(&self.kept)
+    }
+
+    fn changing(&mut self) -> Result<&mut Items, RemoteError> {
+        self.call()?;
+        self.open.as_mut().ok_or(RemoteError::Failed("not open for changes".into()))
+    }
+
+    fn meta(&self, path: &str) -> Result<Meta, RemoteError> {
+        let data = self.items().get(path).ok_or(RemoteError::NotFound)?;
+        Ok(Meta { len: data.as_ref().map_or(0, |d| d.len() as u64), version: 0, modified: 0 })
+    }
+}
+
+impl Remote for Console {
+    fn stat(&mut self, path: &str) -> Result<Meta, RemoteError> {
+        self.call()?;
+        let meta = self.meta(path)?;
+        self.answer(meta)
+    }
+
+    fn read_at(
+        &mut self,
+        path: &str,
+        _version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
+        self.call()?;
+        let data = self.items().get(path).and_then(Option::as_ref).ok_or(RemoteError::NotFound)?;
+        let rest = &data[(offset as usize).min(data.len())..];
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.answer(n)
+    }
+
+    fn volume(&mut self) -> Result<Volume, RemoteError> {
+        unimplemented!()
+    }
+
+    fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError> {
+        self.call()?;
+        let prefix = if path == "/" { "/".into() } else { format!("{path}/") };
+        let inside = |p: &&String| p.strip_prefix(&prefix).is_some_and(|name| !name.contains('/'));
+        let all: Vec<_> = self.items().keys().filter(inside).collect();
+        let entry = |p: &&String| Entry {
+            name: p[prefix.len()..].into(),
+            is_dir: self.items()[*p].is_none(),
+            meta: self.meta(p).unwrap(),
+        };
+        let entries = all.iter().skip(first as usize).take(3).map(entry).collect();
+        let page = Page { total: all.len() as u32, entries };
+        self.answer(page)
+    }
+
+    fn reconnect(&mut self) -> Result<(), RemoteError> {
+        self.open = None;
+        self.is_connected = !self.is_gone;
+        if self.is_connected { Ok(()) } else { Err(RemoteError::Disconnected) }
+    }
+}
+
+impl SaveSource for Console {
+    fn revision(&mut self) -> Result<Option<u64>, RemoteError> {
+        self.call()?;
+        let revision = self.revision;
+        self.answer(revision)
+    }
+}
+
+impl SaveTarget for Console {
+    fn begin(&mut self, revision: u64) -> Result<Room, RemoteError> {
+        self.call()?;
+        if self.revision != Some(revision) {
+            return Err(RemoteError::Changed);
+        }
+        self.open = Some(self.kept.clone());
+        let room = self.room;
+        self.answer(room)
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), RemoteError> {
+        let items = self.changing()?;
+        let inside = format!("{path}/");
+        assert!(!items.keys().any(|p| p.starts_with(&inside)), "{path} is not empty");
+        items.remove(path).ok_or(RemoteError::NotFound)?;
+        self.answer(())
+    }
+
+    fn make_folder(&mut self, path: &str) -> Result<(), RemoteError> {
+        let items = self.changing()?;
+        assert!(items.insert(path.into(), None).is_none());
+        self.answer(())
+    }
+
+    fn make_file(&mut self, path: &str, len: u64) -> Result<(), RemoteError> {
+        let items = self.changing()?;
+        let parent = path.rsplit_once('/').unwrap().0;
+        assert!(parent.is_empty() || items.get(parent) == Some(&None), "no folder for {path}");
+        assert!(items.insert(path.into(), Some(vec![0; len as usize])).is_none());
+        self.answer(())
+    }
+
+    fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<(), RemoteError> {
+        self.changing()?;
+        let damages = std::mem::take(&mut self.damages);
+        let file = self.open.as_mut().unwrap().get_mut(path).unwrap().as_mut().unwrap();
+        let place = &mut file[offset as usize..][..data.len()];
+        place.copy_from_slice(data);
+        if damages {
+            place[0] ^= 1;
+        }
+        self.answer(())
+    }
+
+    fn digest(&mut self, path: &str) -> Result<Digest, RemoteError> {
+        self.call()?;
+        let data = self.items().get(path).and_then(Option::as_ref).ok_or(RemoteError::NotFound)?;
+        let digest = Sha256::digest(data).into();
+        self.answer(digest)
+    }
+
+    fn commit(&mut self) -> Result<(), RemoteError> {
+        self.call()?;
+        self.kept = self.open.take().ok_or(RemoteError::Failed("not open for changes".into()))?;
+        self.revision = self.revision.map(|r| r + 1);
+        self.commits += 1;
+        self.answer(())
+    }
+
+    fn abort(&mut self) {
+        self.open = None;
+    }
+}
+
+fn items(list: &[(&str, Option<&[u8]>)]) -> Items {
+    list.iter().map(|(path, data)| ((*path).into(), data.map(<[u8]>::to_vec))).collect()
+}
+
+fn old() -> Items {
+    items(&[
+        ("/save.dat", Some(&[1; 70_000])),
+        ("/same", Some(b"same")),
+        ("/slot1", None),
+        ("/slot1/セーブ", Some(b"first")),
+        ("/slot1/deep", None),
+        ("/slot1/deep/x", Some(b"")),
+        ("/turns", Some(b"a file here")),
+    ])
+}
+
+fn new() -> Items {
+    items(&[
+        ("/save.dat", Some(&[2; 50_000])),
+        ("/same", Some(b"same")),
+        ("/slot2", None),
+        ("/slot2/other", Some(b"second")),
+        ("/turns", None),
+        ("/turns/into", Some(b"a folder")),
+        ("/con", Some(b"device")),
+    ])
+}
+
+fn changed() -> Items {
+    let mut items = new();
+    items.insert("/save.dat".into(), Some(b"progress of the player".to_vec()));
+    items
+}
+
+fn options() -> Options {
+    let mut options = Options::default();
+    options.transfer.max_retries = 1;
+    options
+}
+
+struct Setup {
+    _dir: TempDir,
+    folders: Folders,
+    /// A backup of the old content. The save has the new one.
+    backup: PathBuf,
+}
+
+fn setup() -> Setup {
+    let dir = TempDir::new().unwrap();
+    let folders = Folders::new(dir.path().into());
+    let backup = folders.create(SAVE, &mut Console::new(&old()), options(), |_, _| true).unwrap().0;
+    Setup { _dir: dir, folders, backup }
+}
+
+impl Setup {
+    fn restore(&self, console: &mut Console) -> Result<Restored, RestoreError> {
+        self.folders.restore(SAVE, console, &self.backup, options(), |_, _| true)
+    }
+
+    /// Whether there is a good backup of this content other than the first one.
+    fn has_backup_of(&self, wanted: &Items) -> bool {
+        let others = self.folders.list().unwrap().into_iter().filter(|b| b.folder != self.backup);
+        others.into_iter().any(|b| stored(&b.folder) == *wanted)
+    }
+
+    fn remove_others(&self) {
+        for b in self.folders.list().unwrap() {
+            if b.folder != self.backup {
+                fs::remove_dir_all(b.folder).unwrap();
+            }
+        }
+    }
+}
+
+fn stored(folder: &Path) -> Items {
+    let manifest = check(folder).unwrap();
+    assert!(!manifest.is_automatic, "it must never be deleted automatically");
+    let file = |f: &nxbridge_backup::File| fs::read(folder.join("files").join(&f.stored)).unwrap();
+    let files = manifest.files.iter().map(|f| (f.path.clone(), Some(file(f))));
+    files.chain(manifest.folders.iter().map(|f| (f.path.clone(), None))).collect()
+}
+
+#[test]
+fn the_save_becomes_what_it_was() {
+    let s = setup();
+    let mut console = Console::new(&new());
+    let restored = s.restore(&mut console).unwrap();
+    assert!(restored.is_changed && console.commits == 1);
+    assert!(console.kept == old());
+    assert!(stored(&restored.before) == new());
+    // And back again.
+    let back = s.folders.restore(SAVE, &mut console, &restored.before, options(), |_, _| true).unwrap();
+    assert!(back.is_changed && console.kept == new());
+}
+
+#[test]
+fn nothing_is_written_if_nothing_differs() {
+    let s = setup();
+    let mut console = Console::new(&old());
+    assert!(!s.restore(&mut console).unwrap().is_changed);
+    assert_eq!(console.commits, 0);
+}
+
+/// Everything that can happen, at each call. Afterwards the save is either as
+/// before or as in the backup, and what is reported is true.
+#[test]
+fn it_is_all_or_nothing() {
+    let mut whole = Console::new(&new());
+    setup().restore(&mut whole).unwrap();
+    let count = |event| {
+        let s = setup();
+        let (mut unknown, mut damaged) = (0, 0);
+        for at in 1..=whole.calls {
+            let mut console = Console::new(&new());
+            console.event = Some((at, event));
+            let result = s.restore(&mut console);
+            let what = format!("{event:?} at {at}: {result:?}");
+            let is_restored = console.kept == old();
+            assert!(is_restored || console.kept == new(), "{what}");
+            assert_eq!(is_restored, console.commits == 1, "{what}");
+            // It ends with nothing half done on the console.
+            assert!(console.open.is_none(), "{what}");
+            if is_restored {
+                assert!(s.has_backup_of(&new()), "{what}");
+            }
+            match &result {
+                Ok(restored) => assert!(is_restored && restored.is_changed, "{what}"),
+                Err(RestoreError::Unknown { before, .. }) => {
+                    unknown += 1;
+                    assert!(stored(before) == new(), "{what}");
+                }
+                Err(e) => {
+                    assert!(!is_restored, "{what}");
+                    damaged += usize::from(matches!(e, RestoreError::Different));
+                }
+            }
+            s.remove_others();
+        }
+        (unknown, damaged)
+    };
+    let events =
+        [Event::Cut, Event::CutForGood, Event::TitleStarts, Event::Fails, Event::AnswerLost, Event::Damages];
+    let counts = std::thread::scope(|scope| {
+        let runs = events.map(|event| scope.spawn(move || count(event)));
+        runs.map(|run| run.join().unwrap())
+    });
+    assert!(counts.iter().any(|c| c.0 > 0) && counts.iter().any(|c| c.1 > 0));
+}
+
+/// What the title wrote is either still there, or in the backup made before.
+#[test]
+fn progress_made_meanwhile_is_never_lost() {
+    let s = setup();
+    let mut whole = Console::new(&new());
+    s.restore(&mut whole).unwrap();
+    let mut refused = 0;
+    for at in 1..=whole.calls {
+        s.remove_others();
+        let mut console = Console::new(&new());
+        console.event = Some((at, Event::SaveChanges));
+        let result = s.restore(&mut console);
+        let what = format!("at {at}: {result:?}");
+        if console.kept == old() {
+            assert!(result.is_ok() && s.has_backup_of(&changed()), "{what}");
+        } else {
+            assert!(console.kept == changed() && result.is_err(), "{what}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn a_lost_answer_is_cleared_up() {
+    let s = setup();
+    let mut whole = Console::new(&new());
+    s.restore(&mut whole).unwrap();
+    // Reading afterwards takes as many calls each time.
+    let commit = (1..whole.calls)
+        .find(|at| {
+            let mut console = Console::new(&new());
+            console.event = Some((*at, Event::CutForGood));
+            matches!(s.restore(&mut console), Err(RestoreError::Unknown { .. }))
+        })
+        .unwrap();
+    let run = |event| {
+        let mut console = Console::new(&new());
+        console.event = Some((commit, event));
+        (s.restore(&mut console), console)
+    };
+    let (result, console) = run(Event::AnswerLost);
+    assert!(result.unwrap().is_changed && console.kept == old());
+    let (result, console) = run(Event::Cut);
+    assert!(matches!(result, Err(RestoreError::Remote(RemoteError::Disconnected))) && console.kept == new());
+    let (result, console) = run(Event::Fails);
+    assert!(matches!(result, Err(RestoreError::Remote(RemoteError::Failed(_)))) && console.kept == new());
+}
+
+#[test]
+fn it_can_be_cancelled_until_the_end() {
+    let s = setup();
+    let mut reports = 0;
+    let mut console = Console::new(&new());
+    let count = |_, _| {
+        reports += 1;
+        true
+    };
+    s.folders.restore(SAVE, &mut console, &s.backup, options(), count).unwrap();
+    for stop in 1..=reports {
+        let mut n = 0;
+        let mut console = Console::new(&new());
+        let result = s.folders.restore(SAVE, &mut console, &s.backup, options(), |_, _| {
+            n += 1;
+            n != stop
+        });
+        assert!(matches!(result, Err(RestoreError::Cancelled)), "{stop}: {result:?}");
+        assert!(console.kept == new() && console.open.is_none() && console.commits == 0);
+    }
+}
+
+#[test]
+fn other_saves_are_refused_before_anything_happens() {
+    let s = setup();
+    let others = [
+        Save { console: Fingerprint([1; 32]), ..SAVE },
+        Save { environment: Environment::EmuMmc(Some(1)), ..SAVE },
+        Save { user: 2, ..SAVE },
+        Save { title: SAVE.title + 0x2000, ..SAVE },
+        Save { kind: Kind::Device, user: 0, ..SAVE },
+        Save { index: 1, ..SAVE },
+    ];
+    for save in others {
+        let mut console = Console::new(&new());
+        let result = s.folders.restore(save, &mut console, &s.backup, options(), |_, _| true);
+        assert!(matches!(result, Err(RestoreError::OtherSave)), "{save:?}");
+        assert_eq!(console.calls, 0);
+    }
+    // The same save, but one that cannot be told apart, or is not meant to be restored.
+    let unknown = Save { environment: Environment::EmuMmc(None), ..SAVE };
+    let caches = [Kind::Bcat, Kind::Cache, Kind::CacheOnSd].map(|kind| Save { kind, user: 0, ..SAVE });
+    for save in caches.into_iter().chain([unknown]) {
+        let backup = s.folders.create(save, &mut Console::new(&old()), options(), |_, _| true).unwrap().0;
+        let mut console = Console::new(&new());
+        let result = s.folders.restore(save, &mut console, &backup, options(), |_, _| true);
+        assert!(matches!(result, Err(RestoreError::Unsupported | RestoreError::UnknownSystem)), "{save:?}");
+        assert_eq!(console.calls, 0);
+    }
+}
+
+#[test]
+fn a_damaged_backup_is_refused() {
+    let s = setup();
+    fs::write(s.backup.join("files").join("same"), "SAME").unwrap();
+    let mut console = Console::new(&new());
+    assert!(matches!(s.restore(&mut console), Err(RestoreError::Damaged(_))));
+    assert_eq!(console.calls, 0);
+}
+
+/// The backup is read again while it is sent.
+#[test]
+fn a_backup_that_is_damaged_meanwhile_is_noticed() {
+    for content in [&[1; 70_001][..], &[3; 70_000], b"short"] {
+        let s = setup();
+        let mut console = Console::new(&new());
+        let result = s.folders.restore(SAVE, &mut console, &s.backup, options(), |_, _| {
+            fs::write(s.backup.join("files").join("save.dat"), content).unwrap();
+            true
+        });
+        // More at the end is not sent, and does not matter.
+        assert_eq!(result.is_ok(), content.len() > 70_000, "{result:?}");
+        assert!(console.kept == if result.is_ok() { old() } else { new() });
+    }
+}
+
+#[test]
+fn what_does_not_fit_into_one_step_is_refused() {
+    let s = setup();
+    for (total, step) in [(100, 5), (5, 100), (0, 0)] {
+        let mut console = Console::new(&new());
+        console.room = Room { total: total * BLOCK, step: step * BLOCK, block: BLOCK };
+        assert!(matches!(s.restore(&mut console), Err(RestoreError::TooLarge { .. })));
+        assert!(console.kept == new() && console.open.is_none() && console.commits == 0);
+    }
+}
+
+#[test]
+fn without_a_backup_of_the_present_save_nothing_happens() {
+    let s = setup();
+    let mut console = Console::new(&new());
+    console.is_running = true;
+    let result = s.restore(&mut console);
+    assert!(matches!(result, Err(RestoreError::Before(BackupError::Remote(RemoteError::Busy)))));
+
+    // Changes after that backup would be lost without notice.
+    let mut console = Console::new(&new());
+    console.revision = None;
+    assert!(matches!(s.restore(&mut console), Err(RestoreError::Before(_))));
+    assert!(console.kept == new() && console.commits == 0);
+}

@@ -20,7 +20,7 @@ use crate::system::{local_time, move_new};
 
 const INCOMPLETE: &str = ".incomplete";
 const MANIFEST: &str = "manifest.txt";
-const FILES: &str = "files";
+pub(crate) const FILES: &str = "files";
 /// Far more than a manifest with all files that a save can have.
 const MAX_MANIFEST: u64 = 256 * 1024 * 1024;
 
