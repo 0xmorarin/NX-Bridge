@@ -39,7 +39,17 @@ pub struct Failure {
     /// Where the content is that the console does not have, or `None` if
     /// deleting failed.
     pub kept: Option<PathBuf>,
-    pub why: String,
+    pub why: Why,
+}
+
+/// Each program says it in the user's language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Something else changed the file on the console, or made one at its path.
+    Conflict,
+    NoSpace,
+    Disconnected,
+    Other(String),
 }
 
 #[derive(Debug)]
@@ -677,7 +687,7 @@ impl Drafts {
             if tries > 1 && result == Err(RemoteError::NotFound) { Ok(()) } else { result }
         });
         if let Err(e) = result {
-            (self.writing.report)(Failure { path: node.path.clone(), kept: None, why: e.to_string() });
+            (self.writing.report)(Failure { path: node.path.clone(), kept: None, why: describe(&e.into()) });
         }
     }
 
@@ -791,11 +801,17 @@ fn stop<S: Store>(tree: &Mutex<Tree<S>>, sending: &mut Option<(u64, Sending)>) {
     }
 }
 
-fn describe(e: &ChangeError) -> String {
+fn describe(e: &ChangeError) -> Why {
     match e {
-        ChangeError::Upload(e) => e.to_string(),
-        ChangeError::AlreadyExists => UploadError::DestinationExists.to_string(),
-        _ => "the console refused it".into(),
+        ChangeError::AlreadyExists
+        | ChangeError::Upload(
+            UploadError::DestinationExists
+            | UploadError::Remote(RemoteError::Changed | RemoteError::AlreadyExists),
+        ) => Why::Conflict,
+        ChangeError::Upload(UploadError::Remote(RemoteError::NoSpace)) => Why::NoSpace,
+        ChangeError::Upload(UploadError::Remote(RemoteError::Disconnected)) => Why::Disconnected,
+        ChangeError::Upload(e) => Why::Other(e.to_string()),
+        _ => Why::Other("the console refused it".into()),
     }
 }
 

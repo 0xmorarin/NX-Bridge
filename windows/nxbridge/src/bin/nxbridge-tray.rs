@@ -10,22 +10,32 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "writing"))]
+use nxbridge::mount_console;
 use nxbridge::{
     Autostart, BackupService, Instance, Overview, Pace, Problem, Settings, Shared, Status, Texts, Timing,
-    keep_connected, mount_console, search,
+    keep_connected, search,
 };
+#[cfg(feature = "writing")]
+use nxbridge::{UnsavedFiles, mount_writable};
+#[cfg(feature = "writing")]
+use nxbridge_drive::MountError;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
     ShellExecuteW,
 };
+#[cfg(feature = "writing")]
+use windows_sys::Win32::UI::Shell::{NIF_INFO, NIIF_WARNING, NIN_BALLOONUSERCLICK};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 const MANAGER: &str = "nxbridge-app.exe";
 const WM_ICON: u32 = WM_APP;
 const WM_STATUS: u32 = WM_APP + 1;
+#[cfg(feature = "writing")]
+const WM_UNSAVED: u32 = WM_APP + 2;
 const COMMAND_QUIT: usize = 1;
 const COMMAND_AUTOSTART: usize = 2;
 const COMMAND_MANAGE: usize = 3;
@@ -39,6 +49,10 @@ struct State {
     /// Sent to all windows when the notification area was created anew.
     taskbar_created: u32,
 }
+
+#[cfg(feature = "writing")]
+/// The path of the latest file that the console did not store.
+static UNSAVED: Mutex<String> = Mutex::new(String::new());
 
 static STATE: Mutex<State> =
     Mutex::new(State { overview: Overview { problem: None, consoles: Vec::new() }, taskbar_created: 0 });
@@ -99,6 +113,28 @@ fn update_icon(window: HWND, action: u32) {
         *to = from;
     }
     unsafe { Shell_NotifyIconW(action, &data) };
+}
+
+#[cfg(feature = "writing")]
+fn tell_unsaved(window: HWND) {
+    let text = texts().with("unsaved_told", &UNSAVED.lock().unwrap());
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_WARNING,
+        ..Default::default()
+    };
+    // The last unit of each stays 0.
+    let (title, info) = (data.szInfoTitle.len() - 1, data.szInfo.len() - 1);
+    for (to, from) in data.szInfoTitle[..title].iter_mut().zip("NX Bridge".encode_utf16()) {
+        *to = from;
+    }
+    for (to, from) in data.szInfo[..info].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
 fn command_of(status: &Status) -> Option<usize> {
@@ -183,9 +219,13 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: L
         WM_ICON => match l as u32 {
             WM_LBUTTONDBLCLK => open_drive(first_drive()),
             WM_RBUTTONUP => show_menu(window),
+            #[cfg(feature = "writing")]
+            NIN_BALLOONUSERCLICK => manage(),
             _ => {}
         },
         WM_STATUS => update_icon(window, NIM_MODIFY),
+        #[cfg(feature = "writing")]
+        WM_UNSAVED => tell_unsaved(window),
         WM_COMMAND => match w & 0xFFFF {
             COMMAND_AUTOSTART => toggle_autostart(),
             COMMAND_MANAGE => manage(),
@@ -261,7 +301,17 @@ fn main() {
     let target = window as usize;
     let worker = thread::spawn(move || {
         let mount = |console, client: Shared<_>| {
+            #[cfg(not(feature = "writing"))]
             let (drive, place) = mount_console(&settings, console, client.clone(), None)?;
+            #[cfg(feature = "writing")]
+            let (drive, place) = {
+                let unsaved = UnsavedFiles::open().map_err(MountError::Local)?;
+                let told = move |unsaved: &nxbridge::Unsaved| {
+                    UNSAVED.lock().unwrap().clone_from(&unsaved.path);
+                    unsafe { PostMessageW(target as HWND, WM_UNSAVED, 0, 0) };
+                };
+                mount_writable(&settings, console, client.clone(), None, &unsaved, told)?
+            };
             Ok(((drive, backups.offer(console, client)), place))
         };
         keep_connected(&settings, &Timing::default(), &stopped, search, mount, |overview| {

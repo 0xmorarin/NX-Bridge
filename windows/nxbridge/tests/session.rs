@@ -417,6 +417,49 @@ fn a_real_drive_comes_and_goes() {
     worker.join().unwrap();
 }
 
+#[cfg(feature = "writing")]
+#[test]
+#[ignore = "needs WinFsp"]
+fn a_change_that_the_console_refuses_is_kept() {
+    use std::io::Write;
+
+    use nxbridge::{Reason, UnsavedFiles, Why, mount_writable};
+
+    let f = paired();
+    f.settings.set_address(f.id, f.cable.addr).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let unsaved = UnsavedFiles::open_in(dir.path().into());
+    let (stop, stopped) = channel();
+    let (report, statuses) = channel();
+    let (tell, told) = channel();
+    let (settings, all) = (f.settings.clone(), unsaved.clone());
+    let worker = thread::spawn(move || {
+        let mount = |id, client| {
+            let tell = tell.clone();
+            mount_writable(&settings, id, client, None, &all, move |u| tell.send(u.clone()).unwrap())
+        };
+        keep_connected(&settings, &TIMING, &stopped, Vec::new, mount, |o| report.send(only(o)).unwrap());
+    });
+    let Status::Connected(place) = next(&statuses) else { panic!("not connected") };
+    let on_drive = format!("{place}\\hello.txt");
+    fs::write(&on_drive, b"one").unwrap();
+    assert_eq!(fs::read(f._dirs.0.path().join("hello.txt")).unwrap(), b"one");
+    assert_eq!(unsaved.list().unwrap(), []);
+
+    let mut open = fs::File::options().write(true).open(&on_drive).unwrap();
+    open.write_all(b"two").unwrap();
+    // A program on the console is faster.
+    fs::write(f._dirs.0.path().join("hello.txt"), b"game").unwrap();
+    drop(open);
+    let one = told.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!((&*one.path, &one.reason), ("/hello.txt", &Reason::Failed(Why::Conflict)));
+    assert_eq!(fs::read(one.file.as_ref().unwrap()).unwrap(), b"two");
+    assert_eq!(fs::read(f._dirs.0.path().join("hello.txt")).unwrap(), b"game");
+    assert_eq!(unsaved.list().unwrap(), [one]);
+    drop(stop);
+    worker.join().unwrap();
+}
+
 const CYCLES: &str = "TEST_CYCLES";
 
 /// Handles and private memory in bytes that this process has.

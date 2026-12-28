@@ -11,6 +11,8 @@ use nxbridge_core::tls::{Fingerprint, Identity, TlsConnector};
 use nxbridge_core::{
     Client, Connect, Entry, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, Saves, System, Volume,
 };
+#[cfg(feature = "writing")]
+use nxbridge_core::{Digest, Store, TrashPage};
 use nxbridge_drive::{Drive, MountError, MountOptions};
 
 use crate::Settings;
@@ -171,6 +173,71 @@ impl<C: Connect> Saves for Shared<C> {
 
     fn close_save(&mut self) -> Result<(), RemoteError> {
         self.lock().close_save()
+    }
+}
+
+#[cfg(feature = "writing")]
+impl<C: Connect> Store for Shared<C> {
+    fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError> {
+        self.lock().begin(path, len, modified)
+    }
+
+    fn begin_replacing(
+        &mut self,
+        path: &str,
+        version: u64,
+        len: u64,
+        modified: u64,
+    ) -> Result<u64, RemoteError> {
+        self.lock().begin_replacing(path, version, len, modified)
+    }
+
+    fn stored(&mut self, id: u64) -> Result<u64, RemoteError> {
+        self.lock().stored(id)
+    }
+
+    fn append(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), RemoteError> {
+        self.lock().append(id, offset, data)
+    }
+
+    fn check(&mut self, id: u64, offset: u64, len: u32) -> Result<Digest, RemoteError> {
+        self.lock().check(id, offset, len)
+    }
+
+    fn digest(&mut self, path: &str, version: u64, offset: u64, len: u32) -> Result<Digest, RemoteError> {
+        self.lock().digest(path, version, offset, len)
+    }
+
+    fn commit(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.lock().commit(id)
+    }
+
+    fn abort(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.lock().abort(id)
+    }
+
+    fn create_dir(&mut self, path: &str) -> Result<(), RemoteError> {
+        self.lock().create_dir(path)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), RemoteError> {
+        self.lock().rename(from, to)
+    }
+
+    fn trash(&mut self, path: &str) -> Result<(), RemoteError> {
+        self.lock().trash(path)
+    }
+
+    fn trash_page(&mut self, first: u32) -> Result<TrashPage, RemoteError> {
+        self.lock().trash_page(first)
+    }
+
+    fn restore(&mut self, id: u64, path: &str) -> Result<(), RemoteError> {
+        self.lock().restore(id, path)
+    }
+
+    fn purge(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.lock().purge(id)
     }
 }
 
@@ -371,6 +438,30 @@ pub fn mount_console(
     client: impl Remote + Send + 'static,
     letter: Option<char>,
 ) -> Result<(Drive, String), MountError> {
+    mount_with(settings, console, letter, |options| Drive::mount(client, options))
+}
+
+/// Like [`mount_console`], but programs can also change files. What cannot be
+/// stored goes to `unsaved`, and `told` is called then.
+#[cfg(feature = "writing")]
+pub fn mount_writable(
+    settings: &Settings,
+    console: Fingerprint,
+    client: impl Store + Send + 'static,
+    letter: Option<char>,
+    unsaved: &crate::UnsavedFiles,
+    told: impl Fn(&crate::Unsaved) + Send + Sync + 'static,
+) -> Result<(Drive, String), MountError> {
+    let writing = unsaved.of_drive(console, told).map_err(MountError::Local)?;
+    mount_with(settings, console, letter, |options| Drive::mount_writable(client, options, writing))
+}
+
+fn mount_with(
+    settings: &Settings,
+    console: Fingerprint,
+    letter: Option<char>,
+    mount: impl FnOnce(MountOptions) -> Result<Drive, MountError>,
+) -> Result<(Drive, String), MountError> {
     // Neither is worth failing for.
     let preferred = settings.letter(console).unwrap_or_default();
     let several = settings.consoles().is_ok_and(|c| c.len() > 1);
@@ -380,7 +471,7 @@ pub fn mount_console(
     } else if several {
         options.label = default_name(console);
     }
-    let drive = Drive::mount(client, options)?;
+    let drive = mount(options)?;
     let place = drive.mount_point();
     if let Some(letter) = place.chars().next().filter(|c| preferred != Some(*c)) {
         let _ = settings.set_letter(console, letter);

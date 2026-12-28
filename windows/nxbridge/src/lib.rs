@@ -17,6 +17,8 @@ mod settings;
 mod status_file;
 #[cfg(feature = "writing")]
 mod trash;
+#[cfg(feature = "writing")]
+mod unsaved;
 
 pub use automatic::{KEPT, Pace};
 pub use autostart::Autostart;
@@ -25,9 +27,15 @@ pub use cards::cards;
 pub use discovery::{ask, search};
 pub use instance::{Instance, is_running};
 pub use language::{LANGUAGES, Texts};
+#[cfg(feature = "writing")]
+pub use nxbridge_drive::Why;
 pub use pairing::{PairError, pair, remove_others, reset, unpair};
+#[cfg(feature = "writing")]
+pub use session::mount_writable;
 pub use session::{
     ConnectError, Overview, PORT, Problem, Shared, Status, Timing, default_name, find_console,
     keep_connected, mount_console,
 };
 pub use settings::Settings;
+#[cfg(feature = "writing")]
+pub use unsaved::{Reason, Unsaved, UnsavedFiles};

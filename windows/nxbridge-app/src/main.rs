@@ -7,6 +7,8 @@ mod fonts;
 mod saves;
 #[cfg(feature = "writing")]
 mod trash;
+#[cfg(feature = "writing")]
+mod unsaved;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -62,6 +64,8 @@ struct App {
     backups: Backups,
     #[cfg(feature = "writing")]
     trash: trash::Trash,
+    #[cfg(feature = "writing")]
+    unsaved: unsaved::Unsaved,
     saves: AllSaves,
     fonts: Vec<&'static str>,
     is_language_open: bool,
@@ -125,6 +129,8 @@ impl App {
             saves: AllSaves::default(),
             #[cfg(feature = "writing")]
             trash: trash::Trash::default(),
+            #[cfg(feature = "writing")]
+            unsaved: unsaved::Unsaved::new(context),
             settings,
             texts,
             shared,
@@ -143,6 +149,7 @@ impl App {
         #[cfg(feature = "writing")]
         {
             text += &self.trash.names();
+            text += &self.unsaved.names();
         }
         if self.is_language_open {
             text.extend(LANGUAGES.iter().map(|(_, name, _)| *name));
@@ -340,6 +347,13 @@ impl eframe::App for App {
                 }
                 self.show_consoles(ui, &outside);
                 ui.add_space(16.0);
+                #[cfg(feature = "writing")]
+                {
+                    let shown = self.unsaved.show(ui, &self.texts, &self.settings);
+                    if shown.is_err() {
+                        self.check(shown);
+                    }
+                }
                 self.show_pairing(ui, &outside);
                 ui.add_space(16.0);
                 if self.backups.show(ui, &self.texts, self.saves.are_offered()) {
