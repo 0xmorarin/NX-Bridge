@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - name: Check published content
         run: python3 tools/check_public.py
-      - name: Path tests
+      - name: Tests
         run: make -C switch/tests test
       - name: Build
         run: docker run --rm -v "$PWD:/work" -w /work/switch/sysmodule "$IMAGE" make

@@ -1,0 +1,118 @@
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nxb_path.h"
+
+// The console's side of the protocol. It knows nothing about the network or
+// the system: both are reached through the functions below, so the same code
+// runs on the console and in tests.
+
+#define NXB_PROTOCOL_VERSION 1
+#define NXB_HEADER_LEN 12
+#define NXB_MAX_DATA (64 * 1024)
+#define NXB_MAX_PAYLOAD (NXB_MAX_DATA + 64)
+#define NXB_DIGEST_LEN 32
+// Most data read back by one check, so that it is answered quickly.
+#define NXB_MAX_CHECK (1024 * 1024)
+// Longest name in UTF-8.
+#define NXB_NAME_MAX (NXB_NAME_MAX_UTF16 * 3)
+
+// Where platforms keep a file that is still being received.
+#define NXB_TEMP_PATH NXB_INTERNAL_DIR "/incoming.tmp"
+
+typedef enum {
+    NxbFs_Ok = 0,
+    NxbFs_NotFound,
+    NxbFs_AlreadyExists,
+    NxbFs_NoSpace,
+    NxbFs_TooLarge,
+    NxbFs_Failed,
+} NxbFsResult;
+
+typedef struct {
+    bool is_dir;
+    uint64_t len;
+    // Differs whenever the content does, as far as the platform can tell.
+    uint64_t version;
+    // Seconds since 1970, or 0 if unknown.
+    uint64_t modified;
+} NxbFileInfo;
+
+// All paths given to these have passed nxb_path_check.
+typedef struct {
+    void *ctx;
+
+    NxbFsResult (*stat)(void *ctx, const char *path, NxbFileInfo *out);
+    NxbFsResult (*volume)(void *ctx, uint64_t *total, uint64_t *free);
+    // Reads up to len bytes, fewer only at the end of the file and none past it,
+    // however large the offset is.
+    NxbFsResult (*read)(void *ctx, const char *path, uint64_t offset, void *buf, size_t len, size_t *got);
+
+    // One folder is open at a time. dir_next writes a terminated name and gives
+    // NxbFs_NotFound after the last entry.
+    NxbFsResult (*dir_open)(void *ctx, const char *path);
+    NxbFsResult (*dir_next)(void *ctx, char name[NXB_NAME_MAX + 1], bool *is_dir);
+    void (*dir_close)(void *ctx);
+
+    // One file is received at a time, at NXB_TEMP_PATH.
+    // temp_create replaces an earlier one and reserves len bytes.
+    NxbFsResult (*temp_create)(void *ctx, uint64_t len);
+    NxbFsResult (*temp_write)(void *ctx, uint64_t offset, const void *data, size_t len);
+    NxbFsResult (*temp_flush)(void *ctx);
+    // Reads exactly len bytes back from the storage.
+    NxbFsResult (*temp_read)(void *ctx, uint64_t offset, void *buf, size_t len);
+    // Moves the file to path. Must fail if anything exists there. After a
+    // failure the received file is still usable.
+    NxbFsResult (*temp_commit)(void *ctx, const char *path);
+    // Deletes the received file, if there is one.
+    void (*temp_discard)(void *ctx);
+
+    // SHA-256, one calculation at a time.
+    void (*hash_begin)(void *ctx);
+    void (*hash_update)(void *ctx, const void *data, size_t len);
+    void (*hash_end)(void *ctx, uint8_t out[NXB_DIGEST_LEN]);
+} NxbPlatform;
+
+// An authenticated connection. Both functions transfer exactly len bytes, or
+// return false once the connection is of no more use.
+typedef struct {
+    void *ctx;
+    bool (*recv)(void *ctx, void *buf, size_t len);
+    bool (*send)(void *ctx, const void *buf, size_t len);
+} NxbStream;
+
+typedef struct {
+    const NxbPlatform *platform;
+
+    // The folder being listed.
+    bool dir_open;
+    uint32_t dir_pos;
+    uint32_t dir_total;
+    char dir_path[NXB_PATH_MAX + 1];
+
+    // The file being received; id 0 if there is none.
+    uint64_t upload_id;
+    uint64_t next_id;
+    uint64_t upload_len;
+    uint64_t upload_stored;
+    bool upload_dirty;
+    char upload_path[NXB_PATH_MAX + 1];
+
+    char path[NXB_PATH_MAX + 1];
+    char child[NXB_PATH_MAX + 1];
+    char name[NXB_NAME_MAX + 1];
+
+    // Holds a request, then its reply.
+    size_t len;
+    uint8_t frame[NXB_HEADER_LEN + NXB_MAX_PAYLOAD];
+} NxbServer;
+
+// Also deletes what an interrupted upload left behind. first_id must be random,
+// so that ids from before a restart are not taken for new ones.
+void nxb_server_init(NxbServer *s, const NxbPlatform *platform, uint64_t first_id);
+
+// Serves one connection until it ends. An unfinished upload is kept, so that a
+// later connection can continue it.
+void nxb_server_run(NxbServer *s, const NxbStream *stream);

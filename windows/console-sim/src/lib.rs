@@ -1,0 +1,324 @@
+//! Runs the console's protocol code, written in C, against a folder on this
+//! computer. Only for tests: connections are neither encrypted nor checked.
+
+use std::ffi::{CStr, c_char};
+use std::fs::{self, File, ReadDir};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
+
+const TEMP_PATH: &str = "nxbridge/incoming.tmp";
+const NAME_MAX: usize = 255 * 3;
+
+/// Mirrors `NxbFsResult`.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+enum FsResult {
+    Ok,
+    NotFound,
+    AlreadyExists,
+    NoSpace,
+    #[allow(dead_code)]
+    TooLarge,
+    Failed,
+}
+
+impl From<io::Error> for FsResult {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Self::NotFound,
+            io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            io::ErrorKind::StorageFull => Self::NoSpace,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Mirrors `NxbFileInfo`.
+#[repr(C)]
+struct FileInfo {
+    is_dir: bool,
+    len: u64,
+    version: u64,
+    modified: u64,
+}
+
+/// Mirrors `NxbPlatform`.
+#[repr(C)]
+struct Platform {
+    ctx: *mut Host,
+    stat: unsafe extern "C" fn(&mut Host, *const c_char, &mut FileInfo) -> FsResult,
+    volume: unsafe extern "C" fn(&mut Host, &mut u64, &mut u64) -> FsResult,
+    read: unsafe extern "C" fn(&mut Host, *const c_char, u64, *mut u8, usize, &mut usize) -> FsResult,
+    dir_open: unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult,
+    dir_next: unsafe extern "C" fn(&mut Host, *mut u8, &mut bool) -> FsResult,
+    dir_close: unsafe extern "C" fn(&mut Host),
+    temp_create: unsafe extern "C" fn(&mut Host, u64) -> FsResult,
+    temp_write: unsafe extern "C" fn(&mut Host, u64, *const u8, usize) -> FsResult,
+    temp_flush: unsafe extern "C" fn(&mut Host) -> FsResult,
+    temp_read: unsafe extern "C" fn(&mut Host, u64, *mut u8, usize) -> FsResult,
+    temp_commit: unsafe extern "C" fn(&mut Host, *const c_char) -> FsResult,
+    temp_discard: unsafe extern "C" fn(&mut Host),
+    hash_begin: unsafe extern "C" fn(&mut Host),
+    hash_update: unsafe extern "C" fn(&mut Host, *const u8, usize),
+    hash_end: unsafe extern "C" fn(&mut Host, &mut [u8; 32]),
+}
+
+/// Mirrors `NxbStream`.
+#[repr(C)]
+struct Stream {
+    ctx: *mut TcpStream,
+    recv: unsafe extern "C" fn(&mut TcpStream, *mut u8, usize) -> bool,
+    send: unsafe extern "C" fn(&mut TcpStream, *const u8, usize) -> bool,
+}
+
+#[repr(C)]
+struct Server {
+    _opaque: [u8; 0],
+}
+
+// The code in C only passes these pointers on.
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    fn sim_server_new(platform: *const Platform, first_id: u64) -> *mut Server;
+    fn sim_server_free(server: *mut Server);
+    fn nxb_server_run(server: *mut Server, stream: *const Stream);
+}
+
+/// Things tests can change while the console runs.
+pub struct Knobs {
+    pub free: AtomicU64,
+    /// Damage the next data that is written.
+    pub decay: AtomicBool,
+}
+
+struct Host {
+    root: PathBuf,
+    knobs: Arc<Knobs>,
+    dir: Option<ReadDir>,
+    temp: Option<File>,
+    hash: Sha256,
+}
+
+impl Host {
+    unsafe fn path(&self, path: *const c_char) -> PathBuf {
+        let path = unsafe { CStr::from_ptr(path) }.to_str().expect("paths are checked before use");
+        self.root.join(path.strip_prefix('/').expect("paths are checked before use"))
+    }
+
+    fn temp_path(&self) -> PathBuf {
+        self.root.join(TEMP_PATH)
+    }
+}
+
+fn answer(result: io::Result<()>) -> FsResult {
+    match result {
+        Ok(()) => FsResult::Ok,
+        Err(e) => e.into(),
+    }
+}
+
+fn info_of(path: &Path) -> io::Result<FileInfo> {
+    let meta = fs::metadata(path)?;
+    if meta.is_dir() {
+        return Ok(FileInfo { is_dir: true, len: 0, version: 0, modified: 0 });
+    }
+    let time = meta.modified()?.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    let version = (time.as_nanos() as u64).wrapping_mul(31).wrapping_add(meta.len());
+    Ok(FileInfo { is_dir: false, len: meta.len(), version, modified: time.as_secs() })
+}
+
+unsafe extern "C" fn stat(host: &mut Host, path: *const c_char, out: &mut FileInfo) -> FsResult {
+    answer(info_of(&unsafe { host.path(path) }).map(|info| *out = info))
+}
+
+unsafe extern "C" fn volume(host: &mut Host, total: &mut u64, free: &mut u64) -> FsResult {
+    *total = 64 << 30;
+    *free = host.knobs.free.load(Ordering::SeqCst);
+    FsResult::Ok
+}
+
+/// Fills `buf` as far as the file goes.
+fn read_full(file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    if offset >= file.metadata()?.len() {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut done = 0;
+    while done < buf.len() {
+        match file.read(&mut buf[done..])? {
+            0 => break,
+            n => done += n,
+        }
+    }
+    Ok(done)
+}
+
+unsafe extern "C" fn read(
+    host: &mut Host,
+    path: *const c_char,
+    offset: u64,
+    buf: *mut u8,
+    len: usize,
+    got: &mut usize,
+) -> FsResult {
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let path = unsafe { host.path(path) };
+    answer(File::open(path).and_then(|mut f| read_full(&mut f, offset, buf)).map(|n| *got = n))
+}
+
+unsafe extern "C" fn dir_open(host: &mut Host, path: *const c_char) -> FsResult {
+    assert!(host.dir.is_none(), "one folder at a time");
+    answer(fs::read_dir(unsafe { host.path(path) }).map(|d| host.dir = Some(d)))
+}
+
+unsafe extern "C" fn dir_next(host: &mut Host, name: *mut u8, is_dir: &mut bool) -> FsResult {
+    let entry = match host.dir.as_mut().expect("the folder is open").next() {
+        None => return FsResult::NotFound,
+        Some(Err(e)) => return e.into(),
+        Some(Ok(entry)) => entry,
+    };
+    let text = entry.file_name().into_string().unwrap();
+    assert!(text.len() <= NAME_MAX);
+    *is_dir = entry.path().is_dir();
+    unsafe {
+        name.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        name.add(text.len()).write(0);
+    }
+    FsResult::Ok
+}
+
+unsafe extern "C" fn dir_close(host: &mut Host) {
+    host.dir.take().expect("the folder is open");
+}
+
+unsafe extern "C" fn temp_create(host: &mut Host, len: u64) -> FsResult {
+    host.temp = None;
+    if len > host.knobs.free.load(Ordering::SeqCst) {
+        return FsResult::NoSpace;
+    }
+    let path = host.temp_path();
+    let file = fs::create_dir_all(path.parent().unwrap())
+        .and_then(|()| File::options().read(true).write(true).create(true).truncate(true).open(path))
+        .and_then(|f| f.set_len(len).map(|()| f));
+    answer(file.map(|f| host.temp = Some(f)))
+}
+
+unsafe extern "C" fn temp_write(host: &mut Host, offset: u64, data: *const u8, len: usize) -> FsResult {
+    let mut data = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+    if host.knobs.decay.swap(false, Ordering::SeqCst) {
+        data[0] ^= 1;
+    }
+    let file = host.temp.as_mut().expect("a file is being received");
+    answer(file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(&data)))
+}
+
+unsafe extern "C" fn temp_flush(host: &mut Host) -> FsResult {
+    // Waiting for the disk would only slow the tests down.
+    answer(host.temp.as_mut().expect("a file is being received").flush())
+}
+
+unsafe extern "C" fn temp_read(host: &mut Host, offset: u64, buf: *mut u8, len: usize) -> FsResult {
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    let file = host.temp.as_mut().expect("a file is being received");
+    match read_full(file, offset, buf) {
+        Ok(n) if n == len => FsResult::Ok,
+        Ok(_) => FsResult::Failed,
+        Err(e) => e.into(),
+    }
+}
+
+unsafe extern "C" fn temp_commit(host: &mut Host, path: *const c_char) -> FsResult {
+    let path = unsafe { host.path(path) };
+    // Unlike on the console, renaming here would replace a file.
+    if path.exists() {
+        return FsResult::AlreadyExists;
+    }
+    host.temp = None;
+    match fs::rename(host.temp_path(), path) {
+        Ok(()) => FsResult::Ok,
+        Err(e) => {
+            host.temp = File::options().read(true).write(true).open(host.temp_path()).ok();
+            e.into()
+        }
+    }
+}
+
+unsafe extern "C" fn temp_discard(host: &mut Host) {
+    host.temp = None;
+    let _ = fs::remove_file(host.temp_path());
+}
+
+unsafe extern "C" fn hash_begin(host: &mut Host) {
+    host.hash.reset();
+}
+
+unsafe extern "C" fn hash_update(host: &mut Host, data: *const u8, len: usize) {
+    host.hash.update(unsafe { std::slice::from_raw_parts(data, len) });
+}
+
+unsafe extern "C" fn hash_end(host: &mut Host, out: &mut [u8; 32]) {
+    *out = host.hash.finalize_reset().into();
+}
+
+unsafe extern "C" fn recv(stream: &mut TcpStream, buf: *mut u8, len: usize) -> bool {
+    stream.read_exact(unsafe { std::slice::from_raw_parts_mut(buf, len) }).is_ok()
+}
+
+unsafe extern "C" fn send(stream: &mut TcpStream, buf: *const u8, len: usize) -> bool {
+    stream.write_all(unsafe { std::slice::from_raw_parts(buf, len) }).is_ok()
+}
+
+/// A console whose SD card is a folder on this computer. It keeps running
+/// until the process ends.
+pub struct Console {
+    pub addr: SocketAddr,
+    pub knobs: Arc<Knobs>,
+}
+
+impl Console {
+    pub fn start(root: &Path, first_id: u64) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let knobs = Arc::new(Knobs { free: AtomicU64::new(32 << 30), decay: AtomicBool::new(false) });
+        let host =
+            Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };
+        thread::spawn(move || serve(&listener, host, first_id));
+        Ok(Self { addr, knobs })
+    }
+}
+
+fn serve(listener: &TcpListener, mut host: Host, first_id: u64) {
+    let platform = Platform {
+        ctx: &raw mut host,
+        stat,
+        volume,
+        read,
+        dir_open,
+        dir_next,
+        dir_close,
+        temp_create,
+        temp_write,
+        temp_flush,
+        temp_read,
+        temp_commit,
+        temp_discard,
+        hash_begin,
+        hash_update,
+        hash_end,
+    };
+    let server = unsafe { sim_server_new(&platform, first_id) };
+    assert!(!server.is_null());
+    for mut stream in listener.incoming().flatten() {
+        let _ = stream.set_nodelay(true);
+        let stream = Stream { ctx: &raw mut stream, recv, send };
+        unsafe { nxb_server_run(server, &stream) };
+    }
+    unsafe { sim_server_free(server) };
+}

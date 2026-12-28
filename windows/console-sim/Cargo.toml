@@ -1,0 +1,16 @@
+[package]
+name = "console-sim"
+description = "Runs the console's protocol code on this computer, for tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+nxbridge-core = { path = "../nxbridge-core" }
+tempfile = "3"

@@ -29,7 +29,10 @@ fn list_once<R: Remote>(
     let mut total = None;
     loop {
         let first = entries.len() as u32;
-        let page = retrying(remote, max_retries, |r| r.list_page(path, first))?;
+        let page = match retrying(remote, max_retries, |r| r.list_page(path, first)) {
+            Err(RemoteError::Changed) => return Ok(None),
+            page => page?,
+        };
         if page.total > MAX_ENTRIES {
             return Err(RemoteError::Failed("the folder has too many entries".into()));
         }
