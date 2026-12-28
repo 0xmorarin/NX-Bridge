@@ -141,7 +141,7 @@ static NxbSavesResult entry_at(void *ctx, const char *path, uint32_t position, N
         return r;
     if (strcmp(path, "/missing") == 0)
         return NxbSaves_NotFound;
-    unsigned count = strcmp(path, "/empty") == 0 ? 0 : 200;
+    uint32_t count = strcmp(path, "/empty") == 0 ? 0 : strcmp(path, "/endless") == 0 ? UINT32_MAX : 200;
     memset(out, 0xAA, sizeof(*out));
     out->name[0] = '\0';
     if (position < count) {
@@ -268,6 +268,19 @@ static void test_reading(void)
     assert(ask(&q) == NxbSaves_Ok && g_reply.revision == 6);
     assert(ask_for(NxbSavesOp_Close, "") == NxbSaves_Ok && !g_open);
     assert(ask_for(NxbSavesOp_Close, "") == NxbSaves_Ok);
+}
+
+// The last position cannot be continued from. Nothing may stay open there either.
+static void test_last_position(void)
+{
+    reset();
+    assert(ask_for(NxbSavesOp_Open, "") == NxbSaves_Ok);
+    NxbSavesRequest q = request(NxbSavesOp_Dir, "/endless");
+    for (uint32_t before = 0; before < 3; before++) {
+        q.first = UINT32_MAX - before;
+        assert(ask(&q) == NxbSaves_Refused && !g_listing && g_reply.len == 0);
+    }
+    assert(ask_for(NxbSavesOp_Dir, "/folder") == NxbSaves_Ok && g_reply.len != 0);
 }
 
 static void test_list(void)
@@ -540,6 +553,7 @@ static void test_emummc_id(void)
 int main(void)
 {
     test_reading();
+    test_last_position();
     test_list();
     test_refusals();
     test_running();

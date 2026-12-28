@@ -54,6 +54,8 @@ jobs:
           cp LICENSE dist
           python3 tools/third_party_switch.py switch/sysmodule/build/nx-bridge.map > dist/THIRD-PARTY.txt
           cd dist && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | tee SHA256SUMS
+          if grep saves SHA256SUMS; then exit 1; fi
+          sha256sum ../switch/savereader/nx-bridge-saves.nsp
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nx-bridge-switch

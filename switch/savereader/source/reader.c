@@ -142,9 +142,8 @@ static NxbSavesResult do_dir(NxbSaveReader *r, uint8_t *data, size_t size, NxbSa
     NxbSavesResult result;
 
     for (uint32_t at = r->request.first;; at++) {
-        if (at == UINT32_MAX)
-            return NxbSaves_Refused;
-        result = b->entry_at(b->ctx, r->request.path, at, &r->entry);
+        // The last position cannot be continued from.
+        result = at == UINT32_MAX ? NxbSaves_Refused : b->entry_at(b->ctx, r->request.path, at, &r->entry);
         if (result != NxbSaves_Ok || r->entry.name[0] == '\0')
             break;
         const char *end = memchr(r->entry.name, '\0', sizeof(r->entry.name));
