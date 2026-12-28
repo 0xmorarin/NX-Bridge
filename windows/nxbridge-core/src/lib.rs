@@ -5,8 +5,10 @@ mod download;
 pub mod frame;
 mod list;
 mod remote;
+mod upload;
 
 pub use client::{Client, Connect};
 pub use download::{DownloadError, Options, Report, download};
 pub use list::{MAX_ENTRIES, list};
-pub use remote::{Digest, Entry, Meta, Page, Remote, RemoteError, Volume};
+pub use remote::{Digest, Entry, Meta, Page, Remote, RemoteError, Store, Volume};
+pub use upload::{UploadError, upload};

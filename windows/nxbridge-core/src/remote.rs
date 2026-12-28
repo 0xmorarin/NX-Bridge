@@ -45,6 +45,8 @@ pub enum RemoteError {
     /// The file is no longer the version that was asked for.
     Changed,
     NotFound,
+    AlreadyExists,
+    NoSpace,
     /// The console refused the request or failed to carry it out.
     Failed(String),
 }
@@ -56,6 +58,8 @@ impl fmt::Display for RemoteError {
             Self::Corrupt => f.write_str("the received data does not match the file on the console"),
             Self::Changed => f.write_str("the file changed on the console"),
             Self::NotFound => f.write_str("the file does not exist on the console"),
+            Self::AlreadyExists => f.write_str("the file already exists on the console"),
+            Self::NoSpace => f.write_str("the console has no space left"),
             Self::Failed(why) => write!(f, "the console reported an error: {why}"),
         }
     }
@@ -80,4 +84,23 @@ pub trait Remote {
     /// Lists a folder, starting at the entry with index `first`.
     fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError>;
     fn reconnect(&mut self) -> Result<(), RemoteError>;
+}
+
+/// Consoles that accept new files.
+///
+/// A file is collected out of sight and appears at its path only when
+/// committed. There is no way to replace a file that exists.
+pub trait Store: Remote {
+    /// Prepares to store a file of `len` bytes, and returns an id for it.
+    fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError>;
+    /// Number of bytes stored so far.
+    fn stored(&mut self, id: u64) -> Result<u64, RemoteError>;
+    /// Adds `data`, which belongs at `offset`, the current end.
+    fn append(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), RemoteError>;
+    /// SHA-256 of a range, read back from the storage.
+    fn check(&mut self, id: u64, offset: u64, len: u32) -> Result<Digest, RemoteError>;
+    /// Makes the complete file appear at its path, unless one exists there.
+    fn commit(&mut self, id: u64) -> Result<(), RemoteError>;
+    /// Forgets the file and what was stored of it.
+    fn abort(&mut self, id: u64) -> Result<(), RemoteError>;
 }

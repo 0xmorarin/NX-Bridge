@@ -3,11 +3,14 @@ use std::io::{self, Read, Write};
 use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Digest, Entry, Meta, Page, Remote, RemoteError, Volume};
+use crate::{Digest, Entry, Meta, Page, Remote, RemoteError, Store, Volume};
 
 const STATUS_OK: u16 = 0;
 const STATUS_NOT_FOUND: u16 = 1;
 const STATUS_CHANGED: u16 = 2;
+const STATUS_ALREADY_EXISTS: u16 = 3;
+const STATUS_NO_SPACE: u16 = 4;
+const STATUS_CORRUPT: u16 = 5;
 const MAX_MESSAGE: usize = 256;
 const DIGEST_LEN: usize = size_of::<Digest>();
 /// Longest name in UTF-16 units on FAT32 and exFAT.
@@ -123,6 +126,9 @@ impl<C: Connect> Client<C> {
         match status {
             STATUS_NOT_FOUND => return Err(RemoteError::NotFound),
             STATUS_CHANGED => return Err(RemoteError::Changed),
+            STATUS_ALREADY_EXISTS => return Err(RemoteError::AlreadyExists),
+            STATUS_NO_SPACE => return Err(RemoteError::NoSpace),
+            STATUS_CORRUPT => return Err(RemoteError::Corrupt),
             _ => {}
         }
         let text = String::from_utf8_lossy(&body[..body.len().min(MAX_MESSAGE)]);
@@ -188,5 +194,39 @@ impl<C: Connect> Remote for Client<C> {
         self.stream = None;
         self.stream = Some(self.connector.connect().map_err(from_io)?);
         self.hello()
+    }
+}
+
+impl<C: Connect> Store for Client<C> {
+    fn begin(&mut self, path: &str, len: u64, modified: u64) -> Result<u64, RemoteError> {
+        let payload = [&len.to_le_bytes(), &modified.to_le_bytes(), path.as_bytes()].concat();
+        let body = self.request(Kind::Begin, payload, 8..=8)?;
+        Ok(u64::from_le_bytes(body.try_into().unwrap()))
+    }
+
+    fn stored(&mut self, id: u64) -> Result<u64, RemoteError> {
+        let body = self.request(Kind::Stored, id.to_le_bytes().into(), 8..=8)?;
+        Ok(u64::from_le_bytes(body.try_into().unwrap()))
+    }
+
+    fn append(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), RemoteError> {
+        assert!(data.len() <= MAX_READ, "too much data for one request");
+        let digest = Sha256::digest(data);
+        let payload = [&id.to_le_bytes(), &offset.to_le_bytes(), &digest[..], data].concat();
+        self.request(Kind::Append, payload, 0..=0).map(drop)
+    }
+
+    fn check(&mut self, id: u64, offset: u64, len: u32) -> Result<Digest, RemoteError> {
+        let payload = [&id.to_le_bytes()[..], &offset.to_le_bytes(), &len.to_le_bytes()].concat();
+        let body = self.request(Kind::Check, payload, DIGEST_LEN..=DIGEST_LEN)?;
+        Ok(body.try_into().unwrap())
+    }
+
+    fn commit(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.request(Kind::Commit, id.to_le_bytes().into(), 0..=0).map(drop)
+    }
+
+    fn abort(&mut self, id: u64) -> Result<(), RemoteError> {
+        self.request(Kind::Abort, id.to_le_bytes().into(), 0..=0).map(drop)
     }
 }
