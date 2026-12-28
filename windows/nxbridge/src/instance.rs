@@ -1,0 +1,30 @@
+use std::io;
+use std::ptr::null;
+
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::core::w;
+
+/// Held by the one program that may be connected to a console, for each user.
+pub struct Instance(HANDLE);
+
+impl Instance {
+    /// Returns `None` if another program holds it.
+    pub fn acquire() -> io::Result<Option<Self>> {
+        unsafe {
+            let handle = CreateMutexW(null(), 0, w!("Local\\NX Bridge"));
+            let error = GetLastError();
+            if handle.is_null() {
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            let instance = Self(handle);
+            Ok((error != ERROR_ALREADY_EXISTS).then_some(instance))
+        }
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}

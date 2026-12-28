@@ -1,32 +1,36 @@
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
-use nxbridge::{Settings, pair};
-use nxbridge_core::tls::{Fingerprint, TlsConnector};
-use nxbridge_core::{Client, Remote, RemoteError};
+use nxbridge::{Instance, PORT, Settings, Timing, find_console, pair, remove_others, reset, unpair};
 use nxbridge_drive::{Drive, MountOptions};
-
-const PORT: u16 = 28771;
-/// A console that is loading a game can be silent for more than ten seconds.
-const TIMEOUT: Duration = Duration::from_secs(30);
 
 const USAGE: &str = "\
 usage:
   nxbridge pair <drive>
       Pair this computer with a console. Its SD card must be in this computer,
       for example as E:\\
+  nxbridge unpair <drive>
+      End the pairing of this computer.
+  nxbridge unpair-others <drive>
+      End the pairings of all other computers, for example of a lost one.
+  nxbridge reset <drive>
+      End the pairings of all computers, including this one, and delete the
+      console's key. Only needed if it is damaged.
   nxbridge connect <address> [<letter>]
       Show the SD card of a paired console as a read-only drive.
-      The console's address is in its internet settings.";
+      The console's address is in its internet settings. Use this if
+      nxbridge-tray, which does the same in the background, does not find it.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["pair", sd] => pair_with(sd),
+        ["unpair", sd] => unpair_from(sd),
+        ["unpair-others", sd] => remove_others_from(sd),
+        ["reset", sd] => reset_console(sd),
         ["connect", address] => connect(address, None),
         ["connect", address, letter] => connect(address, Some(letter)),
         _ => {
@@ -43,32 +47,33 @@ fn main() -> ExitCode {
     }
 }
 
-fn pair_with(sd: &str) -> Result<(), Box<dyn Error>> {
-    // "E:" alone means the current folder of that drive.
-    let sd = if sd.ends_with(':') { format!("{sd}\\") } else { sd.into() };
-    pair(&Settings::open()?, Path::new(&sd))?;
-    println!("Paired. Put the SD card back and start the console.");
+/// "E:" alone would mean the current folder of that drive.
+fn root(drive: &str) -> PathBuf {
+    if drive.ends_with(':') { format!("{drive}\\").into() } else { drive.into() }
+}
+
+fn unpair_from(sd: &str) -> Result<(), Box<dyn Error>> {
+    let was_paired = unpair(&Settings::open()?, &root(sd))?;
+    println!("{}", if was_paired { "The pairing has ended." } else { "This computer was not paired." });
     Ok(())
 }
 
-/// Finds out which of the paired consoles is at `addr`.
-fn find_console(settings: &Settings, addr: SocketAddr) -> Result<Client<TlsConnector>, Box<dyn Error>> {
-    let identity = settings.identity()?;
-    let consoles: Vec<Fingerprint> = settings.consoles()?;
-    if consoles.is_empty() {
-        return Err("no console is paired with this computer yet".into());
-    }
-    let mut refusal = None;
-    for console in consoles {
-        let mut client = Client::new(TlsConnector::new(addr, console, &identity, TIMEOUT)?);
-        match client.reconnect() {
-            Ok(()) => return Ok(client),
-            Err(RemoteError::Disconnected) => return Err("the console cannot be reached".into()),
-            Err(e) => refusal = Some(e),
-        }
-    }
-    let why = refusal.map(|e| e.to_string()).unwrap_or_default();
-    Err(format!("this console and this computer are not paired ({why})").into())
+fn remove_others_from(sd: &str) -> Result<(), Box<dyn Error>> {
+    let count = remove_others(&Settings::open()?, &root(sd))?;
+    println!("Pairings ended: {count}");
+    Ok(())
+}
+
+fn reset_console(sd: &str) -> Result<(), Box<dyn Error>> {
+    reset(&Settings::open()?, &root(sd))?;
+    println!("All pairings have ended. Pair the computers again.");
+    Ok(())
+}
+
+fn pair_with(sd: &str) -> Result<(), Box<dyn Error>> {
+    pair(&Settings::open()?, &root(sd))?;
+    println!("Paired. Put the SD card back and start the console.");
+    Ok(())
 }
 
 fn connect(address: &str, letter: Option<&str>) -> Result<(), Box<dyn Error>> {
@@ -78,7 +83,12 @@ fn connect(address: &str, letter: Option<&str>) -> Result<(), Box<dyn Error>> {
         Some(chars) if chars.len() == 1 => Some(chars[0]),
         Some(_) => return Err("this is not a drive letter".into()),
     };
-    let client = find_console(&Settings::open()?, SocketAddr::new(ip, PORT))?;
+    // The console serves one connection at a time.
+    let _instance = Instance::acquire()?.ok_or("NX Bridge is running already, quit it first")?;
+    let settings = Settings::open()?;
+    let addr = SocketAddr::new(ip, PORT);
+    let client = find_console(&settings, addr, Timing::default().timeout)?;
+    settings.set_address(addr)?;
     let drive = Drive::mount(client, MountOptions { letter, ..Default::default() })?;
     println!("The SD card is at {}. Press Enter to disconnect.", drive.mount_point());
     std::io::stdin().read_line(&mut String::new())?;

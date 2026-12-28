@@ -268,10 +268,13 @@ fn notices_changes_on_the_console() {
 #[test]
 #[ignore = "needs WinFsp"]
 fn the_drive_goes_away_when_dropped() {
-    let (drive, root, _) = mount();
-    let _open = File::open(root.join("hello.txt")).unwrap();
+    let (drive, root, state) = mount();
+    // Other tests may be given the letter right afterwards.
+    state.files.lock().unwrap().insert("/only here.txt".into(), Some(b"x".to_vec()));
+    thread::sleep(Duration::from_millis(500));
+    let _open = File::open(root.join("only here.txt")).unwrap();
     drop(drive);
-    assert!(fs::read_dir(&root).is_err());
+    assert!(File::open(root.join("only here.txt")).is_err());
 }
 
 #[test]
