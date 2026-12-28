@@ -17,7 +17,15 @@
 // computer that lost its connection would otherwise have to wait.
 #define REPLACE_SECONDS 3
 
+// Both have the same length, including the final 0, so that nobody can use the
+// console to send more than they sent themselves. The answer proves nothing.
+// Whether this is the right console shows when connecting.
+static const char QUESTION[16] = "NXBRIDGE-FIND-1";
+static const char ANSWER[16] = "NXBRIDGE-HERE-1";
+
 static int g_listen = -1;
+// Only a convenience, -1 if it could not be opened.
+static int g_discovery = -1;
 
 bool net_init(void)
 {
@@ -43,7 +51,9 @@ void net_reset(void)
 {
     if (g_listen >= 0)
         close(g_listen);
-    g_listen = -1;
+    if (g_discovery >= 0)
+        close(g_discovery);
+    g_listen = g_discovery = -1;
 }
 
 static bool set_nonblocking(int fd)
@@ -72,7 +82,27 @@ static bool start_listening(void)
         net_reset();
         return false;
     }
+    g_discovery = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_discovery >= 0 && (bind(g_discovery, (const struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+                             !set_nonblocking(g_discovery))) {
+        close(g_discovery);
+        g_discovery = -1;
+    }
     return true;
+}
+
+static void answer_question(void)
+{
+    // One more than expected, to notice longer ones.
+    char buf[sizeof(QUESTION) + 1];
+    struct sockaddr_in from;
+    socklen_t from_len = sizeof(from);
+
+    ssize_t n = recvfrom(g_discovery, buf, sizeof(buf), 0, (struct sockaddr *)&from, &from_len);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+        net_reset();
+    if (n == sizeof(QUESTION) && memcmp(buf, QUESTION, sizeof(QUESTION)) == 0)
+        sendto(g_discovery, ANSWER, sizeof(ANSWER), 0, (const struct sockaddr *)&from, from_len);
 }
 
 bool net_accept(NetConnection *c, u64 login_limit)
@@ -83,11 +113,17 @@ bool net_accept(NetConnection *c, u64 login_limit)
         svcSleepThread(ACCEPT_POLL_MS * 1000000LL);
         return false;
     }
-    struct pollfd p = {.fd = g_listen, .events = POLLIN};
-    int n = poll(&p, 1, ACCEPT_POLL_MS);
+    struct pollfd p[2] = {{.fd = g_listen, .events = POLLIN}, {.fd = g_discovery, .events = POLLIN}};
+    int n = poll(p, g_discovery >= 0 ? 2 : 1, ACCEPT_POLL_MS);
     if (n == 0)
         return false;
-    int fd = n > 0 && (p.revents & POLLIN) != 0 ? accept(g_listen, NULL, NULL) : -1;
+    if (n > 0 && p[0].revents == 0) {
+        answer_question();
+        // Keeps a flood of questions from using up the processor.
+        svcSleepThread(20 * 1000000LL);
+        return false;
+    }
+    int fd = n > 0 && (p[0].revents & POLLIN) != 0 ? accept(g_listen, NULL, NULL) : -1;
     if (fd < 0) {
         // The peer may be gone already, or the network has changed.
         net_reset();

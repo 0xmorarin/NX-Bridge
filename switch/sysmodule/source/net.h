@@ -3,6 +3,7 @@
 
 #include "nxb_tls.h"
 
+// TCP for connections, and UDP for computers that look for the console.
 #define NET_PORT 28771
 
 // One connection at a time, from any address.
