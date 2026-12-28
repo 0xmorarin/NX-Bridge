@@ -12,7 +12,8 @@ use nxbridge_core::frame::{
     Frame, HEADER_LEN, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame,
 };
 use nxbridge_core::{
-    Client, Connect, DownloadError, Entry, MAX_ENTRIES, Meta, Options, Remote, RemoteError, download, list,
+    Client, Connect, DownloadError, Entry, MAX_ENTRIES, Meta, Options, Remote, RemoteError, Volume, download,
+    list,
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -47,7 +48,7 @@ fn entries(n: usize) -> Vec<Entry> {
         .map(|i| Entry {
             name: format!("項目 {i}"),
             is_dir: i % 3 == 0,
-            meta: Meta { len: i as u64 * 1000, version: 5 },
+            meta: Meta { len: i as u64 * 1000, version: 5, modified: 1_700_000_000 },
         })
         .collect()
 }
@@ -56,6 +57,7 @@ fn encode(e: &Entry) -> Vec<u8> {
     let mut out = vec![e.is_dir as u8];
     out.extend(e.meta.len.to_le_bytes());
     out.extend(e.meta.version.to_le_bytes());
+    out.extend(e.meta.modified.to_le_bytes());
     out.extend((e.name.len() as u16).to_le_bytes());
     out.extend(e.name.as_bytes());
     out
@@ -75,16 +77,20 @@ fn answer(req: &Frame, data: &[u8]) -> Vec<u8> {
         Kind::Hello => ok(&[&MAGIC[..], &VERSION.to_le_bytes()].concat()),
         Kind::Ping => ok(&[]),
         Kind::Stat if exists(&req.payload) => {
-            ok(&[(data.len() as u64).to_le_bytes(), 7u64.to_le_bytes()].concat())
+            ok(&[data.len() as u64, 7, 1_700_000_000].map(u64::to_le_bytes).concat())
         }
         Kind::List if &req.payload[4..] == b"/dir" => {
             let first = u32::from_le_bytes(req.payload[..4].try_into().unwrap()) as usize;
             let all = entries(1050);
             page(all.len() as u32, &all[first..(first + PAGE).min(all.len())])
         }
-        Kind::Read if exists(&req.payload[12..]) => {
-            let offset = u64::from_le_bytes(req.payload[..8].try_into().unwrap()) as usize;
-            let want = u32::from_le_bytes(req.payload[8..12].try_into().unwrap()) as usize;
+        Kind::Volume => ok(&[64 << 30, 5 << 30].map(u64::to_le_bytes).concat()),
+        Kind::Read if exists(&req.payload[20..]) && req.payload[..8] != 7u64.to_le_bytes() => {
+            2u16.to_le_bytes().to_vec()
+        }
+        Kind::Read if exists(&req.payload[20..]) => {
+            let offset = u64::from_le_bytes(req.payload[8..16].try_into().unwrap()) as usize;
+            let want = u32::from_le_bytes(req.payload[16..20].try_into().unwrap()) as usize;
             checked(&data[offset.min(data.len())..(offset + want).min(data.len())])
         }
         _ => missing,
@@ -228,7 +234,7 @@ fn rejects_more_data_than_requested() {
     let mut client =
         console(|n| if n == 0 { Act::Answer } else { Act::Raw(reply(2, Kind::Read, checked(&[0; 11]))) });
     client.reconnect().unwrap();
-    assert!(matches!(client.read_at("/file.bin", 0, &mut [0; 10]), Err(RemoteError::Failed(_))));
+    assert!(matches!(client.read_at("/file.bin", 7, 0, &mut [0; 10]), Err(RemoteError::Failed(_))));
 }
 
 #[test]
@@ -277,7 +283,7 @@ fn a_full_size_read_fits_in_one_reply() {
     let mut client = console(|_| Act::Answer);
     client.reconnect().unwrap();
     let mut buf = vec![0; MAX_READ + 1];
-    assert_eq!(client.read_at("/file.bin", 0, &mut buf), Ok(MAX_READ));
+    assert_eq!(client.read_at("/file.bin", 7, 0, &mut buf), Ok(MAX_READ));
     assert_eq!(buf[..MAX_READ], sample()[..MAX_READ]);
 }
 
@@ -290,9 +296,9 @@ fn damaged_data_is_noticed_and_read_again() {
     let mut client = console(move |n| if n == 2 { Act::Raw(bad.clone()) } else { Act::Answer });
     client.reconnect().unwrap();
     client.ping().unwrap();
-    assert_eq!(client.read_at("/file.bin", 0, &mut [0; 4]), Err(RemoteError::Corrupt));
+    assert_eq!(client.read_at("/file.bin", 7, 0, &mut [0; 4]), Err(RemoteError::Corrupt));
     let mut buf = [0; 4];
-    assert_eq!(client.read_at("/file.bin", 0, &mut buf), Ok(4));
+    assert_eq!(client.read_at("/file.bin", 7, 0, &mut buf), Ok(4));
     assert_eq!(buf, sample()[..4]);
 }
 
@@ -354,4 +360,21 @@ fn rejects_malformed_listings() {
     }
     assert_eq!(list_pages(vec![named(&"あ".repeat(255))]).unwrap().len(), 1);
     assert_eq!(list_pages(vec![page(0, &[])]).unwrap(), []);
+}
+
+#[test]
+fn reports_the_storage_size() {
+    let mut client = console(|_| Act::Answer);
+    client.reconnect().unwrap();
+    assert_eq!(client.volume(), Ok(Volume { total: 64 << 30, free: 5 << 30 }));
+}
+
+#[test]
+fn refuses_to_read_another_version() {
+    let mut client = console(|_| Act::Answer);
+    client.reconnect().unwrap();
+    let meta = client.stat("/file.bin").unwrap();
+    assert_eq!(meta, Meta { len: 300_000, version: 7, modified: 1_700_000_000 });
+    assert_eq!(client.read_at("/file.bin", 6, 0, &mut [0; 4]), Err(RemoteError::Changed));
+    assert_eq!(client.read_at("/file.bin", 7, 0, &mut [0; 4]), Ok(4));
 }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nxbridge_core::{Entry, Meta, Remote, RemoteError, list, retrying};
+use nxbridge_core::{Entry, Meta, Remote, RemoteError, Volume, list, retrying};
 
 /// Folders whose listing is remembered.
 const MAX_CACHED: usize = 64;
@@ -32,6 +32,7 @@ pub struct Tree<R> {
     /// its path, so without this each step would ask the console again.
     ttl: Duration,
     cache: HashMap<String, (Instant, Arc<[Entry]>)>,
+    volume: Option<(Instant, Volume)>,
 }
 
 fn fold(name: &str) -> impl Iterator<Item = char> {
@@ -51,7 +52,7 @@ fn is_usable(name: &str) -> bool {
 
 impl<R: Remote> Tree<R> {
     pub fn new(remote: R, max_retries: u32, ttl: Duration) -> Self {
-        Self { remote, max_retries, ttl, cache: HashMap::new() }
+        Self { remote, max_retries, ttl, cache: HashMap::new(), volume: None }
     }
 
     /// Lists a folder given its path on the console.
@@ -72,7 +73,7 @@ impl<R: Remote> Tree<R> {
 
     /// Finds a file or folder by its path on the drive, such as `\a\b`.
     pub fn find(&mut self, path: &str) -> Result<Node, LookupError> {
-        let root = Meta { len: 0, version: 0 };
+        let root = Meta { len: 0, version: 0, modified: 0 };
         let mut node = Node { path: "/".into(), is_dir: true, meta: root };
         let mut names = path.split('\\').filter(|n| !n.is_empty()).peekable();
         while let Some(name) = names.next() {
@@ -97,13 +98,40 @@ impl<R: Remote> Tree<R> {
         Ok(node)
     }
 
+    /// The console's storage size; the last known one while it is away.
+    pub fn volume(&mut self) -> Result<Volume, RemoteError> {
+        match self.volume {
+            Some((at, volume)) if at.elapsed() < self.ttl => return Ok(volume),
+            _ => {}
+        }
+        match (retrying(&mut self.remote, self.max_retries, |r| r.volume()), self.volume) {
+            (Ok(volume), _) => {
+                self.volume = Some((Instant::now(), volume));
+                Ok(volume)
+            }
+            (Err(_), Some((_, volume))) => Ok(volume),
+            (Err(e), None) => Err(e),
+        }
+    }
+
     /// Fills `buf` from `offset`, stopping early only at the end of the file.
-    pub fn read(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError> {
+    pub fn read(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
         let mut done = 0;
         while done < buf.len() {
             let n = retrying(&mut self.remote, self.max_retries, |r| {
-                r.read_at(path, offset + done as u64, &mut buf[done..])
-            })?;
+                r.read_at(path, version, offset + done as u64, &mut buf[done..])
+            });
+            if n == Err(RemoteError::Changed) {
+                // Opening the file again must find the new version.
+                self.cache.clear();
+            }
+            let n = n?;
             if n == 0 {
                 break;
             }
@@ -122,14 +150,26 @@ mod tests {
     struct Fake(u32);
 
     fn entry(name: &str, is_dir: bool) -> Entry {
-        Entry { name: name.into(), is_dir, meta: Meta { len: 5, version: 1 } }
+        Entry { name: name.into(), is_dir, meta: Meta { len: 5, version: 1, modified: 0 } }
     }
 
     impl Remote for Fake {
         fn stat(&mut self, _: &str) -> Result<Meta, RemoteError> {
             unimplemented!()
         }
-        fn read_at(&mut self, _: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError> {
+        fn volume(&mut self) -> Result<Volume, RemoteError> {
+            unimplemented!()
+        }
+        fn read_at(
+            &mut self,
+            _: &str,
+            version: u64,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<usize, RemoteError> {
+            if version != 1 {
+                return Err(RemoteError::Changed);
+            }
             // Two bytes at a time.
             let data = &b"hello"[offset.min(5) as usize..];
             let n = data.len().min(buf.len()).min(2);
@@ -191,7 +231,16 @@ mod tests {
     #[test]
     fn joins_short_reads() {
         let mut buf = [0; 9];
-        assert_eq!(tree(Duration::ZERO).read("/f", 1, &mut buf), Ok(4));
+        assert_eq!(tree(Duration::ZERO).read("/f", 1, 1, &mut buf), Ok(4));
         assert_eq!(&buf[..4], b"ello");
+    }
+
+    #[test]
+    fn forgets_listings_when_a_file_changed() {
+        let mut t = tree(Duration::from_secs(60));
+        t.find("\\Games").unwrap();
+        assert_eq!(t.read("/f", 2, 0, &mut [0; 5]), Err(RemoteError::Changed));
+        t.find("\\Games").unwrap();
+        assert_eq!(t.remote.0, 2);
     }
 }

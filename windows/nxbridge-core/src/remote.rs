@@ -8,6 +8,15 @@ pub struct Meta {
     pub len: u64,
     /// Changes whenever the file's content may have changed.
     pub version: u64,
+    /// When the file was last modified, in seconds since 1970, or 0 if unknown.
+    pub modified: u64,
+}
+
+/// Size of the console's storage in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub total: u64,
+    pub free: u64,
 }
 
 /// A file or folder inside a listed folder.
@@ -33,6 +42,8 @@ pub enum RemoteError {
     Disconnected,
     /// Data was damaged on the way; reading it again may succeed.
     Corrupt,
+    /// The file is no longer the version that was asked for.
+    Changed,
     NotFound,
     /// The console refused the request or failed to carry it out.
     Failed(String),
@@ -43,6 +54,7 @@ impl fmt::Display for RemoteError {
         match self {
             Self::Disconnected => f.write_str("the console disconnected"),
             Self::Corrupt => f.write_str("the received data does not match the file on the console"),
+            Self::Changed => f.write_str("the file changed on the console"),
             Self::NotFound => f.write_str("the file does not exist on the console"),
             Self::Failed(why) => write!(f, "the console reported an error: {why}"),
         }
@@ -55,8 +67,16 @@ impl std::error::Error for RemoteError {}
 pub trait Remote {
     fn stat(&mut self, path: &str) -> Result<Meta, RemoteError>;
     /// Reads at `offset`, returning the number of bytes placed in `buf`. The
-    /// data has been checked against the console's checksum.
-    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError>;
+    /// data has been checked against the console's checksum, and comes from
+    /// the file's given [version](Meta::version).
+    fn read_at(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError>;
+    fn volume(&mut self) -> Result<Volume, RemoteError>;
     /// Lists a folder, starting at the entry with index `first`.
     fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError>;
     fn reconnect(&mut self) -> Result<(), RemoteError>;

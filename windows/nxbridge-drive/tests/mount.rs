@@ -10,10 +10,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use nxbridge_core::{Entry, Meta, Page, Remote, RemoteError};
+use nxbridge_core::{Entry, Meta, Page, Remote, RemoteError, Volume};
 use nxbridge_drive::{Drive, MountError, MountOptions};
+use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 #[derive(Default)]
 struct State {
@@ -26,6 +27,12 @@ struct State {
 
 struct Console(Arc<State>);
 
+const MODIFIED: u64 = 1_700_000_000;
+
+fn version(data: &[u8]) -> u64 {
+    data.len() as u64 * 256 + u64::from(*data.first().unwrap_or(&0))
+}
+
 impl Console {
     fn online(&self) -> Result<(), RemoteError> {
         if self.0.offline.load(Ordering::SeqCst) { Err(RemoteError::Disconnected) } else { Ok(()) }
@@ -37,7 +44,18 @@ impl Remote for Console {
         unimplemented!()
     }
 
-    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError> {
+    fn volume(&mut self) -> Result<Volume, RemoteError> {
+        self.online()?;
+        Ok(Volume { total: 64 << 30, free: 5 << 30 })
+    }
+
+    fn read_at(
+        &mut self,
+        path: &str,
+        expected: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
         self.online()?;
         let mut damaged = self.0.damaged_reads.lock().unwrap();
         if *damaged > 0 {
@@ -46,6 +64,9 @@ impl Remote for Console {
         }
         let files = self.0.files.lock().unwrap();
         let data = files.get(path).and_then(Option::as_ref).ok_or(RemoteError::NotFound)?;
+        if version(data) != expected {
+            return Err(RemoteError::Changed);
+        }
         let data = &data[data.len().min(offset as usize)..];
         let n = data.len().min(buf.len()).min(64 * 1024);
         buf[..n].copy_from_slice(&data[..n]);
@@ -63,8 +84,10 @@ impl Remote for Console {
             .iter()
             .filter_map(|(p, data)| {
                 let name = p.strip_prefix(&prefix).filter(|n| !n.contains('/'))?;
-                let len = data.as_ref().map_or(0, Vec::len) as u64;
-                Some(Entry { name: name.into(), is_dir: data.is_none(), meta: Meta { len, version: 1 } })
+                let data_or_empty = data.as_deref().unwrap_or_default();
+                let len = data_or_empty.len() as u64;
+                let meta = Meta { len, version: version(data_or_empty), modified: MODIFIED };
+                Some(Entry { name: name.into(), is_dir: data.is_none(), meta })
             })
             .collect();
         let entries = all.iter().skip(first as usize).take(500).cloned().collect();
@@ -231,8 +254,13 @@ fn notices_changes_on_the_console() {
     let mut open = File::open(&path).unwrap();
     state.files.lock().unwrap().insert("/hello.txt".into(), Some(b"hi".to_vec()));
     state.files.lock().unwrap().insert("/new.txt".into(), Some(b"new".to_vec()));
+    let big = "/Games/セーブ データ/日本語.bin";
+    let mut open_big = File::open(root.join(&big[1..])).unwrap();
+    open_big.read_exact(&mut [0; 1000]).unwrap();
+    state.files.lock().unwrap().get_mut(big).unwrap().as_mut().unwrap()[0] ^= 1;
     thread::sleep(Duration::from_millis(500));
     assert!(open.read(&mut [0; 5]).is_err(), "a file that shrank must not look complete");
+    assert!(open_big.read(&mut [0; 1000]).is_err(), "old and new data must not be mixed");
     assert_eq!(fs::read(&path).unwrap(), b"hi");
     assert_eq!(fs::read(root.join("new.txt")).unwrap(), b"new");
 }
@@ -274,4 +302,17 @@ fn refuses_a_letter_in_use() {
         assert!(matches!(result, Err(MountError::LetterUnavailable)), "{letter}");
     }
     assert_eq!(fs::read(root.join("hello.txt")).unwrap(), b"hello");
+}
+
+#[test]
+#[ignore = "needs WinFsp"]
+fn shows_times_and_storage_size() {
+    let (_drive, root, _) = mount();
+    let modified = fs::metadata(root.join("hello.txt")).unwrap().modified().unwrap();
+    assert_eq!(modified.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), MODIFIED);
+
+    let path: Vec<u16> = root.to_str().unwrap().encode_utf16().chain([0]).collect();
+    let (mut free, mut total) = (0, 0);
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    assert_eq!((ok != 0, total, free), (true, 64 << 30, 5 << 30));
 }

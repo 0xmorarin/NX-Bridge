@@ -205,17 +205,32 @@ fn status_of(e: &RemoteError) -> NTSTATUS {
     match e {
         RemoteError::Disconnected => STATUS_CONNECTION_DISCONNECTED,
         RemoteError::Corrupt => STATUS_CRC_ERROR,
+        RemoteError::Changed => STATUS_FILE_INVALID,
         RemoteError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
         RemoteError::Failed(_) => STATUS_IO_DEVICE_ERROR,
     }
 }
 
+/// Converts seconds since 1970 to the time format of Windows, keeping 0.
+fn file_time(seconds: u64) -> u64 {
+    const SECONDS_1601_TO_1970: u64 = 11_644_473_600;
+    match seconds {
+        0 => 0,
+        s => s.saturating_add(SECONDS_1601_TO_1970).saturating_mul(10_000_000).min(i64::MAX as u64),
+    }
+}
+
 fn file_info(is_dir: bool, meta: Meta) -> FileInfo {
+    let time = file_time(meta.modified);
     let len = if is_dir { 0 } else { meta.len };
     FileInfo {
         attributes: if is_dir { ATTRIBUTE_DIRECTORY } else { ATTRIBUTE_NORMAL },
         allocation_size: len.checked_next_multiple_of(SECTOR.into()).unwrap_or(len),
         file_size: len,
+        creation_time: time,
+        last_access_time: time,
+        last_write_time: time,
+        change_time: time,
         ..FileInfo::default()
     }
 }
@@ -254,9 +269,14 @@ unsafe fn copy_security(descriptor: &[u8], out: *mut c_void, size: *mut usize) -
     STATUS_SUCCESS
 }
 
-unsafe extern "C" fn get_volume_info<R>(fs: *mut FileSystem, info: *mut VolumeInfo) -> NTSTATUS {
-    let label = &unsafe { shared::<R>(fs) }.label;
-    let info = unsafe { &mut *info };
+unsafe extern "C" fn get_volume_info<R: Remote>(fs: *mut FileSystem, info: *mut VolumeInfo) -> NTSTATUS {
+    let shared = unsafe { shared::<R>(fs) };
+    let volume = match shared.tree().volume() {
+        Ok(volume) => volume,
+        Err(e) => return status_of(&e),
+    };
+    let (label, info) = (&shared.label, unsafe { &mut *info });
+    (info.total_size, info.free_size) = (volume.total, volume.free);
     info.label[..label.len()].copy_from_slice(label);
     info.label_length = (label.len() * 2) as u16;
     STATUS_SUCCESS
@@ -346,7 +366,7 @@ unsafe extern "C" fn read<R: Remote>(
         return STATUS_END_OF_FILE;
     }
     let buf = unsafe { &mut *slice_from_raw_parts_mut(buffer.cast::<u8>(), want) };
-    match unsafe { shared::<R>(fs) }.tree().read(&node.path, offset, buf) {
+    match unsafe { shared::<R>(fs) }.tree().read(&node.path, node.meta.version, offset, buf) {
         Ok(n) if n == want => {
             unsafe { *transferred = n as u32 };
             STATUS_SUCCESS
