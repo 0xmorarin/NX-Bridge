@@ -12,6 +12,8 @@
 // The only program that is meant to connect.
 #define CLIENT_PROGRAM 0x42004E5842524700
 #define MODULE 380
+// How long the other side may take to say who it is.
+#define GREETING_NS 1000000000ULL
 #define RESULT_REFUSED MAKERESULT(MODULE, 1)
 
 u32 __nx_applet_type = AppletType_None;
@@ -21,6 +23,7 @@ static bool g_ready;
 static Handle g_port;
 static Handle g_session;
 static bool g_greeted;
+static u64 g_accepted;
 static NxbSaveReader g_reader;
 
 void __libnx_initheap(void)
@@ -48,12 +51,17 @@ void __appInit(void)
     if (spl_ready)
         splExit();
     g_ready = hosversionGet() != 0 && R_SUCCEEDED(pminfoInitialize()) && R_SUCCEEDED(fsInitialize()) &&
-              R_SUCCEEDED(smRegisterService(&g_port, smEncodeName(NXB_SAVES_SERVICE), false, 1));
-    smExit();
+              R_SUCCEEDED(smRegisterService(&g_port, smEncodeName(NXB_SAVES_SERVICE), false, 2));
+    // The connection to sm stays, as closing it would remove the service.
 }
 
 void __appExit(void)
 {
+}
+
+static bool is_silent(void)
+{
+    return g_session != INVALID_HANDLE && !g_greeted;
 }
 
 static void end_session(void)
@@ -136,7 +144,7 @@ int main(int argc, char *argv[])
     for (;;) {
         Handle handles[2] = {g_port, g_session};
         s32 index = -1;
-        u64 timeout = g_reader.is_open ? NXB_READER_LOOK_MS * 1000000ULL : UINT64_MAX;
+        u64 timeout = g_reader.is_open ? NXB_READER_LOOK_MS * 1000000ULL : is_silent() ? GREETING_NS : UINT64_MAX;
         // An empty message, as the thread's buffer may hold the last answer.
         if (reply_to == INVALID_HANDLE)
             hipcMakeRequestInline(armGetTls(), .type = 0);
@@ -151,6 +159,12 @@ int main(int argc, char *argv[])
             continue;
         }
         nxb_reader_look(&g_reader);
+        if (is_silent() && armTicksToNs(armGetSystemTick() - g_accepted) >= GREETING_NS) {
+            // It must not keep others away.
+            end_session();
+            if (rc != 0)
+                continue;
+        }
         if (R_SUCCEEDED(rc)) {
             Handle session;
             if (R_FAILED(svcAcceptSession(&session, g_port)))
@@ -158,8 +172,10 @@ int main(int argc, char *argv[])
             // One at a time.
             if (g_session != INVALID_HANDLE)
                 svcCloseHandle(session);
-            else
+            else {
                 g_session = session;
+                g_accepted = armGetSystemTick();
+            }
         } else if (rc != KERNELRESULT(TimedOut) && g_session != INVALID_HANDLE) {
             // The other side is gone, or did not take the answer.
             end_session();
