@@ -44,12 +44,24 @@ static bool parse_hex(Text t, uint32_t *out)
     return true;
 }
 
-bool nxb_emummc_id(const char *text, size_t len, uint32_t *id)
+static uint64_t add_to_id(uint64_t id, uint8_t byte)
+{
+    return (id ^ byte) * 0x100000001B3; // FNV-1a
+}
+
+static char to_lower(char c)
+{
+    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+}
+
+bool nxb_emummc_id(const char *text, size_t len, uint64_t *id)
 {
     const char *end = text + len;
     bool in_section = false, enabled = false, valid = true;
+    uint32_t sector = 0;
+    Text path = {text, 0};
 
-    *id = 0; // What a missing id means.
+    *id = 0;
     while (text < end) {
         const char *stop = memchr(text, '\n', (size_t)(end - text));
         if (stop == NULL)
@@ -67,8 +79,25 @@ bool nxb_emummc_id(const char *text, size_t len, uint32_t *id)
         Text value = trim((Text){equals + 1, line.n - (size_t)(equals - line.p) - 1});
         if (is(key, "enabled"))
             enabled = value.n > 0 && value.p[0] != '0';
-        else if (is(key, "id"))
-            valid = parse_hex(value, id);
+        else if (is(key, "sector"))
+            valid = parse_hex(value, &sector);
+        else if (is(key, "path"))
+            path = value;
     }
-    return enabled && valid;
+    while (path.n > 0 && path.p[0] == '/')
+        path.p++, path.n--;
+    while (path.n > 0 && path.p[path.n - 1] == '/')
+        path.n--;
+    if (!enabled || !valid || (sector == 0 && path.n == 0))
+        return false;
+    // As when starting it, a partition takes precedence over a folder.
+    uint64_t sum = add_to_id(0xCBF29CE484222325, sector != 0);
+    if (sector != 0)
+        for (unsigned i = 0; i < 4; i++)
+            sum = add_to_id(sum, (uint8_t)(sector >> (8 * i)));
+    else
+        for (size_t i = 0; i < path.n; i++)
+            sum = add_to_id(sum, (uint8_t)to_lower(path.p[i]));
+    *id = sum;
+    return true;
 }

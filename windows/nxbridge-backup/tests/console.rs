@@ -11,7 +11,7 @@ use std::time::Duration;
 use console_sim::{Console, SimSave, SimSaves};
 use nxbridge_backup::{BackupError, ConsoleSave, Environment, Folders, Kind, Manifest, Options, Save, check};
 use nxbridge_core::tls::Fingerprint;
-use nxbridge_core::{Client, Connect, Remote, RemoteError, SaveId, Saves};
+use nxbridge_core::{Client, Connect, Remote, RemoteError, SaveId, Saves, System};
 use tempfile::TempDir;
 
 const GAME: u64 = 0x0100_0000_0001_0000;
@@ -87,10 +87,11 @@ impl Setup {
 
     fn back_up(&mut self, id: SaveId) -> Result<Manifest, BackupError> {
         let folders = self.folders();
-        let environment = self.client.environment()?;
+        let system = self.client.system()?;
+        let environment = system.environment;
         let SaveId { title, user, kind, index } = id;
         let save = Save { console: Fingerprint([7; 32]), environment, title, kind, user, index };
-        let mut source = ConsoleSave::new(&mut self.client, id);
+        let mut source = ConsoleSave::new(&mut self.client, id, system);
         let (folder, manifest) = folders.create(save, &mut source, Options::default(), |_, _| true)?;
         drop(source);
         assert_eq!(check(&folder).unwrap(), manifest);
@@ -127,9 +128,50 @@ fn a_save_is_backed_up_completely() {
     let folder = setup.folders().list().unwrap()[0].folder.clone();
     assert_eq!(fs::read(folder.join("files").join(&main.stored)).unwrap(), big());
 
-    setup.saves.lock().unwrap().is_emummc = true;
-    assert_eq!(setup.back_up(SAVE).unwrap().save.environment, Environment::EmuMmc(Some(0x5afe)));
-    setup.assert_backups(2);
+    // Each system has backups of its own, also if it is not known which it is.
+    for (count, id) in [(2, Some(0x5afe)), (3, Some(u64::MAX)), (4, None), (5, None)] {
+        let mut saves = setup.saves.lock().unwrap();
+        (saves.is_emummc, saves.emummc_id) = (true, id);
+        drop(saves);
+        assert_eq!(setup.back_up(SAVE).unwrap().save.environment, Environment::EmuMmc(id));
+        setup.assert_backups(count);
+    }
+}
+
+/// Another system can have the same save with the same number of changes, if one
+/// is a copy of the other.
+#[test]
+fn a_restarted_console_ends_the_backup_at_any_point() {
+    for id in [None, Some(7)] {
+        for at in 1.. {
+            let mut setup = Setup::new();
+            let mut saves = setup.saves.lock().unwrap();
+            (saves.is_emummc, saves.emummc_id) = (true, id);
+            saves.on_call = Some(Box::new(move |n, saves| {
+                if n == at {
+                    saves.run += 1;
+                    saves.slept += 60_000;
+                }
+            }));
+            drop(saves);
+            let result = setup.back_up(SAVE);
+            if setup.saves.lock().unwrap().run == 0 {
+                assert!(result.is_ok() && at > 10);
+                break;
+            }
+            assert!(matches!(result, Err(BackupError::Remote(RemoteError::Failed(_)))), "call {at}");
+            setup.assert_backups(0);
+        }
+    }
+}
+
+#[test]
+fn unknown_systems_are_never_the_same() {
+    let (one, other) = (Environment::EmuMmc(Some(1)), Environment::EmuMmc(Some(2)));
+    let unknown = Environment::EmuMmc(None);
+    assert!(one.is_same(one) && Environment::SysMmc.is_same(Environment::SysMmc));
+    assert!(!one.is_same(other) && !one.is_same(Environment::SysMmc));
+    assert!(!unknown.is_same(unknown) && !unknown.is_same(one));
 }
 
 #[test]
@@ -264,7 +306,8 @@ fn a_new_connection_goes_on_with_the_save() {
     let mut buf = [0; 100];
     assert_eq!(setup.client.read_save("/main.dat", revision, 0, &mut buf), Ok(100));
     setup.client.reconnect().unwrap();
-    let mut source = ConsoleSave::new(&mut setup.client, SAVE);
+    let system: System = setup.client.system().unwrap();
+    let mut source = ConsoleSave::new(&mut setup.client, SAVE, system);
     // The save is closed with the connection it was opened on.
     assert_eq!(source.read_at("/main.dat", revision, 0, &mut buf), Err(RemoteError::Changed));
     source.reconnect().unwrap();
@@ -277,7 +320,7 @@ fn consoles_without_the_module_say_so() {
     let console = Console::start_read_only(dir.path()).unwrap();
     let mut client = Client::new(Connector(console.addr));
     client.reconnect().unwrap();
-    assert_eq!(client.environment(), Err(RemoteError::NoSaves));
+    assert_eq!(client.system(), Err(RemoteError::NoSaves));
     assert_eq!(client.saves(), Err(RemoteError::NoSaves));
     assert_eq!(client.open_save(&SAVE), Err(RemoteError::NoSaves));
     // The rest is not affected.

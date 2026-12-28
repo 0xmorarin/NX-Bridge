@@ -6,7 +6,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     Digest, Entry, Environment, MAX_SAVES, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, SaveKind,
-    Saves, Store, TrashItem, TrashPage, Volume,
+    Saves, Store, System, TrashItem, TrashPage, Volume,
 };
 
 const STATUS_OK: u16 = 0;
@@ -491,15 +491,16 @@ impl<C: Connect> Client<C> {
 }
 
 impl<C: Connect> Saves for Client<C> {
-    fn environment(&mut self) -> Result<Environment, RemoteError> {
-        let body = self.request(Kind::SaveInfo, Vec::new(), 6..=6)?;
-        let id = u32::from_le_bytes(body[2..].try_into().unwrap());
-        match (body[0], body[1]) {
-            (1, 0) => Ok(Environment::SysMmc),
-            (2, 0) => Ok(Environment::EmuMmc(None)),
-            (2, 1) => Ok(Environment::EmuMmc(Some(id))),
-            _ => Err(RemoteError::Failed("the console does not know which system it runs".into())),
-        }
+    fn system(&mut self) -> Result<System, RemoteError> {
+        let body = self.request(Kind::SaveInfo, Vec::new(), 18..=18)?;
+        let number = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
+        let environment = match (body[0], body[1]) {
+            (1, 0) => Environment::SysMmc,
+            (2, 0) => Environment::EmuMmc(None),
+            (2, 1) => Environment::EmuMmc(Some(number(2))),
+            _ => return Err(RemoteError::Failed("the console does not know which system it runs".into())),
+        };
+        Ok(System { environment, run: number(10) })
     }
 
     fn saves(&mut self) -> Result<Vec<SaveInfo>, RemoteError> {

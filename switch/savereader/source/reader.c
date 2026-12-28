@@ -2,8 +2,6 @@
 
 #include <string.h>
 
-// Without requests for this long, the save is closed.
-#define IDLE_MS 10000
 // So much time without a look means that the console slept.
 #define GAP_MS 3000
 #define ITEM_LEN 35
@@ -67,6 +65,11 @@ static bool is_path(const char *path)
         path = name + n;
     }
     return true;
+}
+
+static bool is_overdue(const NxbSaveReader *r)
+{
+    return r->is_open && r->backend->now_ms(r->backend->ctx) - r->last_look >= NXB_READER_LOOK_MS;
 }
 
 // Closes the save and tells why, unless its title is certainly not running.
@@ -221,12 +224,6 @@ static NxbSavesResult answer(NxbSaveReader *r, uint8_t *data, size_t size, NxbSa
     default:
         return NxbSaves_Refused;
     }
-    // The title may have been started meanwhile. Then nothing is given away.
-    if (r->is_open) {
-        NxbSavesResult still = check_title(r, r->save.title);
-        if (still != NxbSaves_Ok)
-            return still;
-    }
     return result;
 }
 
@@ -240,14 +237,22 @@ void nxb_reader_call(NxbSaveReader *r, const void *request, size_t request_len, 
                      NxbSavesReply *reply)
 {
     memset(reply, 0, sizeof(*reply));
-    nxb_reader_look(r);
-    if (request == NULL || request_len != sizeof(r->request) || (data == NULL && data_len != 0)) {
-        reply->result = NxbSaves_Refused;
-        return;
+    // Requests can follow each other so closely that there is no other time.
+    if (is_overdue(r))
+        nxb_reader_look(r);
+    NxbSavesResult result = NxbSaves_Refused;
+    if (request != NULL && request_len == sizeof(r->request) && (data != NULL || data_len == 0)) {
+        // Checked and used from here, where the sender cannot change it any more.
+        memcpy(&r->request, request, sizeof(r->request));
+        result = answer(r, data, data_len, reply);
     }
-    // Checked and used from here, where the sender cannot change it any more.
-    memcpy(&r->request, request, sizeof(r->request));
-    NxbSavesResult result = answer(r, data, data_len, reply);
+    // The title may have been started meanwhile. Then nothing of the save is given
+    // away. What is listed is not read from any save.
+    if (r->is_open) {
+        NxbSavesResult still = check_title(r, r->save.title);
+        if (still != NxbSaves_Ok && r->request.op != NxbSavesOp_Info && r->request.op != NxbSavesOp_List)
+            result = still;
+    }
     if (result != NxbSaves_Ok) {
         NxbSavesReply empty = {.result = result, .environment = reply->environment};
         *reply = empty;
@@ -262,7 +267,7 @@ void nxb_reader_look(NxbSaveReader *r)
     if (!r->is_open)
         return;
     uint64_t now = b->now_ms(b->ctx);
-    if (now - r->last_look > GAP_MS || now - r->last_use > IDLE_MS)
+    if (now - r->last_look > GAP_MS || now - r->last_use > NXB_READER_IDLE_MS)
         close_save(r);
     else
         check_title(r, r->save.title);

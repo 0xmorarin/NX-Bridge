@@ -1,7 +1,10 @@
 CC ?= cc
 CFLAGS := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I../common/include
 
-.PHONY: test clean
+# The folder of libnx's headers, for test_ipc.
+LIBNX ?= /opt/devkitpro/libnx/include
+
+.PHONY: test test_ipc clean
 test: build/test_path build/test_server build/test_reader build/test_net
 	./build/test_path
 	./build/test_server
@@ -26,6 +29,18 @@ build/test_net: test_net.c $(wildcard fake/*.h ../sysmodule/source/net.*) ../com
 	mkdir -p build
 	$(CC) $(CFLAGS) -U_FORTIFY_SOURCE -D_GNU_SOURCE -Ifake -I../sysmodule/source test_net.c ../sysmodule/source/net.c ../common/source/nxb_gate.c -lpthread \
 		-Wl,--wrap=accept,--wrap=poll,--wrap=send,--wrap=setsockopt -o $@
+
+# Both modules with the real headers of libnx, which build and read the messages.
+test_ipc: build/test_ipc
+	./build/test_ipc
+
+# libnx reads the process id where the console allows it.
+IPC_FLAGS := $(CFLAGS) -std=gnu11 -fno-sanitize=alignment -D_GNU_SOURCE -Ifake/ipc -isystem $(LIBNX) -I../savereader/source -I../sysmodule/source
+build/test_ipc: test_ipc.c $(wildcard fake/ipc/*.h ../savereader/source/* ../sysmodule/source/saves.*) ../common/source/nxb_emummc.c $(wildcard ../common/include/*.h)
+	mkdir -p build
+	$(CC) $(IPC_FLAGS) -Dmain=reader_main -c ../savereader/source/main.c -o build/reader_main.o
+	$(CC) $(IPC_FLAGS) test_ipc.c build/reader_main.o ../savereader/source/reader.c ../savereader/source/system.c \
+		../sysmodule/source/saves.c ../common/source/nxb_emummc.c -lpthread -o $@
 
 clean:
 	rm -rf build

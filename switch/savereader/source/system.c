@@ -5,8 +5,9 @@
 // Atmosphere's own items.
 #define CONFIG_EMUMMC_TYPE 65007
 #define PM_GET_PROCESS_ID 65000
-// A title can consist of several programs, with ids that follow each other.
-#define MAX_PROGRAMS 16
+// A title can consist of several programs, whose ids are that of the title plus
+// the number of the program. The system has 8 bits for it.
+#define MAX_PROGRAMS 256
 
 static NxbEnvironment g_environment;
 
@@ -66,7 +67,7 @@ static NxbRunning system_running(void *ctx, uint64_t title)
 {
     (void)ctx;
     for (unsigned i = 0; i < MAX_PROGRAMS; i++) {
-        u64 program = title + i, pid;
+        u64 program = (title & ~(u64)(MAX_PROGRAMS - 1)) + i, pid;
         Result rc = serviceDispatchInOut(pminfoGetServiceSession(), PM_GET_PROCESS_ID, program, pid);
         if (R_SUCCEEDED(rc))
             return NxbRunning_Yes;

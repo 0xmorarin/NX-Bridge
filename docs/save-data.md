@@ -9,12 +9,15 @@
 NX Bridge copies the save data of games to a folder on your computer: that of users and of the console, data a game received (BCAT), and caches. It never offers save data of the system.
 
 - **The game must not be running.** That includes games that are suspended while you are in the HOME menu. If NX Bridge cannot tell whether the game is running, it does not touch its save data.
+- Save data is listed whether or not its game is running. Listing shows which save data exists and does not open it.
 - Other games do not matter. You can play one game while the save data of another is backed up.
-- If you start the game during its backup, the backup ends and nothing incomplete is kept. Back it up again after you have closed the game.
+- If you start the game during its backup, the backup ends and nothing incomplete is kept. Back it up again after you have closed the game. NX Bridge notices the start within a moment, not before it.
 - NX Bridge never closes a game.
 - Backups cannot be restored with NX Bridge yet.
 
 sysMMC and emuMMC have separate save data. NX Bridge shows the save data of the one that is running, and notes in each backup where it came from.
+
+To tell several emuMMCs apart, NX Bridge uses the place that is set in `emuMMC/emummc.ini`. It cannot notice if your boot loader starts another one than this file says, or if you use a copy of the SD card. If the file does not tell, the backup is marked as `emuMMC (?)`.
 
 ## How it is separated
 
@@ -29,6 +32,8 @@ The right to read all save data is, on this system, also the right to change it.
 The second module contains no functions for writing save data, and accepts only requests for listing and reading.
 
 **This limits the damage of ordinary mistakes. It is not a guarantee against attackers.** A program that has taken over the first module, or any other program with enough rights on the console, may be able to pretend to be someone else. A program that can write to the SD card can replace any module on it.
+
+If the second module stops working, the SD card stays available. NX Bridge then waits at most a few seconds for an answer about save data.
 
 ## Turning it off
 
@@ -45,12 +50,15 @@ The second module is a folder of its own on the SD card, `atmosphere/contents/42
 NX Bridgeは、ゲームのセーブデータをPCのフォルダーへコピーします。対象は、ユーザーのセーブデータ、本体のセーブデータ、ゲームが受信したデータ（BCAT）、キャッシュです。システムのセーブデータは扱いません。
 
 - **対象のゲームが起動していないことが条件です。** HOMEメニューに戻って中断しているゲームも対象外です。起動しているかどうかを確認できない場合も、セーブデータには触れません。
+- セーブデータの一覧は、ゲームが起動していても表示されます。一覧は、どのセーブデータがあるかを示すだけで、中身は開きません。
 - ほかのゲームは起動していてもかまいません。あるゲームを遊びながら、別のゲームのセーブデータをバックアップできます。
-- バックアップ中に対象のゲームを起動すると、バックアップは中止され、途中のデータは残りません。ゲームを終了してから、もう一度行ってください。
+- バックアップ中に対象のゲームを起動すると、バックアップは中止され、途中のデータは残りません。ゲームを終了してから、もう一度行ってください。NX Bridgeがゲームの起動に気付くのは、起動の直後です。起動の前に知ることはできません。
 - NX Bridgeがゲームを終了させることはありません。
 - NX Bridgeでの復元には、まだ対応していません。
 
 sysMMCとemuMMCのセーブデータは別のものです。NX Bridgeは起動しているほうのセーブデータを表示し、どちらのものかをバックアップに記録します。
+
+複数のemuMMCは、`emuMMC/emummc.ini` に設定された保存場所で見分けます。ブートローダーがこのファイルと違うemuMMCを起動した場合や、SDカードの複製を使った場合は区別できません。ファイルから分からないときは、バックアップに `emuMMC (?)` と表示します。
 
 ## 分離のしくみ
 
@@ -65,6 +73,8 @@ sysMMCとemuMMCのセーブデータは別のものです。NX Bridgeは起動�
 2つ目のモジュールには、セーブデータへ書き込む関数が含まれておらず、一覧と読み取りの要求だけを受け付けます。
 
 **これは通常の不具合による被害を抑えるためのもので、攻撃に対する保証ではありません。** 1つ目のモジュールを乗っ取ったプログラムや、本体で十分な権限を持つほかのプログラムは、別のプログラムになりすませる可能性があります。SDカードに書き込めるプログラムは、カード上のどのモジュールも差し替えられます。
+
+2つ目のモジュールが動かなくなっても、SDカードは引き続き使えます。その場合、NX Bridgeがセーブデータについての応答を待つのは、長くても数秒です。
 
 ## 無効にする方法
 

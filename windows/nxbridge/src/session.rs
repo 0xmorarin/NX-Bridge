@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use nxbridge_core::tls::{Fingerprint, Identity, TlsConnector};
 use nxbridge_core::{
-    Client, Connect, Entry, Environment, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, Saves, Volume,
+    Client, Connect, Entry, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, Saves, System, Volume,
 };
 use nxbridge_drive::{Drive, MountError, MountOptions};
 
@@ -143,8 +143,8 @@ impl<C: Connect> Remote for Shared<C> {
 }
 
 impl<C: Connect> Saves for Shared<C> {
-    fn environment(&mut self) -> Result<Environment, RemoteError> {
-        self.lock().environment()
+    fn system(&mut self) -> Result<System, RemoteError> {
+        self.lock().system()
     }
 
     fn saves(&mut self) -> Result<Vec<SaveInfo>, RemoteError> {

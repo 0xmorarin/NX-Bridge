@@ -9,8 +9,30 @@ pub const MAX_SAVES: usize = 65_536;
 pub enum Environment {
     /// The one in the console's own memory.
     SysMmc,
-    /// One on the SD card, with the id it has there if that is known.
-    EmuMmc(Option<u32>),
+    /// One on the SD card. The id is derived from where the console's settings say
+    /// that it is stored, or `None` if they do not tell.
+    ///
+    /// A boot loader can start another one than the settings say, and copies of an
+    /// SD card have the same id. So this is good enough to name a backup, but not
+    /// to decide where one may be written to.
+    EmuMmc(Option<u64>),
+}
+
+impl Environment {
+    /// Whether both are the same system as far as the console can tell. Two
+    /// unknown ones never are.
+    pub fn is_same(self, other: Self) -> bool {
+        self == other && self != Self::EmuMmc(None)
+    }
+}
+
+/// The system that a console runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct System {
+    pub environment: Environment,
+    /// Different after each start of the console. While it stays, it is certainly
+    /// the same system, also if that is unknown.
+    pub run: u64,
 }
 
 /// Kinds of saves that can be read. There are none for those of the system.
@@ -56,7 +78,7 @@ pub struct SaveInfo {
 /// after a while without requests, after sleep, and with the connection. Then
 /// reading fails with [`RemoteError::Changed`], and it has to be opened again.
 pub trait Saves: Remote {
-    fn environment(&mut self) -> Result<Environment, RemoteError>;
+    fn system(&mut self) -> Result<System, RemoteError>;
     fn saves(&mut self) -> Result<Vec<SaveInfo>, RemoteError>;
     /// Opens a save and returns the number of its last change. Fails with
     /// [`RemoteError::Busy`] while its title is running or suspended. Other

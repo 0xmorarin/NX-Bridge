@@ -11,7 +11,7 @@
 #define NXB_SAVES_SERVICE "nxb:save"
 #define NXB_SAVES_VERSION 1
 // Most data in one answer, and enough room for any of them.
-#define NXB_SAVES_MAX_DATA (64 * 1024)
+#define NXB_SAVES_MAX_DATA (32 * 1024)
 
 typedef enum {
     NxbSaveKind_Account = 1,
@@ -88,15 +88,23 @@ typedef struct {
 // How the protocol reaches the saves.
 typedef struct {
     void *ctx;
-    // Returns false if there is no answer. data must have NXB_SAVES_MAX_DATA bytes.
+    // Returns false if this console does not offer saves. Must not take long, as
+    // everything else waits for it: without an answer in time, the result is
+    // NxbSaves_Failed. data must have NXB_SAVES_MAX_DATA bytes.
     bool (*call)(void *ctx, const NxbSavesRequest *request, void *data, NxbSavesReply *reply);
     // Ends the use, which closes the open save.
     void (*close)(void *ctx);
-    // The id of the emulated system, if this console uses one and it is known.
+    // Random, and different after each start of the console. Only until then is
+    // it certain that the running system is the same.
+    uint64_t run_id;
+    // Tells emulated systems apart, if this console uses one and it is known.
     bool emummc_id_known;
-    uint32_t emummc_id;
+    uint64_t emummc_id;
 } NxbSavesPort;
 
-// Finds the id in the content of emummc.ini. Returns false if the file does not
-// describe an enabled emulated system.
-bool nxb_emummc_id(const char *text, size_t len, uint32_t *id);
+// Derives an id from where the emulated system is stored, according to the content
+// of emummc.ini. The file's own id does not tell systems apart, as all of them can
+// have the same. Returns false if the file does not describe an enabled one.
+//
+// It is only what the file says. A boot loader can start another one.
+bool nxb_emummc_id(const char *text, size_t len, uint64_t *id);

@@ -2,8 +2,7 @@
 //
 // It is apart from the one with the network connection, as the right to read
 // saves is also the right to change them. This one has no network, and neither
-// writes nor deletes anything. It must never end or crash, as the system would
-// then show an error and end the running game.
+// writes nor deletes anything.
 #include <string.h>
 #include <switch.h>
 
@@ -12,8 +11,11 @@
 // The only program that is meant to connect.
 #define CLIENT_PROGRAM 0x42004E5842524700
 #define MODULE 380
-// How long the other side may take to say who it is.
+// How long a session may be without a request, before and after the other side has
+// said who it is. Nobody else can connect meanwhile. The other side comes back when
+// it needs something.
 #define GREETING_NS 1000000000ULL
+#define IDLE_NS (NXB_READER_IDLE_MS * 1000000ULL)
 #define RESULT_REFUSED MAKERESULT(MODULE, 1)
 
 u32 __nx_applet_type = AppletType_None;
@@ -23,7 +25,8 @@ static bool g_ready;
 static Handle g_port;
 static Handle g_session;
 static bool g_greeted;
-static u64 g_accepted;
+// When the session was accepted, or had its last request.
+static u64 g_last_use;
 static NxbSaveReader g_reader;
 
 void __libnx_initheap(void)
@@ -59,9 +62,20 @@ void __appExit(void)
 {
 }
 
-static bool is_silent(void)
+// Otherwise the system would show an error and stop everything. Without this
+// module, only the saves are missing.
+void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
-    return g_session != INVALID_HANDLE && !g_greeted;
+    (void)ctx;
+    svcExitProcess();
+}
+
+// How much longer the session may stay without a request.
+static u64 session_time_left(void)
+{
+    u64 limit = g_greeted ? IDLE_NS : GREETING_NS;
+    u64 since = armTicksToNs(armGetSystemTick() - g_last_use);
+    return since < limit ? limit - since : 0;
 }
 
 static void end_session(void)
@@ -144,7 +158,9 @@ int main(int argc, char *argv[])
     for (;;) {
         Handle handles[2] = {g_port, g_session};
         s32 index = -1;
-        u64 timeout = g_reader.is_open ? NXB_READER_LOOK_MS * 1000000ULL : is_silent() ? GREETING_NS : UINT64_MAX;
+        u64 timeout = g_session != INVALID_HANDLE ? session_time_left() : UINT64_MAX;
+        if (g_reader.is_open && timeout > NXB_READER_LOOK_MS * 1000000ULL)
+            timeout = NXB_READER_LOOK_MS * 1000000ULL;
         // An empty message, as the thread's buffer may hold the last answer.
         if (reply_to == INVALID_HANDLE)
             hipcMakeRequestInline(armGetTls(), .type = 0);
@@ -156,30 +172,28 @@ int main(int argc, char *argv[])
                 reply_to = g_session;
             else
                 end_session();
+            g_last_use = armGetSystemTick();
             continue;
         }
         nxb_reader_look(&g_reader);
-        if (is_silent() && armTicksToNs(armGetSystemTick() - g_accepted) >= GREETING_NS) {
-            // It must not keep others away.
+        bool is_expired = g_session != INVALID_HANDLE && session_time_left() == 0;
+        if (is_expired)
             end_session();
-            if (rc != 0)
-                continue;
-        }
         if (R_SUCCEEDED(rc)) {
             Handle session;
             if (R_FAILED(svcAcceptSession(&session, g_port)))
                 continue;
             // One at a time.
-            if (g_session != INVALID_HANDLE)
+            if (g_session != INVALID_HANDLE) {
                 svcCloseHandle(session);
-            else {
+            } else {
                 g_session = session;
-                g_accepted = armGetSystemTick();
+                g_last_use = armGetSystemTick();
             }
         } else if (rc != KERNELRESULT(TimedOut) && g_session != INVALID_HANDLE) {
             // The other side is gone, or did not take the answer.
             end_session();
-        } else if (rc != KERNELRESULT(TimedOut)) {
+        } else if (rc != KERNELRESULT(TimedOut) && !is_expired) {
             svcSleepThread(100000000);
         }
     }

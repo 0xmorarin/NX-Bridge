@@ -267,7 +267,7 @@ impl BackupService {
         let _turn = lock(&turn);
         match request {
             Some("saves") => {
-                writeln!(out, "{}", environment_words(ask(&mut client, Shared::environment)?))?;
+                writeln!(out, "{}", environment_words(ask(&mut client, Shared::system)?.environment))?;
                 for SaveInfo { id, size } in ask(&mut client, Shared::saves)? {
                     writeln!(out, "{} {size}", Words(&id))?;
                 }
@@ -291,8 +291,8 @@ impl BackupService {
         out: &mut impl Write,
     ) -> Result<PathBuf, SaveProblem> {
         let SaveId { title, user, kind, index } = id;
-        let environment = ask(client, Shared::environment)?;
-        let save = Save { console, environment, title, kind, user, index };
+        let system = ask(client, Shared::system)?;
+        let save = Save { console, environment: system.environment, title, kind, user, index };
         let (root, _) = self.settings.backup_folder()?;
         let mut told: Option<Instant> = None;
         let progress = |done, total| {
@@ -303,7 +303,7 @@ impl BackupService {
             // Fails if the other program is gone.
             writeln!(out, "progress {done} {total}").and_then(|()| out.flush()).is_ok()
         };
-        let mut source = ConsoleSave::new(client, id);
+        let mut source = ConsoleSave::new(client, id, system);
         let (folder, _) = Folders::new(root).create(save, &mut source, Options::default(), progress)?;
         Ok(folder)
     }

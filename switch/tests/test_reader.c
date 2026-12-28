@@ -257,7 +257,7 @@ static void test_reading(void)
         q.first = g_reply.next;
         pages++;
     } while (q.first != 0);
-    assert(count == 200 && pages == 2);
+    assert(count == 200 && pages > 2);
     assert(ask_for(NxbSavesOp_Dir, "/empty") == NxbSaves_Ok && g_reply.len == 0);
     assert(ask_for(NxbSavesOp_Dir, "/missing") == NxbSaves_NotFound);
 
@@ -367,6 +367,24 @@ static void test_refusals(void)
 
 static void test_running(void)
 {
+    // Listing reads no save, so it is possible whatever runs, and if a game starts
+    // during it.
+    static const NxbRunning STATES[] = {NxbRunning_No, NxbRunning_Yes, NxbRunning_Unknown};
+    uint32_t len = 0;
+    for (int i = 0; i < 3; i++) {
+        reset();
+        g_game = g_other = STATES[i];
+        g_start_at = i == 0 ? 3 : 0;
+        assert(ask_for(NxbSavesOp_List, "") == NxbSaves_Ok && !g_open);
+        assert(g_reply.len != 0 && (i == 0 || g_reply.len == len));
+        len = g_reply.len;
+    }
+    // It does not keep an open save from being closed.
+    reset();
+    assert(ask_for(NxbSavesOp_Open, "") == NxbSaves_Ok);
+    g_game = NxbRunning_Yes;
+    g_now += NXB_READER_LOOK_MS;
+    assert(ask_for(NxbSavesOp_List, "") == NxbSaves_Ok && !g_open);
     // Only the title of the save counts.
     reset();
     g_other = NxbRunning_Yes;
@@ -471,32 +489,52 @@ static void test_random(void)
     assert(answers > 20000);
 }
 
+static uint64_t emummc_id(const char *text)
+{
+    uint64_t id = 99;
+    return nxb_emummc_id(text, strlen(text), &id) ? id : 0;
+}
+
 static void test_emummc_id(void)
 {
-    static const struct {
-        const char *text;
-        bool ok;
-        uint32_t id;
-    } CASES[] = {
-        {"[emummc]\nenabled=1\nsector=0x2\nid=0x0000\n", true, 0},
-        {"[emummc]\r\nenabled = 1\r\nid = 0x5AfE\r\n", true, 0x5AFE},
-        {"[emummc]\nenabled=1\nid=12", true, 0x12},
-        {"[emummc]\nenabled=1\n", true, 0},
-        {"[emummc]\nenabled=0\nid=0x1\n", false, 0},
-        {"[other]\nenabled=1\nid=0x1\n", false, 0},
-        {"[other]\nid=7\n[emummc]\nenabled=1\nid=8\n[third]\nid=9\nenabled=0", true, 8},
-        {"[emummc]\nenabled=1\nid=0x\n", false, 0},
-        {"[emummc]\nenabled=1\nid=\n", false, 0},
-        {"[emummc]\nenabled=1\nid=0x123456789\n", false, 0},
-        {"[emummc]\nenabled=1\nid=xyz\n", false, 0},
-        {"", false, 0},
-        {"=\n[\n]\n\n", false, 0},
+    // Systems in different places are different ones, even with the same id.
+    static const char *const DIFFERENT[] = {
+        "[emummc]\nenabled=1\nsector=0x2\nid=0x0000\n",
+        "[emummc]\nenabled=1\nsector=0x8000\nid=0x0000\n",
+        "[emummc]\nenabled=1\npath=emuMMC/SD00\nid=0x0000\n",
+        "[emummc]\nenabled=1\npath=emuMMC/SD01\nid=0x0000\n",
+        "[emummc]\nenabled=1\npath=2\n",
     };
-    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
-        uint32_t id = 99;
-        assert(nxb_emummc_id(CASES[i].text, strlen(CASES[i].text), &id) == CASES[i].ok);
-        assert(!CASES[i].ok || id == CASES[i].id);
+    // The same system written in several ways.
+    static const char *const SAME[][2] = {
+        {"[emummc]\nenabled=1\nsector=0x8000\nid=0x0000\n", "[emummc]\r\n id = 0x5AfE\r\nsector = 8000\r\nenabled = 1"},
+        {"[emummc]\nenabled=1\npath=emuMMC/SD00\n", "[emummc]\nnintendo_path=x\npath=/emummc/sd00/\nenabled=1\n"},
+        {"[emummc]\nenabled=1\nsector=0x8000\n", "[emummc]\nenabled=1\nsector=0x8000\npath=emuMMC/SD00\n"},
+        {"[emummc]\nenabled=1\npath=a\n", "[emummc]\nenabled=1\nsector=0x0\npath=a\n"},
+        {"[emummc]\nenabled=1\npath=a\n", "[other]\npath=b\n[emummc]\nenabled=1\npath=a\n[third]\npath=c\nenabled=0"},
+    };
+    static const char *const UNKNOWN[] = {
+        "[emummc]\nenabled=0\nsector=0x2\n",
+        "[emummc]\nsector=0x2\n",
+        "[other]\nenabled=1\nsector=0x2\n",
+        "[emummc]\nenabled=1\nid=0x1\n",
+        "[emummc]\nenabled=1\nsector=\npath=a\n",
+        "[emummc]\nenabled=1\nsector=0x123456789\n",
+        "[emummc]\nenabled=1\nsector=xyz\n",
+        "[emummc]\nenabled=1\npath=/\n",
+        "",
+        "=\n[\n]\n\n",
+    };
+    size_t count = sizeof(DIFFERENT) / sizeof(DIFFERENT[0]);
+    for (size_t i = 0; i < count; i++) {
+        assert(emummc_id(DIFFERENT[i]) != 0);
+        for (size_t j = 0; j < i; j++)
+            assert(emummc_id(DIFFERENT[i]) != emummc_id(DIFFERENT[j]));
     }
+    for (size_t i = 0; i < sizeof(SAME) / sizeof(SAME[0]); i++)
+        assert(emummc_id(SAME[i][0]) != 0 && emummc_id(SAME[i][0]) == emummc_id(SAME[i][1]));
+    for (size_t i = 0; i < sizeof(UNKNOWN) / sizeof(UNKNOWN[0]); i++)
+        assert(emummc_id(UNKNOWN[i]) == 0);
 }
 
 int main(void)

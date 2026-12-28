@@ -931,7 +931,7 @@ static bool handle_abort(NxbServer *s)
 // The saves are apart from the SD card: other requests, other functions, and
 // none that changes anything.
 
-_Static_assert(NXB_SAVES_MAX_DATA >= NXB_MAX_DATA, "room for all that is asked for");
+_Static_assert(NXB_SAVES_MAX_DATA + NXB_DIGEST_LEN <= MAX_BODY, "room for all that is answered");
 
 // Sends s->saves_request, whose data goes to data. Sets the reply and returns
 // false if it fails.
@@ -986,8 +986,9 @@ static bool handle_save_info(NxbServer *s)
     bool known = r.environment == NxbEnvironment_EmuMmc && s->saves->emummc_id_known;
     body(s)[0] = (uint8_t)r.environment;
     body(s)[1] = known;
-    put_le(body(s) + 2, known ? s->saves->emummc_id : 0, 4);
-    return ok(s, 6);
+    put_le(body(s) + 2, known ? s->saves->emummc_id : 0, 8);
+    put_le(body(s) + 10, s->saves->run_id, 8);
+    return ok(s, 18);
 }
 
 static bool handle_save_list(NxbServer *s)
@@ -1034,22 +1035,35 @@ static bool handle_save_dir(NxbServer *s)
 static bool handle_save_read(NxbServer *s)
 {
     uint64_t revision = get_le(payload(s), 8);
+    uint64_t offset = get_le(payload(s) + 8, 8);
+    uint32_t want = (uint32_t)get_le(payload(s) + 16, 4), got = 0;
+    uint8_t *data = body(s) + NXB_DIGEST_LEN;
     NxbSavesReply r;
 
+    if (want > NXB_MAX_DATA)
+        want = NXB_MAX_DATA;
     memset(&s->saves_request, 0, sizeof(s->saves_request));
-    s->saves_request.offset = get_le(payload(s) + 8, 8);
-    uint32_t want = (uint32_t)get_le(payload(s) + 16, 4);
-    s->saves_request.len = want < NXB_MAX_DATA ? want : NXB_MAX_DATA;
-    want = s->saves_request.len;
-    uint8_t *data = body(s) + NXB_DIGEST_LEN;
-    if (!take_save_path(s, 20) || !ask_saves(s, NxbSavesOp_Read, data, &r))
+    // The path is taken first, as the data goes to the same place.
+    if (!take_save_path(s, 20))
         return false;
-    if (r.len > want)
-        return fail_fs(s, NxbFs_Failed);
-    if (r.revision != revision)
-        return fail(s, Status_Changed, "");
-    hash(s, data, r.len, body(s));
-    return ok(s, NXB_DIGEST_LEN + r.len);
+    for (;;) {
+        uint32_t part = want - got < NXB_SAVES_MAX_DATA ? want - got : NXB_SAVES_MAX_DATA;
+        s->saves_request.offset = offset + got;
+        s->saves_request.len = part;
+        if (offset > UINT64_MAX - got)
+            return fail(s, Status_Refused, "the console does not accept this request");
+        if (!ask_saves(s, NxbSavesOp_Read, data + got, &r))
+            return false;
+        if (r.len > part)
+            return fail_fs(s, NxbFs_Failed);
+        if (r.revision != revision)
+            return fail(s, Status_Changed, "");
+        got += r.len;
+        if (got == want || r.len < part)
+            break;
+    }
+    hash(s, data, got, body(s));
+    return ok(s, NXB_DIGEST_LEN + got);
 }
 
 static bool handle_save_close(NxbServer *s)

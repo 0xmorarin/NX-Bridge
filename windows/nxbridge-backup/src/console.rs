@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use nxbridge_core::{Meta, Page, Remote, RemoteError, SaveId, Saves, Volume};
+use nxbridge_core::{Meta, Page, Remote, RemoteError, SaveId, Saves, System, Volume};
 
 use crate::create::SaveSource;
 
@@ -8,6 +8,7 @@ use crate::create::SaveSource;
 pub struct ConsoleSave<'a, S: Saves> {
     console: &'a mut S,
     save: SaveId,
+    system: System,
     /// That of the save when it was last opened on purpose.
     revision: u64,
     /// The files that were listed since then.
@@ -15,9 +16,21 @@ pub struct ConsoleSave<'a, S: Saves> {
 }
 
 impl<'a, S: Saves> ConsoleSave<'a, S> {
-    /// Nothing is asked of the console yet.
-    pub fn new(console: &'a mut S, save: SaveId) -> Self {
-        Self { console, save, revision: 0, files: HashMap::new() }
+    /// Nothing is asked of the console yet. All fails if it does not run `system`
+    /// any more.
+    pub fn new(console: &'a mut S, save: SaveId, system: System) -> Self {
+        Self { console, save, system, revision: 0, files: HashMap::new() }
+    }
+
+    /// Other systems can have the same save. As this is asked after opening it,
+    /// and the save is closed with the connection, what is read afterwards
+    /// belongs to the right one.
+    fn open(&mut self) -> Result<u64, RemoteError> {
+        let revision = self.console.open_save(&self.save)?;
+        if self.console.system()? != self.system {
+            return Err(RemoteError::Failed("the console was restarted".into()));
+        }
+        Ok(revision)
     }
 }
 
@@ -62,13 +75,13 @@ impl<S: Saves> Remote for ConsoleSave<'_, S> {
     /// match any more.
     fn reconnect(&mut self) -> Result<(), RemoteError> {
         self.console.reconnect()?;
-        self.console.open_save(&self.save).map(drop)
+        self.open().map(drop)
     }
 }
 
 impl<S: Saves> SaveSource for ConsoleSave<'_, S> {
     fn revision(&mut self) -> Result<Option<u64>, RemoteError> {
-        let revision = self.console.open_save(&self.save)?;
+        let revision = self.open()?;
         if revision != self.revision {
             self.files.clear();
         }

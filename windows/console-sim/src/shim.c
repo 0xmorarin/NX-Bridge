@@ -23,6 +23,8 @@ bool nxb_random(void *buf, size_t len)
 #endif
 
 // Takes the place of the connection between the two modules.
+void sim_facts(void *host, uint64_t *run_id, bool *emummc_id_known, uint64_t *emummc_id);
+
 typedef struct {
     NxbSavesPort port;
     NxbSaveReader reader;
@@ -31,6 +33,7 @@ typedef struct {
 static bool saves_call(void *ctx, const NxbSavesRequest *request, void *data, NxbSavesReply *reply)
 {
     SimSaves *saves = ctx;
+    sim_facts(saves->reader.backend->ctx, &saves->port.run_id, &saves->port.emummc_id_known, &saves->port.emummc_id);
     nxb_reader_call(&saves->reader, request, sizeof(*request), data, NXB_SAVES_MAX_DATA, reply);
     return true;
 }
@@ -53,8 +56,7 @@ NxbServer *sim_server_new(const NxbPlatform *platform, uint64_t first_id, const 
         if (saves == NULL)
             abort();
         nxb_reader_init(&saves->reader, backend);
-        saves->port = (NxbSavesPort){
-            .ctx = saves, .call = saves_call, .close = saves_close, .emummc_id_known = true, .emummc_id = 0x5AFE};
+        saves->port = (NxbSavesPort){.ctx = saves, .call = saves_call, .close = saves_close};
         s->saves = &saves->port;
     }
     return s;

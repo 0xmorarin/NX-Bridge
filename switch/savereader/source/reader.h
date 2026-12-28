@@ -57,6 +57,8 @@ typedef struct {
 
 // How often nxb_reader_look has to be called while a save is open.
 #define NXB_READER_LOOK_MS 100
+// Without requests for this long, the save is closed.
+#define NXB_READER_IDLE_MS 10000
 
 void nxb_reader_init(NxbSaveReader *r, const NxbSavesBackend *backend);
 

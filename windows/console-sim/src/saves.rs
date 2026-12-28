@@ -85,6 +85,9 @@ pub struct SimSaves {
     /// Whether the console fails to find out what is running.
     pub is_blind: bool,
     pub is_emummc: bool,
+    pub emummc_id: Option<u64>,
+    /// Different after each start of the console.
+    pub run: u64,
     /// Time that the console slept, in milliseconds.
     pub slept: u64,
     /// Which save is open.
@@ -150,6 +153,15 @@ unsafe extern "C" fn environment(host: &mut Host) -> u32 {
 unsafe extern "C" fn running(host: &mut Host, title: u64) -> u32 {
     let saves = host.lock();
     if saves.is_blind { 2 } else { saves.running.contains(&title).into() }
+}
+
+/// Called by the shim before each request.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sim_facts(host: &mut Host, run: &mut u64, is_known: &mut bool, id: &mut u64) {
+    let saves = host.lock();
+    *run = saves.run;
+    *is_known = saves.emummc_id.is_some();
+    *id = saves.emummc_id.unwrap_or(0);
 }
 
 fn id_of(save: &SimSave) -> SaveId {

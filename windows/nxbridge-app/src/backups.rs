@@ -108,8 +108,8 @@ pub fn kind(texts: &Texts, kind: Kind, user: u128) -> String {
 pub fn environment(environment: Environment) -> String {
     match environment {
         Environment::SysMmc => "sysMMC".into(),
-        Environment::EmuMmc(None) => "emuMMC".into(),
-        Environment::EmuMmc(Some(id)) => format!("emuMMC {id:04X}"),
+        Environment::EmuMmc(None) => "emuMMC (?)".into(),
+        Environment::EmuMmc(Some(id)) => format!("emuMMC {:04X}", id >> 48),
     }
 }
 

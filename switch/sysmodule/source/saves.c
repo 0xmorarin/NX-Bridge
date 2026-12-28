@@ -1,13 +1,80 @@
 #include "saves.h"
 
+#include <string.h>
 #include <switch.h>
 
 #include "sd.h"
 
 // Atmosphere's own request.
 #define SM_HAS_SERVICE 65100
+// The network and the SD card wait meanwhile, so an answer that takes longer is
+// given up.
+#define ANSWER_NS 3000000000ULL
+#define PAGE 0x1000
 
-static Service g_service;
+// The system keeps using these until a request is finished, even if nobody waits
+// for it any more, and does not let this module touch the pages meanwhile. So
+// nothing else may be in them.
+static struct {
+    alignas(PAGE) u8 message[PAGE];
+    alignas(PAGE) u8 data[NXB_SAVES_MAX_DATA];
+    alignas(PAGE) NxbSavesRequest request;
+} g_shared;
+
+static Handle g_session = INVALID_HANDLE;
+// Signaled once the request that was given up is finished.
+static Handle g_unfinished = INVALID_HANDLE;
+
+static u64 now_ns(void)
+{
+    return armTicksToNs(armGetSystemTick());
+}
+
+static bool is_free(void)
+{
+    if (g_unfinished != INVALID_HANDLE) {
+        if (R_FAILED(svcWaitSynchronizationSingle(g_unfinished, 0)))
+            return false;
+        svcCloseHandle(g_unfinished);
+        g_unfinished = INVALID_HANDLE;
+    }
+    return true;
+}
+
+// To be called before a request is written to g_shared.message. If the request
+// fails, only the first words are replaced, and what is behind them must not be
+// taken for an answer.
+static void clear_message(void)
+{
+    memset(g_shared.message, 0, 0x100);
+}
+
+// Sends g_shared.message, where the answer goes. Returns false without an answer.
+static bool send(Handle session, u64 deadline)
+{
+    Handle done;
+    u32 start[2];
+    u64 now = now_ns();
+
+    if (now >= deadline || R_FAILED(svcSendAsyncRequestWithUserBuffer(&done, g_shared.message, PAGE, session)))
+        return false;
+    if (R_FAILED(svcWaitSynchronizationSingle(done, deadline - now))) {
+        g_unfinished = done;
+        return false;
+    }
+    svcCloseHandle(done);
+    // Empty if the other side is gone.
+    memcpy(start, g_shared.message, sizeof(start));
+    return start[0] != 0 || start[1] != 0;
+}
+
+static void saves_close(void *ctx)
+{
+    (void)ctx;
+    if (g_session != INVALID_HANDLE)
+        svcCloseHandle(g_session);
+    g_session = INVALID_HANDLE;
+}
 
 // Asking for a service that does not exist would wait until it does.
 static bool has_service(SmServiceName name)
@@ -16,49 +83,74 @@ static bool has_service(SmServiceName name)
     return R_SUCCEEDED(tipcDispatchInOut(smGetServiceSessionTipc(), SM_HAS_SERVICE, name, has)) && (has & 1);
 }
 
-static bool open_service(void)
+// Sets *exists to whether there is something to connect to.
+static bool open_session(u64 deadline, bool *exists)
 {
     SmServiceName name = smEncodeName(NXB_SAVES_SERVICE);
-    Handle handle;
+    CmifResponse answer;
 
-    if (serviceIsActive(&g_service))
-        return true;
+    *exists = false;
     if (R_FAILED(smInitialize()))
         return false;
-    bool ok = has_service(name) && R_SUCCEEDED(smGetServiceOriginal(&handle, name));
+    if (has_service(name)) {
+        *exists = true;
+        // The same as smGetServiceOriginal. It could disappear in this moment.
+        clear_message();
+        CmifRequest request = cmifMakeRequest(g_shared.message, (CmifRequestFormat){
+            .request_id = 1,
+            .data_size = sizeof(name),
+        });
+        memcpy(request.data, &name, sizeof(name));
+        if (send(smGetServiceSession()->session, deadline) &&
+            R_SUCCEEDED(cmifParseResponse(&answer, g_shared.message, false, 0)))
+            g_session = cmifResponseGetMoveHandle(&answer);
+    }
     smExit();
-    if (ok)
-        g_service = (Service){.session = handle, .own_handle = 1};
-    return ok;
+    return g_session != INVALID_HANDLE;
 }
 
-static void saves_close(void *ctx)
+static bool ask(void *data, NxbSavesReply *reply, u64 deadline)
 {
-    (void)ctx;
-    if (serviceIsActive(&g_service))
-        svcCloseHandle(g_service.session);
-    g_service = (Service){0};
+    CmifResponse answer;
+
+    clear_message();
+    CmifRequest request = cmifMakeRequest(g_shared.message, (CmifRequestFormat){
+        .num_in_buffers = 1,
+        .num_out_buffers = 1,
+        .send_pid = true,
+    });
+    cmifRequestInBuffer(&request, &g_shared.request, sizeof(g_shared.request), HipcBufferMode_Normal);
+    cmifRequestOutBuffer(&request, g_shared.data, sizeof(g_shared.data), HipcBufferMode_Normal);
+    if (!send(g_session, deadline) ||
+        R_FAILED(cmifParseResponse(&answer, g_shared.message, false, sizeof(*reply))))
+        return false;
+    memcpy(reply, answer.data, sizeof(*reply));
+    if (reply->len > sizeof(g_shared.data))
+        return false;
+    memcpy(data, g_shared.data, reply->len);
+    return true;
 }
 
 static bool saves_call(void *ctx, const NxbSavesRequest *request, void *data, NxbSavesReply *reply)
 {
-    if (!open_service())
-        return false;
-    Result rc = serviceDispatchOut(&g_service, 0, *reply,
-        .buffer_attrs = {
-            SfBufferAttr_HipcMapAlias | SfBufferAttr_In,
-            SfBufferAttr_HipcMapAlias | SfBufferAttr_Out,
-        },
-        .buffers = {
-            { request, sizeof(*request) },
-            { data, NXB_SAVES_MAX_DATA },
-        },
-        .in_send_pid = true,
-    );
-    // The next request tries again with a new session.
-    if (R_FAILED(rc))
+    u64 deadline = now_ns() + ANSWER_NS;
+
+    // The other side ends sessions that are not used, so the first may be over.
+    // It can be asked twice, as nothing here changes a save.
+    for (int i = 0; i < 2 && is_free(); i++) {
+        bool exists = true;
+        if (g_session == INVALID_HANDLE && !open_session(deadline, &exists)) {
+            if (!exists)
+                return false;
+            continue;
+        }
+        g_shared.request = *request;
+        if (ask(data, reply, deadline))
+            return true;
         saves_close(ctx);
-    return R_SUCCEEDED(rc);
+    }
+    *reply = (NxbSavesReply){.result = NxbSaves_Failed};
+    return true;
 }
 
 NxbSavesPort SAVES_PORT = {.call = saves_call, .close = saves_close};
@@ -68,4 +160,5 @@ void saves_init(void)
     static char text[1024];
     size_t len = sd_load("/emuMMC/emummc.ini", text, sizeof(text));
     SAVES_PORT.emummc_id_known = nxb_emummc_id(text, len, &SAVES_PORT.emummc_id);
+    SAVES_PORT.run_id = randomGet64();
 }

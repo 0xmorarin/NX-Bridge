@@ -26,7 +26,11 @@ jobs:
       - name: Check published content
         run: python3 tools/check_public.py
       - name: Tests
-        run: make -C switch/tests test
+        run: |
+          make -C switch/tests test &
+          docker run --rm "$IMAGE" tar cf - -C /opt/devkitpro/libnx include | tar xf - -C "$RUNNER_TEMP"
+          wait $!
+          make -C switch/tests test_ipc LIBNX="$RUNNER_TEMP/include"
       - name: Get mbedTLS
         run: sh switch/mbedtls/fetch.sh
       - name: Build

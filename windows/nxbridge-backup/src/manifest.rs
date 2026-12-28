@@ -30,7 +30,7 @@ pub fn environment_words(environment: Environment) -> String {
     match environment {
         Environment::SysMmc => "sysmmc".into(),
         Environment::EmuMmc(None) => "emummc unknown".into(),
-        Environment::EmuMmc(Some(id)) => format!("emummc {id:08x}"),
+        Environment::EmuMmc(Some(id)) => format!("emummc {id:016x}"),
     }
 }
 
@@ -39,8 +39,8 @@ pub fn environment_of(words: &str) -> Option<Environment> {
         "sysmmc" => Some(Environment::SysMmc),
         "emummc unknown" => Some(Environment::EmuMmc(None)),
         other => {
-            let id = u32::from_str_radix(other.strip_prefix("emummc ")?, 16).ok()?;
-            Some(Environment::EmuMmc(Some(id)))
+            let id = other.strip_prefix("emummc ").filter(|id| id.len() == 16)?;
+            Some(Environment::EmuMmc(Some(u64::from_str_radix(id, 16).ok()?)))
         }
     }
 }
@@ -264,6 +264,8 @@ mod tests {
             m.save.kind = kind;
             assert_eq!(Manifest::read(&m.write()), Some(m.clone()));
         }
+        m.save.environment = Environment::EmuMmc(None);
+        assert_eq!(Manifest::read(&m.write()), Some(m.clone()));
         m.save.environment = Environment::SysMmc;
         m.revision = None;
         m.folders.clear();
