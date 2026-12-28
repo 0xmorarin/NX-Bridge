@@ -7,6 +7,6 @@ mod list;
 mod remote;
 
 pub use client::{Client, Connect};
-pub use download::{DownloadError, Options, Report, download};
+pub use download::{DownloadError, Options, Report, download, retrying};
 pub use list::{MAX_ENTRIES, list};
 pub use remote::{Digest, Entry, Meta, Page, Remote, RemoteError};

@@ -66,7 +66,7 @@ impl From<io::Error> for DownloadError {
 }
 
 /// Repeats `op` after disconnects and damaged replies, up to `max_retries` times.
-pub(crate) fn retrying<R: Remote, T>(
+pub fn retrying<R: Remote, T>(
     remote: &mut R,
     max_retries: u32,
     mut op: impl FnMut(&mut R) -> Result<T, RemoteError>,

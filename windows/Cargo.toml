@@ -1,3 +1,3 @@
 [workspace]
-members = ["nxbridge-core"]
+members = ["nxbridge-core", "nxbridge-drive"]
 resolver = "3"

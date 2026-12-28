@@ -1,0 +1,15 @@
+[package]
+name = "nxbridge-drive"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nxbridge-core = { path = "../nxbridge-core" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }

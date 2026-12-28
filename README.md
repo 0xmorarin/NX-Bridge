@@ -26,8 +26,12 @@ Requires Windows 11 and a current stable Rust toolchain.
 cargo test --manifest-path windows/Cargo.toml
 ```
 
+Tests that create a real drive need [WinFsp](https://github.com/winfsp/winfsp) and run only when you add `-- --include-ignored`.
+
 ## License
 
 NX Bridge is available under the [MIT License](LICENSE).
+
+The virtual drive uses [WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp).
 
 NX Bridge is not affiliated with or endorsed by Nintendo.
