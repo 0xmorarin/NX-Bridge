@@ -3,10 +3,11 @@ use std::io::{self, Read, Write};
 use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_frame, write_frame};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Digest, Entry, Meta, Page, Remote, RemoteError};
+use crate::{Digest, Entry, Meta, Page, Remote, RemoteError, Volume};
 
 const STATUS_OK: u16 = 0;
 const STATUS_NOT_FOUND: u16 = 1;
+const STATUS_CHANGED: u16 = 2;
 const MAX_MESSAGE: usize = 256;
 const DIGEST_LEN: usize = size_of::<Digest>();
 /// Longest name in UTF-16 units on FAT32 and exFAT.
@@ -15,7 +16,7 @@ const MAX_NAME_UTF16: usize = 255;
 /// Opens authenticated connections to one console.
 ///
 /// Streams must have read and write timeouts, so that a console that goes
-/// silent is noticed.
+/// silent is noticed. A busy console can take more than ten seconds to answer.
 pub trait Connect {
     type Stream: Read + Write;
     fn connect(&mut self) -> io::Result<Self::Stream>;
@@ -58,11 +59,15 @@ fn is_safe_name(name: &str) -> bool {
         && name.encode_utf16().count() <= MAX_NAME_UTF16
 }
 
-/// Decodes one entry: flags (bit 0 set for a folder), length, version, name
-/// length as `u16`, name in UTF-8.
+fn take_meta(body: &mut &[u8]) -> Option<Meta> {
+    Some(Meta { len: take_u64(body)?, version: take_u64(body)?, modified: take_u64(body)? })
+}
+
+/// Decodes one entry: flags (bit 0 set for a folder), length, version, time of
+/// modification, name length as `u16`, name in UTF-8.
 fn take_entry(body: &mut &[u8]) -> Option<Entry> {
     let flags = take(body, 1)?[0];
-    let meta = Meta { len: take_u64(body)?, version: take_u64(body)? };
+    let meta = take_meta(body)?;
     let name_len = u16::from_le_bytes(take(body, 2)?.try_into().unwrap());
     let name = std::str::from_utf8(take(body, name_len.into())?).ok()?;
     (flags <= 1 && is_safe_name(name)).then(|| Entry { name: name.into(), is_dir: flags == 1, meta })
@@ -115,8 +120,10 @@ impl<C: Connect> Client<C> {
             return Ok(body);
         }
         self.stream = Some(stream);
-        if status == STATUS_NOT_FOUND {
-            return Err(RemoteError::NotFound);
+        match status {
+            STATUS_NOT_FOUND => return Err(RemoteError::NotFound),
+            STATUS_CHANGED => return Err(RemoteError::Changed),
+            _ => {}
         }
         let text = String::from_utf8_lossy(&body[..body.len().min(MAX_MESSAGE)]);
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -137,16 +144,26 @@ impl<C: Connect> Client<C> {
 
 impl<C: Connect> Remote for Client<C> {
     fn stat(&mut self, path: &str) -> Result<Meta, RemoteError> {
-        let body = self.request(Kind::Stat, path.into(), 16..=16)?;
-        Ok(Meta {
-            len: u64::from_le_bytes(body[..8].try_into().unwrap()),
-            version: u64::from_le_bytes(body[8..].try_into().unwrap()),
-        })
+        let body = self.request(Kind::Stat, path.into(), 24..=24)?;
+        Ok(take_meta(&mut &body[..]).unwrap())
     }
 
-    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError> {
+    fn volume(&mut self) -> Result<Volume, RemoteError> {
+        let body = self.request(Kind::Volume, Vec::new(), 16..=16)?;
+        let mut body = &body[..];
+        Ok(Volume { total: take_u64(&mut body).unwrap(), free: take_u64(&mut body).unwrap() })
+    }
+
+    fn read_at(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
         let want = buf.len().min(MAX_READ);
-        let mut payload = offset.to_le_bytes().to_vec();
+        let mut payload = version.to_le_bytes().to_vec();
+        payload.extend_from_slice(&offset.to_le_bytes());
         payload.extend_from_slice(&(want as u32).to_le_bytes());
         payload.extend_from_slice(path.as_bytes());
         let body = self.request(Kind::Read, payload, DIGEST_LEN..=DIGEST_LEN + want)?;

@@ -28,11 +28,14 @@ pub enum Kind {
     Stat = 3,
     Read = 4,
     List = 5,
+    Volume = 6,
 }
 
 impl Kind {
     fn from_byte(b: u8) -> Option<Self> {
-        [Self::Hello, Self::Ping, Self::Stat, Self::Read, Self::List].into_iter().find(|k| *k as u8 == b)
+        [Self::Hello, Self::Ping, Self::Stat, Self::Read, Self::List, Self::Volume]
+            .into_iter()
+            .find(|k| *k as u8 == b)
     }
 }
 

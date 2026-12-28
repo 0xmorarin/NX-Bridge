@@ -2,6 +2,8 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest as _, Sha256};
 
@@ -55,13 +57,25 @@ impl std::error::Error for DownloadError {}
 
 impl From<RemoteError> for DownloadError {
     fn from(e: RemoteError) -> Self {
-        Self::Remote(e)
+        match e {
+            RemoteError::Changed => Self::SourceChanged,
+            e => Self::Remote(e),
+        }
     }
 }
 
 impl From<io::Error> for DownloadError {
     fn from(e: io::Error) -> Self {
         Self::Local(e)
+    }
+}
+
+/// Pause before the reconnect that follows `failures` failed ones: none at
+/// first, then doubling up to four seconds.
+fn pause(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        n => Duration::from_millis(250 << (n - 1).min(4)),
     }
 }
 
@@ -72,9 +86,12 @@ pub(crate) fn retrying<R: Remote, T>(
     mut op: impl FnMut(&mut R) -> Result<T, RemoteError>,
 ) -> Result<T, RemoteError> {
     let mut result = op(remote);
-    for _ in 0..max_retries {
+    for n in 0..max_retries {
         match result {
-            Err(RemoteError::Disconnected) => result = remote.reconnect().and_then(|()| op(remote)),
+            Err(RemoteError::Disconnected) => {
+                thread::sleep(pause(n));
+                result = remote.reconnect().and_then(|()| op(remote));
+            }
             Err(RemoteError::Corrupt) => result = op(remote),
             _ => break,
         }
@@ -123,7 +140,7 @@ pub fn download<R: Remote>(
 
     while offset < before.len {
         let want = (before.len - offset).min(buf.len() as u64) as usize;
-        let n = retrying(remote, retries, |r| r.read_at(path, offset, &mut buf[..want]))?;
+        let n = retrying(remote, retries, |r| r.read_at(path, before.version, offset, &mut buf[..want]))?;
         if n == 0 {
             // Shorter than announced.
             return Err(DownloadError::SourceChanged);
@@ -135,6 +152,12 @@ pub fn download<R: Remote>(
 
     if retrying(remote, retries, |r| r.stat(path))? != before {
         return Err(DownloadError::SourceChanged);
+    }
+
+    if before.modified != 0 {
+        let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(before.modified));
+        // Not worth failing for: some file systems cannot store every time.
+        let _ = modified.map(|t| temp.as_file().set_modified(t));
     }
 
     // Every read was checked on arrival; this checks what was stored.
@@ -149,4 +172,15 @@ pub fn download<R: Remote>(
         _ => DownloadError::Local(e.error),
     })?;
     Ok(Report { len: before.len, sha256: actual })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pauses_grow_up_to_a_limit() {
+        let ms: Vec<_> = [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(|n| pause(n).as_millis()).into();
+        assert_eq!(ms, [0, 250, 500, 1000, 2000, 4000, 4000, 4000]);
+    }
 }

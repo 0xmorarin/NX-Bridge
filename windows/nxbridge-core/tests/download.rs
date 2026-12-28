@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 
-use nxbridge_core::{DownloadError, Meta, Options, Page, Remote, RemoteError, download};
+use nxbridge_core::{DownloadError, Meta, Options, Page, Remote, RemoteError, Volume, download};
 use tempfile::TempDir;
 
 const PATH: &str = "/file.bin";
+const MODIFIED: u64 = 1_700_000_000;
 
 /// An in-memory console holding one file, with faults on demand.
 struct Mock {
@@ -19,6 +21,8 @@ struct Mock {
     damaged_reads: usize,
     /// Modify the file once reading reaches this offset.
     modify_at: Option<u64>,
+    /// Reads made after the file was modified.
+    late_reads: usize,
     max_read: usize,
     read_offsets: Vec<u64>,
 }
@@ -34,6 +38,7 @@ impl Mock {
             can_reconnect: true,
             damaged_reads: 0,
             modify_at: None,
+            late_reads: 0,
             max_read: usize::MAX,
             read_offsets: Vec::new(),
         }
@@ -55,11 +60,25 @@ impl Mock {
 impl Remote for Mock {
     fn stat(&mut self, path: &str) -> Result<Meta, RemoteError> {
         self.call(path)?;
-        Ok(Meta { len: self.data.len() as u64, version: self.version })
+        Ok(Meta { len: self.data.len() as u64, version: self.version, modified: MODIFIED })
     }
 
-    fn read_at(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, RemoteError> {
+    fn volume(&mut self) -> Result<Volume, RemoteError> {
+        unimplemented!()
+    }
+
+    fn read_at(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
         self.call(path)?;
+        if version != self.version {
+            self.late_reads += 1;
+            return Err(RemoteError::Changed);
+        }
         if self.modify_at.is_some_and(|at| offset >= at) {
             self.modify_at = None;
             self.data[0] ^= 1;
@@ -118,6 +137,8 @@ fn copies_files_of_boundary_sizes() {
         let report = download(&mut mock, PATH, &dest, options()).unwrap();
         assert_eq!(report.len, len as u64);
         assert_eq!(fs::read(&dest).unwrap(), mock.data);
+        let modified = fs::metadata(&dest).unwrap().modified().unwrap();
+        assert_eq!(modified.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(), MODIFIED);
         assert_eq!(entries(dir.path()), 1);
     }
 }
@@ -171,9 +192,16 @@ fn gives_up_when_data_stays_damaged() {
 
 #[test]
 fn detects_a_source_that_changes() {
-    let mut mock = Mock::new(sample(5000));
-    mock.modify_at = Some(3000);
-    assert!(matches!(fails(mock), DownloadError::SourceChanged));
+    // At the very end only the final check can notice.
+    for (at, late_reads) in [(0, 1), (3000, 1), (4000, 0)] {
+        let dir = TempDir::new().unwrap();
+        let mut mock = Mock::new(sample(5000));
+        mock.modify_at = Some(at);
+        let err = download(&mut mock, PATH, &dir.path().join("out"), options()).unwrap_err();
+        assert!(matches!(err, DownloadError::SourceChanged));
+        assert_eq!(mock.late_reads, late_reads, "reading must stop at once");
+        assert_eq!(entries(dir.path()), 0);
+    }
 }
 
 #[test]

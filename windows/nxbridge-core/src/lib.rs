@@ -9,4 +9,4 @@ mod remote;
 pub use client::{Client, Connect};
 pub use download::{DownloadError, Options, Report, download};
 pub use list::{MAX_ENTRIES, list};
-pub use remote::{Digest, Entry, Meta, Page, Remote, RemoteError};
+pub use remote::{Digest, Entry, Meta, Page, Remote, RemoteError, Volume};
