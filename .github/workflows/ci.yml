@@ -107,10 +107,11 @@ jobs:
         shell: bash
         working-directory: windows
         run: |
-          features=$(cargo tree --locked -e features -p nxbridge -p nxbridge-app)
-          grep -q 'nxbridge-drive' <<< "$features"
-          grep -q 'nxbridge-backup' <<< "$features"
-          if grep -E 'nxbridge(-app|-drive)? feature "writing"|nxbridge-backup feature "restoring"' <<< "$features"; then exit 1; fi
+          # All features that are on, however that came about. Ours have none.
+          features=$(cargo tree --locked --prefix none -f '{p} features={f}' -p nxbridge -p nxbridge-app)
+          grep -q '^nxbridge-drive .* features=' <<< "$features"
+          grep -q '^nxbridge-backup .* features=' <<< "$features"
+          if grep -E '^nxbridge.* features=[a-z]' <<< "$features"; then exit 1; fi
       - run: cargo build --locked --release -p nxbridge -p nxbridge-app
         working-directory: windows
       - name: Package
