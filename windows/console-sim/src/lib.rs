@@ -137,8 +137,8 @@ pub struct Knobs {
     /// Changes to the storage that still work. All later ones fail, as if the
     /// power had been cut.
     pub changes: AtomicU64,
-    /// The storage does not tell anything about what is in the trash.
-    pub is_unreadable: AtomicBool,
+    /// The storage does not tell anything about what has this name in the trash.
+    pub unreadable: Mutex<Option<&'static str>>,
 }
 
 struct Host {
@@ -190,7 +190,10 @@ fn info_of(path: &Path) -> io::Result<FileInfo> {
 
 unsafe extern "C" fn stat(host: &mut Host, path: *const c_char, out: &mut FileInfo) -> FsResult {
     let path = unsafe { host.path(path) };
-    if host.knobs.is_unreadable.load(Ordering::SeqCst) && path.starts_with(host.root.join("nxbridge/trash")) {
+    let unreadable = *host.knobs.unreadable.lock().unwrap();
+    if unreadable.is_some_and(|name| path.ends_with(name))
+        && path.starts_with(host.root.join("nxbridge/trash"))
+    {
         return FsResult::Failed;
     }
     answer(info_of(&path).map(|info| *out = info))
@@ -464,7 +467,7 @@ impl Console {
             free: AtomicU64::new(32 << 30),
             decay: AtomicBool::new(false),
             changes: AtomicU64::new(changes),
-            is_unreadable: AtomicBool::new(false),
+            unreadable: Mutex::new(None),
         });
         let host =
             Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };

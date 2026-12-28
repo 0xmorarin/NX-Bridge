@@ -429,7 +429,9 @@ fn the_trash_can_be_listed_restored_and_emptied() {
     // An item stays usable if the record of where it was is damaged.
     let id = trash_items(&mut c)[0].id;
     fs::write(at(&format!("nxbridge/trash/{id:016x}/info")), b"D../x").unwrap();
-    assert_eq!(trash_items(&mut c)[0].path, None);
+    let item = trash_items(&mut c).remove(0);
+    // That is no failure of the storage, and the user can still save it.
+    assert_eq!((item.path, item.is_unclear), (None, false));
     c.purge_now(id).unwrap();
     assert_eq!(c.purge_now(id), Err(RemoteError::NotFound));
     assert_eq!(fs::read_dir(at("nxbridge/trash")).unwrap().count(), 0);
@@ -1274,10 +1276,12 @@ fn trash_that_cannot_be_read_does_not_seem_to_be_gone() {
     let mut c = b.client();
     fs::write(b.sd.path().join("f"), b"f").unwrap();
     let id = c.trash_now("/f").unwrap();
-    b.console.knobs.is_unreadable.store(true, Ordering::SeqCst);
-    let items = trash_items(&mut c);
-    assert_eq!((items.len(), items[0].id, items[0].is_unclear), (1, id, true));
-    b.console.knobs.is_unreadable.store(false, Ordering::SeqCst);
+    for name in ["item", "info"] {
+        *b.console.knobs.unreadable.lock().unwrap() = Some(name);
+        let items = trash_items(&mut c);
+        assert_eq!((items.len(), items[0].id, items[0].is_unclear), (1, id, true), "{name}");
+    }
+    *b.console.knobs.unreadable.lock().unwrap() = None;
     assert!(!trash_items(&mut c)[0].is_unclear);
 }
 
