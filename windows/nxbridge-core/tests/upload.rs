@@ -49,6 +49,8 @@ struct State {
     decay: bool,
     /// Another program creates the file just before the commit.
     rival: bool,
+    /// The stored file has the right length, but its last bit is wrong.
+    impostor: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -66,6 +68,13 @@ impl State {
                 }
                 None => (NOT_FOUND, vec![]),
             },
+            Kind::Read => {
+                let Some((data, _)) = self.files.get(&text(20)) else { return (NOT_FOUND, vec![]) };
+                let start = data.len().min(int(8) as usize);
+                let len = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+                let part = &data[start..data.len().min(start + len)];
+                (OK, [&Sha256::digest(part)[..], part].concat())
+            }
             Kind::Begin => {
                 let (len, modified, path) = (int(0), int(8), text(16));
                 if self.files.contains_key(&path) {
@@ -108,8 +117,11 @@ impl State {
                 if self.files.contains_key(&path) {
                     return (ALREADY_EXISTS, vec![]);
                 }
-                let done = self.pending.remove(&id).unwrap();
+                let mut done = self.pending.remove(&id).unwrap();
                 assert_eq!(done.data.len() as u64, done.len);
+                if self.impostor {
+                    *done.data.last_mut().unwrap() ^= 1;
+                }
                 self.files.insert(path, (done.data, done.modified));
                 (OK, vec![])
             }
@@ -210,6 +222,22 @@ fn sample(len: usize) -> Vec<u8> {
 }
 
 const MIB: usize = 1024 * 1024;
+
+#[test]
+fn a_lost_commit_is_confirmed_by_content() {
+    let lose_reply = |kind, n| (kind == Kind::Commit && n == 0).then_some(Fault::After);
+    for len in [1, 3 * MIB + 5] {
+        let mut b = Bench::new();
+        b.state().fault = Some(lose_reply);
+        b.succeeds(&sample(len));
+
+        let mut b = Bench::new();
+        b.state().fault = Some(lose_reply);
+        b.state().impostor = true;
+        let result = b.upload(&sample(len));
+        assert!(matches!(result, Err(UploadError::Remote(RemoteError::Failed(_)))), "{result:?}");
+    }
+}
 
 #[test]
 fn stores_files_of_boundary_sizes() {

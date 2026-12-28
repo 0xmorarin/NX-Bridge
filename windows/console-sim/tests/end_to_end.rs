@@ -434,6 +434,62 @@ fn a_replacement_survives_a_cut_at_every_byte() {
     assert_eq!(trash_of(b.sd.path()).len(), 500 - 38);
 }
 
+/// Loses the first connection after some bytes, and finds the console restarted
+/// when it connects again.
+struct Restarting<'a> {
+    first: Cutting,
+    sd: &'a Path,
+    second: Option<Console>,
+}
+
+impl Connect for Restarting<'_> {
+    type Stream = CutStream;
+    fn connect(&mut self) -> io::Result<CutStream> {
+        if self.first.next == 0 {
+            return self.first.connect();
+        }
+        if self.second.is_none() {
+            // Wait until the console is done with the lost connection.
+            let addr = self.first.addr;
+            Client::new(Cutting { addr, budgets: vec![usize::MAX], next: 0 }).reconnect().unwrap();
+            self.second = Some(Console::start(self.sd, 9000)?);
+        }
+        let addr = self.second.as_ref().unwrap().addr;
+        Cutting { addr, budgets: vec![usize::MAX], next: 0 }.connect()
+    }
+}
+
+#[test]
+fn a_file_counts_as_stored_only_if_its_content_is_right() {
+    for replacing in [false, true] {
+        let (mut confirmed, mut refused) = (0, 0);
+        let b = Bench::new();
+        let source = b.source(b"new");
+        for cut in 38..500 {
+            let file = b.sd.path().join(format!("{cut}.bin"));
+            let path = format!("/{cut}.bin");
+            let first = Cutting { addr: b.console.addr, budgets: vec![cut], next: 0 };
+            let connector = Restarting { first, sd: b.sd.path(), second: None };
+            let result = if replacing {
+                // Neither length nor version tells this one from the new one.
+                fs::write(&file, b"old").unwrap();
+                let version = b.client().stat(&path).unwrap().version;
+                let mut c = Client::new(connector);
+                c.reconnect().unwrap();
+                replace(&mut c, &source, &path, version, 3)
+            } else {
+                let mut c = Client::new(connector);
+                c.reconnect().unwrap();
+                upload(&mut c, &source, &path, 3)
+            };
+            let stored = fs::read(&file).is_ok_and(|content| content == b"new");
+            assert_eq!(result.is_ok(), stored, "cut after {cut} bytes: {result:?}");
+            *(if stored { &mut confirmed } else { &mut refused }) += 1;
+        }
+        assert!(confirmed > 0 && refused > 0, "{confirmed} {refused}");
+    }
+}
+
 /// Starts the console again and connects to it.
 fn restart(sd: &Path, first_id: u64) -> Client<Cutting> {
     let console = Console::start(sd, first_id).unwrap();
@@ -463,7 +519,6 @@ fn losing_power_never_loses_a_file() {
 
             // Power may be lost once more while the console recovers.
             if let Some(changes) = again {
-                Console::start_with(b.sd.path(), 5000, changes).unwrap();
                 Client::new(Cutting {
                     addr: Console::start_with(b.sd.path(), 6000, changes).unwrap().addr,
                     budgets: vec![usize::MAX],

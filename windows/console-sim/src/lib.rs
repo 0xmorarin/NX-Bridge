@@ -176,7 +176,8 @@ fn info_of(path: &Path) -> io::Result<FileInfo> {
         return Ok(FileInfo { is_dir: true, len: 0, version: 0, modified: 0 });
     }
     let time = meta.modified()?.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-    let version = (time.as_nanos() as u64).wrapping_mul(31).wrapping_add(meta.len());
+    // As coarse as on the console, where times are kept in steps of 2 seconds.
+    let version = (time.as_secs() / 2).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(meta.len());
     Ok(FileInfo { is_dir: false, len: meta.len(), version, modified: time.as_secs() })
 }
 

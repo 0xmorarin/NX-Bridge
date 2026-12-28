@@ -653,6 +653,9 @@ static bool handle_commit(NxbServer *s)
 {
     const NxbPlatform *p = s->platform;
 
+    // Committing twice is fine: the first reply may have been lost.
+    if (s->committed_id != 0 && get_le(payload(s), 8) == s->committed_id)
+        return ok(s, 0);
     if (!find_upload(s))
         return false;
     if (s->upload_stored != s->upload_len)
@@ -675,6 +678,7 @@ static bool handle_commit(NxbServer *s)
     }
     if (r != NxbFs_Ok)
         return fail_fs(s, r);
+    s->committed_id = s->upload_id;
     s->upload_id = 0;
     return ok(s, 0);
 }

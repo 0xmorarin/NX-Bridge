@@ -119,7 +119,7 @@ fn send<S: Store>(
         if (after.len(), after.modified().ok()) != (before.len(), before.modified().ok()) {
             return Err(UploadError::SourceChanged);
         }
-        commit(remote, id, path, old_version, before.len(), max_retries)?;
+        commit(remote, id, path, &report, max_retries)?;
         Ok(report)
     });
     if result.is_err() {
@@ -181,21 +181,41 @@ fn commit<S: Store>(
     remote: &mut S,
     id: u64,
     path: &str,
-    old_version: Option<u64>,
-    len: u64,
+    sent: &Report,
     max_retries: u32,
 ) -> Result<(), RemoteError> {
-    let mut first = true;
-    retrying(remote, max_retries, |r| {
-        // If the reply was lost, the file may be in place already. Only a
-        // commit makes the id disappear while the transfer is still wanted, or a
-        // restart of the console, after which the old file is still there.
-        if !std::mem::take(&mut first) && r.stored(id) == Err(RemoteError::NotFound) {
-            return match r.stat(path)? {
-                meta if meta.len == len && Some(meta.version) != old_version => Ok(()),
-                _ => Err(RemoteError::Failed(format!("could not confirm that {path} was stored"))),
-            };
-        }
+    let mut tries = 0;
+    let result = retrying(remote, max_retries, |r| {
+        tries += 1;
         r.commit(id)
-    })
+    });
+    // If the reply was lost, the file may be in place already. The console
+    // knows that unless it was restarted. Then only the content can tell.
+    if tries > 1 && result == Err(RemoteError::NotFound) {
+        return confirm(remote, path, sent, max_retries);
+    }
+    result
+}
+
+/// Reads the file at `path` back and checks that it is what was sent. Its
+/// length and version are not enough: the file from before can have the same.
+fn confirm<S: Store>(remote: &mut S, path: &str, sent: &Report, max_retries: u32) -> Result<(), RemoteError> {
+    let mismatch = || RemoteError::Failed(format!("could not confirm that {path} was stored"));
+    let meta = retrying(remote, max_retries, |r| r.stat(path))?;
+    if meta.len != sent.len {
+        return Err(mismatch());
+    }
+    let mut buf = vec![0u8; MAX_READ.min(sent.len.try_into().unwrap_or(MAX_READ))];
+    let mut whole = Sha256::new();
+    let mut offset = 0u64;
+    while offset < sent.len {
+        let n = retrying(remote, max_retries, |r| r.read_at(path, meta.version, offset, &mut buf))?;
+        if n == 0 {
+            return Err(mismatch());
+        }
+        whole.update(&buf[..n]);
+        offset += n as u64;
+    }
+    let digest: Digest = whole.finalize().into();
+    if (offset, digest) == (sent.len, sent.sha256) { Ok(()) } else { Err(mismatch()) }
 }

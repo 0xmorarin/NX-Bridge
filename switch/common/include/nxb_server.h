@@ -120,6 +120,8 @@ typedef struct {
     // Whether it takes the place of the file with this version.
     bool upload_replaces;
     uint64_t upload_old_version;
+    // The last file that was stored completely, or 0.
+    uint64_t committed_id;
     char upload_path[NXB_PATH_MAX + 1];
 
     // NXB_REPLACING_PATH may exist.
