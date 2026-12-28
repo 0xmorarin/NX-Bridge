@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  switch:
+    name: Switch system module
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      IMAGE: devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Path tests
+        run: make -C switch/tests test
+      - name: Build
+        run: docker run --rm -v "$PWD:/work" -w /work/switch/sysmodule "$IMAGE" make
+      - name: Check permissions
+        run: >
+          docker run --rm -v "$PWD:/work" -w /work "$IMAGE"
+          python3 tools/check_npdm.py /opt/devkitpro/devkitA64/bin/aarch64-none-elf-objdump
+          switch/sysmodule/nx-bridge.elf switch/sysmodule/nx-bridge.json
+      - name: Package
+        run: |
+          dir=dist/atmosphere/contents/42004E5842524700
+          mkdir -p "$dir/flags"
+          cp switch/sysmodule/nx-bridge.nsp "$dir/exefs.nsp"
+          touch "$dir/flags/boot2.flag"
+          cd dist && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nx-bridge-switch
+          path: dist
+          if-no-files-found: error
+
+  windows:
+    name: Windows components
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

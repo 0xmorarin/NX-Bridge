@@ -1,0 +1,3 @@
+[workspace]
+members = ["nxbridge-core"]
+resolver = "3"
