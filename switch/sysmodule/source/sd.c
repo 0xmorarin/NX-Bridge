@@ -13,6 +13,7 @@ static s64 g_entry_count;
 static s64 g_entry_next;
 
 static Sha256Context g_hash;
+SdTimes g_sd_times;
 
 FsFileSystem *sd_get(void)
 {
@@ -65,7 +66,7 @@ size_t sd_load(const char *path, void *buf, size_t size)
     return got;
 }
 
-static NxbFsResult sd_stat(void *ctx, const char *path, NxbFileInfo *out)
+static NxbFsResult do_stat(void *ctx, const char *path, NxbFileInfo *out)
 {
     (void)ctx;
     FsDirEntryType type;
@@ -98,6 +99,14 @@ static NxbFsResult sd_stat(void *ctx, const char *path, NxbFileInfo *out)
     return NxbFs_Ok;
 }
 
+static NxbFsResult sd_stat(void *ctx, const char *path, NxbFileInfo *out)
+{
+    u64 start = armGetSystemTick();
+    NxbFsResult r = do_stat(ctx, path, out);
+    g_sd_times.stat += armGetSystemTick() - start;
+    return r;
+}
+
 static NxbFsResult sd_volume(void *ctx, uint64_t *total, uint64_t *free)
 {
     (void)ctx;
@@ -116,7 +125,12 @@ static NxbFsResult sd_volume(void *ctx, uint64_t *total, uint64_t *free)
 static NxbFsResult sd_read(void *ctx, const char *path, uint64_t offset, void *buf, size_t len, size_t *got)
 {
     (void)ctx;
-    return sd_get() == NULL ? NxbFs_Failed : to_result(read_at(path, offset, buf, len, got));
+    if (sd_get() == NULL)
+        return NxbFs_Failed;
+    u64 start = armGetSystemTick();
+    Result rc = read_at(path, offset, buf, len, got);
+    g_sd_times.read += armGetSystemTick() - start;
+    return to_result(rc);
 }
 
 static NxbFsResult sd_dir_open(void *ctx, const char *path)
@@ -168,7 +182,9 @@ static void sd_hash_begin(void *ctx)
 static void sd_hash_update(void *ctx, const void *data, size_t len)
 {
     (void)ctx;
+    u64 start = armGetSystemTick();
     sha256ContextUpdate(&g_hash, data, len);
+    g_sd_times.hash += armGetSystemTick() - start;
 }
 
 static void sd_hash_end(void *ctx, uint8_t out[NXB_DIGEST_LEN])

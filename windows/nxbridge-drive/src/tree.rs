@@ -125,7 +125,7 @@ impl<R: Remote> Tree<R> {
         let mut done = 0;
         while done < buf.len() {
             let n = retrying(&mut self.remote, self.max_retries, |r| {
-                r.read_at(path, version, offset + done as u64, &mut buf[done..])
+                r.read_range(path, version, offset + done as u64, &mut buf[done..])
             });
             if n == Err(RemoteError::Changed) {
                 // Opening the file again must find the new version.

@@ -1,13 +1,15 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
-use nxbridge_core::tls::TlsConnector;
+use nxbridge_core::tls::{Fingerprint, Identity, TlsConnector};
 use nxbridge_core::{Client, Connect, Meta, Page, Remote, RemoteError, Volume};
-use nxbridge_drive::MountError;
+use nxbridge_drive::{Drive, MountError, MountOptions};
 
 use crate::Settings;
 
@@ -47,20 +49,32 @@ impl From<io::Error> for ConnectError {
     }
 }
 
+fn connect_to(
+    identity: &Identity,
+    console: Fingerprint,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<Client<TlsConnector>, ConnectError> {
+    let mut client = Client::new(TlsConnector::new(addr, console, identity, timeout)?);
+    match client.reconnect() {
+        Ok(()) => Ok(client),
+        Err(RemoteError::Disconnected) => Err(ConnectError::Unreachable),
+        Err(e) => Err(ConnectError::Refused(e.to_string())),
+    }
+}
+
 /// Connects to whichever paired console is at `addr`.
 pub fn find_console(
     settings: &Settings,
     addr: SocketAddr,
     timeout: Duration,
-) -> Result<Client<TlsConnector>, ConnectError> {
+) -> Result<(Fingerprint, Client<TlsConnector>), ConnectError> {
     let identity = settings.identity()?;
     let mut result = Err(ConnectError::NothingPaired);
     for console in settings.consoles()? {
-        let mut client = Client::new(TlsConnector::new(addr, console, &identity, timeout)?);
-        match client.reconnect() {
-            Ok(()) => return Ok(client),
-            Err(RemoteError::Disconnected) => return Err(ConnectError::Unreachable),
-            Err(e) => result = Err(ConnectError::Refused(e.to_string())),
+        result = connect_to(&identity, console, addr, timeout).map(|client| (console, client));
+        if !matches!(result, Err(ConnectError::Refused(_))) {
+            break;
         }
     }
     result
@@ -103,6 +117,16 @@ impl<C: Connect> Remote for Shared<C> {
         self.lock().read_at(path, version, offset, buf)
     }
 
+    fn read_range(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
+        self.lock().read_range(path, version, offset, buf)
+    }
+
     fn volume(&mut self) -> Result<Volume, RemoteError> {
         self.lock().volume()
     }
@@ -116,12 +140,48 @@ impl<C: Connect> Remote for Shared<C> {
     }
 }
 
+/// Why there is no drive. Each program says it in the user's language.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// Nothing is known yet.
+    Starting,
+    NothingPaired,
+    NotFound,
+    Unreachable,
+    Refused,
+    NoWinFsp,
+    NoLetter,
+    Other(String),
+}
+
+impl From<ConnectError> for Problem {
+    fn from(e: ConnectError) -> Self {
+        match e {
+            ConnectError::NothingPaired => Self::NothingPaired,
+            ConnectError::NotFound => Self::NotFound,
+            ConnectError::Unreachable => Self::Unreachable,
+            ConnectError::Refused(_) => Self::Refused,
+            ConnectError::Local(e) => Self::Other(e.to_string()),
+        }
+    }
+}
+
+impl From<MountError> for Problem {
+    fn from(e: MountError) -> Self {
+        match e {
+            MountError::NotInstalled => Self::NoWinFsp,
+            MountError::LetterUnavailable => Self::NoLetter,
+            e => Self::Other(e.to_string()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// The drive is at this place, such as `X:`.
     Connected(String),
     /// There is no drive, for this reason. It is tried again.
-    Waiting(String),
+    Waiting(Problem),
 }
 
 pub struct Timing {
@@ -148,80 +208,232 @@ impl Default for Timing {
     }
 }
 
-/// Shows a drive whenever the console can be reached, until `stop` receives
-/// something or is closed.
+/// What [`keep_connected`] is doing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Overview {
+    /// Why there are no consoles to connect to.
+    pub problem: Option<Problem>,
+    /// All paired consoles, always in the same order.
+    pub consoles: Vec<(Fingerprint, Status)>,
+}
+
+/// Addresses that are in use for one of the consoles. Others need not be looked
+/// for there, and would only have to wait.
+#[derive(Default)]
+struct Claims(Mutex<HashSet<SocketAddr>>);
+
+struct Claim<'a>(&'a Claims, SocketAddr);
+
+impl Claims {
+    fn set(&self) -> MutexGuard<'_, HashSet<SocketAddr>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self, addr: SocketAddr) -> Option<Claim<'_>> {
+        let is_new = self.set().insert(addr);
+        // Made only then, as dropping one frees the address.
+        is_new.then(|| Claim(self, addr))
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.set().remove(&self.1);
+    }
+}
+
+/// Shows a drive for each paired console whenever it can be reached, until
+/// `stop` receives something or is closed.
 ///
 /// `search` returns where consoles may be. The place where one was last found
 /// is tried as well, since some networks do not let devices search.
 ///
 /// `mount` creates the drive and says where it is. Dropping what it returns has
-/// to remove the drive. `report` is called when the status changes.
+/// to remove the drive. `report` is called when something changes.
 pub fn keep_connected<D>(
     settings: &Settings,
     timing: &Timing,
     stop: &Receiver<()>,
-    mut search: impl FnMut() -> Vec<SocketAddr>,
-    mut mount: impl FnMut(Shared<TlsConnector>) -> Result<(D, String), MountError>,
-    mut report: impl FnMut(&Status),
+    search: impl Fn() -> Vec<SocketAddr> + Sync,
+    mount: impl Fn(Fingerprint, Shared<TlsConnector>) -> Result<(D, String), MountError> + Sync,
+    report: impl Fn(&Overview) + Sync,
 ) {
-    let mut last = None;
-    let mut report = |status: Status| {
-        if last.as_ref() != Some(&status) {
-            report(&status);
-            last = Some(status);
+    let claims = Claims::default();
+    let overview = Mutex::new((Overview::default(), false));
+    let change = |edit: &dyn Fn(&mut Overview)| {
+        let mut guard = overview.lock().unwrap_or_else(PoisonError::into_inner);
+        let (current, reported) = &mut *guard;
+        let before = current.clone();
+        edit(current);
+        if !*reported || *current != before {
+            *reported = true;
+            // While locked, so that the reports are in order.
+            report(current);
         }
     };
-    let stops_within = |time| !matches!(stop.recv_timeout(time), Err(RecvTimeoutError::Timeout));
-    let mut connect = || {
-        // Read again each time, since pairing happens in another program.
-        if settings.consoles()?.is_empty() {
-            return Err(ConnectError::NothingPaired);
+    let keep = Keep { settings, timing, claims: &claims, search: &search, mount: &mount };
+    thread::scope(|scope| {
+        // Dropping the sender ends the thread.
+        let mut running: HashMap<Fingerprint, (Sender<()>, ScopedJoinHandle<'_, ()>)> = HashMap::new();
+        loop {
+            // Read again each time, since pairing happens in another program.
+            let (mut consoles, problem) = match settings.consoles() {
+                Ok(consoles) if consoles.is_empty() => (consoles, Some(Problem::NothingPaired)),
+                Ok(consoles) => (consoles, None),
+                Err(e) => (Vec::new(), Some(Problem::Other(e.to_string()))),
+            };
+            consoles.sort_by_key(|c| c.0);
+            running.retain(|console, (_, thread)| consoles.contains(console) && !thread.is_finished());
+            change(&|overview| {
+                overview.problem.clone_from(&problem);
+                let status = |c: &Fingerprint| {
+                    let known = overview.consoles.iter().find(|(console, _)| console == c);
+                    known.map_or(Status::Waiting(Problem::Starting), |(_, status)| status.clone())
+                };
+                overview.consoles = consoles.iter().map(|c| (*c, status(c))).collect();
+            });
+            for console in consoles {
+                running.entry(console).or_insert_with(|| {
+                    let (sender, stop) = channel();
+                    let (keep, change) = (&keep, &change);
+                    let thread = scope.spawn(move || {
+                        keep.connected(console, &stop, |status| {
+                            change(&|overview| {
+                                for (_, s) in overview.consoles.iter_mut().filter(|(c, _)| *c == console) {
+                                    s.clone_from(&status);
+                                }
+                            });
+                        });
+                    });
+                    (sender, thread)
+                });
+            }
+            if stops_within(stop, timing.retry) {
+                return;
+            }
         }
-        let known = settings.address()?;
-        let mut places = search();
+    });
+}
+
+/// What a console is called until the user gives it a name.
+pub fn default_name(console: Fingerprint) -> String {
+    // The same as the start of the name in the folder with the settings.
+    format!("NX Bridge {:.4}", format!("{console:?}"))
+}
+
+/// Shows a console as a drive. Unless `letter` is given, it gets the one it had
+/// last time if possible.
+pub fn mount_console(
+    settings: &Settings,
+    console: Fingerprint,
+    client: impl Remote + Send + 'static,
+    letter: Option<char>,
+) -> Result<(Drive, String), MountError> {
+    // Neither is worth failing for.
+    let preferred = settings.letter(console).unwrap_or_default();
+    let several = settings.consoles().is_ok_and(|c| c.len() > 1);
+    let mut options = MountOptions { letter, preferred, ..MountOptions::default() };
+    if let Ok(Some(name)) = settings.name(console) {
+        options.label = name;
+    } else if several {
+        options.label = default_name(console);
+    }
+    let drive = Drive::mount(client, options)?;
+    let place = drive.mount_point();
+    if let Some(letter) = place.chars().next().filter(|c| preferred != Some(*c)) {
+        let _ = settings.set_letter(console, letter);
+    }
+    Ok((drive, place))
+}
+
+fn stops_within(stop: &Receiver<()>, time: Duration) -> bool {
+    !matches!(stop.recv_timeout(time), Err(RecvTimeoutError::Timeout))
+}
+
+struct Keep<'a, S, M> {
+    settings: &'a Settings,
+    timing: &'a Timing,
+    claims: &'a Claims,
+    search: &'a S,
+    mount: &'a M,
+}
+
+impl<S, M, D> Keep<'_, S, M>
+where
+    S: Fn() -> Vec<SocketAddr>,
+    M: Fn(Fingerprint, Shared<TlsConnector>) -> Result<(D, String), MountError>,
+{
+    /// Looks for one console. `others` holds the places of other devices, and
+    /// when they turned out to be that.
+    fn connect(
+        &self,
+        console: Fingerprint,
+        others: &mut HashMap<SocketAddr, Instant>,
+    ) -> Result<(Client<TlsConnector>, Claim<'_>), ConnectError> {
+        let identity = self.settings.identity()?;
+        let known = self.settings.address(console)?;
+        let mut places = (self.search)();
         if let Some(known) = known {
             // It goes first if it answered, and last if it did not.
             let answered = places.contains(&known);
             places.retain(|p| *p != known);
             places.insert(if answered { 0 } else { places.len() }, known);
         }
+        others.retain(|_, since| since.elapsed() < self.timing.retry * 12);
         let mut result = Err(ConnectError::NotFound);
         for place in places {
-            result = find_console(settings, place, timing.timeout);
-            if result.is_ok() {
-                if known != Some(place) {
-                    settings.set_address(place)?;
+            if others.contains_key(&place) {
+                continue;
+            }
+            let Some(claim) = self.claims.take(place) else { continue };
+            match connect_to(&identity, console, place, self.timing.timeout) {
+                Ok(client) => {
+                    if known != Some(place) {
+                        self.settings.set_address(console, place)?;
+                    }
+                    return Ok((client, claim));
                 }
-                break;
+                Err(e) => {
+                    if matches!(e, ConnectError::Refused(_)) {
+                        others.insert(place, Instant::now());
+                    }
+                    result = Err(e);
+                }
             }
         }
         result
-    };
-    loop {
-        match connect() {
-            Err(e) => report(Status::Waiting(e.to_string())),
-            Ok(client) => {
-                let client = Shared(Arc::new(Mutex::new(client)));
-                match mount(client.clone()) {
-                    Err(e) => report(Status::Waiting(e.to_string())),
-                    Ok((drive, place)) => {
-                        report(Status::Connected(place));
-                        let mut lost: Option<Instant> = None;
-                        while lost.is_none_or(|since| since.elapsed() < timing.grace) {
-                            if stops_within(if lost.is_some() { timing.retry } else { timing.check }) {
-                                return;
+    }
+
+    fn connected(&self, console: Fingerprint, stop: &Receiver<()>, report: impl Fn(Status)) {
+        let mut others = HashMap::new();
+        loop {
+            match self.connect(console, &mut others) {
+                Err(e) => report(Status::Waiting(e.into())),
+                Ok((client, _claim)) => {
+                    let client = Shared(Arc::new(Mutex::new(client)));
+                    match (self.mount)(console, client.clone()) {
+                        Err(e) => report(Status::Waiting(e.into())),
+                        Ok((drive, place)) => {
+                            report(Status::Connected(place));
+                            let mut lost: Option<Instant> = None;
+                            while lost.is_none_or(|since| since.elapsed() < self.timing.grace) {
+                                let pause =
+                                    if lost.is_some() { self.timing.retry } else { self.timing.check };
+                                if stops_within(stop, pause) {
+                                    return;
+                                }
+                                let start = Instant::now();
+                                lost = if client.is_alive() { None } else { lost.or(Some(start)) };
                             }
-                            let start = Instant::now();
-                            lost = if client.is_alive() { None } else { lost.or(Some(start)) };
+                            drop(drive);
+                            report(Status::Waiting(Problem::Unreachable));
                         }
-                        drop(drive);
-                        report(Status::Waiting(ConnectError::Unreachable.to_string()));
                     }
                 }
             }
-        }
-        if stops_within(timing.retry) {
-            return;
+            if stops_within(stop, self.timing.retry) {
+                return;
+            }
         }
     }
 }

@@ -106,6 +106,27 @@ pub trait Remote {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, RemoteError>;
+    /// Fills `buf` from `offset`, and stops early only at the end of the file or
+    /// if the connection is lost on the way. Faster than [`read_at`](Self::read_at)
+    /// for a lot of data, as it does not wait for one part to ask for the next.
+    fn read_range(
+        &mut self,
+        path: &str,
+        version: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, RemoteError> {
+        let mut done = 0;
+        while done < buf.len() {
+            match self.read_at(path, version, offset + done as u64, &mut buf[done..]) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(RemoteError::Disconnected) if done > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
     fn volume(&mut self) -> Result<Volume, RemoteError>;
     /// Lists a folder, starting at the entry with index `first`.
     fn list_page(&mut self, path: &str, first: u32) -> Result<Page, RemoteError>;

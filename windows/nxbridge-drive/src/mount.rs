@@ -24,8 +24,10 @@ const SECTOR: u16 = 4096;
 
 #[derive(Clone, Debug)]
 pub struct MountOptions {
-    /// By default a free letter is chosen.
+    /// The drive gets this letter or none at all.
     pub letter: Option<char>,
+    /// Without `letter`, the drive gets this one if it is free, or else another.
+    pub preferred: Option<char>,
     /// Name of the drive, at most 32 characters.
     pub label: String,
     /// Consecutive failures tolerated in one request to the console.
@@ -36,7 +38,13 @@ pub struct MountOptions {
 
 impl Default for MountOptions {
     fn default() -> Self {
-        Self { letter: None, label: "NX Bridge".into(), max_retries: 2, refresh: Duration::from_secs(2) }
+        Self {
+            letter: None,
+            preferred: None,
+            label: "NX Bridge".into(),
+            max_retries: 2,
+            refresh: Duration::from_secs(2),
+        }
     }
 }
 
@@ -67,9 +75,25 @@ impl std::error::Error for MountError {}
 /// Held while a drive letter is chosen and assigned.
 static LETTERS: Mutex<()> = Mutex::new(());
 
+/// First those that remind of the console. A to C have a meaning of their own,
+/// and those after them often go to whatever is plugged in next.
+const LETTER_ORDER: &str = "NXSOPQRTUVWYZMLKJIHGFED";
+
 fn is_letter_free(letter: char) -> bool {
+    let mut device = [0u16; 260];
     letter.is_ascii_alphabetic()
         && unsafe { GetLogicalDrives() } & (1 << (letter.to_ascii_uppercase() as u8 - b'A')) == 0
+        // Also knows letters that are only in use for a part of the system.
+        && unsafe {
+            QueryDosDeviceW(wide(&format!("{letter}:")).as_ptr(), device.as_mut_ptr(), device.len() as u32)
+        } == 0
+}
+
+fn choose_letter(options: &MountOptions, is_free: impl Fn(char) -> bool) -> Option<char> {
+    match options.letter {
+        Some(letter) => Some(letter).filter(|c| is_free(*c)),
+        None => options.preferred.into_iter().chain(LETTER_ORDER.chars()).find(|c| is_free(*c)),
+    }
 }
 
 /// Whether `drive`, such as `X:`, stands for exactly one device.
@@ -159,7 +183,6 @@ impl Drive {
 
         let check = |status| if status < 0 { Err(MountError::Refused(status)) } else { Ok(()) };
         let device = wide("WinFsp.Disk");
-        let letter = options.letter.map(|c| wide(&format!("{c}:")));
         let mut fs = null_mut();
         unsafe {
             check((api.create)(device.as_ptr(), &params, &*interface, &mut fs))?;
@@ -170,11 +193,8 @@ impl Drive {
                 // WinFsp would put a second drive on top of one that already
                 // has the letter, and programs would then read the wrong one.
                 let _guard = LETTERS.lock().unwrap_or_else(PoisonError::into_inner);
-                if options.letter.is_some_and(|c| !is_letter_free(c)) {
-                    return Err(MountError::LetterUnavailable);
-                }
-                let point = letter.as_ref().map_or(winfsp::NO_STRING, |p| p.as_ptr());
-                check((api.set_mount_point)(fs, point))?;
+                let letter = choose_letter(&options, is_letter_free).ok_or(MountError::LetterUnavailable)?;
+                check((api.set_mount_point)(fs, wide(&format!("{letter}:")).as_ptr()))?;
                 // Another program may have taken it in the same moment.
                 if !is_only_owner(&drive.mount_point()) {
                     return Err(MountError::LetterUnavailable);
@@ -448,4 +468,26 @@ unsafe extern "C" fn read_directory<R: Remote>(
     // Marks the end of the folder.
     unsafe { (shared.api.add_dir_info)(std::ptr::null(), buffer, length, transferred) };
     STATUS_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_that_suit_the_console_come_first() {
+        let choose = |letter, preferred, taken: &str| {
+            let options = MountOptions { letter, preferred, ..MountOptions::default() };
+            choose_letter(&options, |c| !taken.contains(c))
+        };
+        assert_eq!(choose(None, None, "CDG"), Some('N'));
+        assert_eq!(choose(None, None, "N"), Some('X'));
+        assert_eq!(choose(None, None, "NX"), Some('S'));
+        assert_eq!(choose(None, Some('K'), ""), Some('K'));
+        assert_eq!(choose(None, Some('K'), "K"), Some('N'));
+        assert_eq!(choose(None, None, LETTER_ORDER), None);
+        // One that was asked for is never replaced by another.
+        assert_eq!(choose(Some('G'), Some('K'), "G"), None);
+        assert_eq!(choose(Some('H'), Some('K'), "G"), Some('H'));
+    }
 }

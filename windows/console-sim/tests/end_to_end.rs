@@ -884,3 +884,53 @@ fn malformed_requests_end_the_connection() {
     ends(&[&hello, &[7, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0, 0], &[0; 7]], 1); // short
     b.client().ping().unwrap();
 }
+
+#[test]
+fn many_parts_are_read_at_once() {
+    const PART: usize = 64 * 1024;
+    let b = Bench::new();
+    let content: Vec<u8> = (0..PART * 6 + 5).map(|i| (i / 7) as u8).collect();
+    fs::write(b.sd.path().join("f"), &content).unwrap();
+    let mut c = b.client();
+    let version = c.stat("/f").unwrap().version;
+    for (offset, want) in [
+        (0, 0),
+        (0, 1),
+        (3, PART),
+        (0, PART * 5),
+        (1, PART * 6),
+        (0, PART * 9),
+        (PART * 6, PART * 6),
+        (PART * 8, 9),
+    ] {
+        let mut buf = vec![0; want];
+        let n = c.read_range("/f", version, offset as u64, &mut buf).unwrap();
+        let expected = &content[offset.min(content.len())..(offset + want).min(content.len())];
+        assert!(buf[..n] == *expected, "{want} from {offset}");
+    }
+    // After an error the connection is still in step.
+    let mut buf = vec![0; PART * 5];
+    assert_eq!(c.read_range("/f", version + 1, 0, &mut buf), Err(RemoteError::Changed));
+    assert_eq!(c.read_range("/none", version, 0, &mut buf), Err(RemoteError::NotFound));
+    assert_eq!(c.stat("/f").unwrap().version, version);
+
+    // The console serves one computer at a time.
+    drop(c);
+
+    // Wherever it is cut, what was read until then is right.
+    let (mut partial, mut failed) = (0, 0);
+    for cut in (38..PART * 5 + 2000).step_by(4999) {
+        buf.fill(0);
+        match b.cut_after(vec![cut, usize::MAX]).read_range("/f", version, 0, &mut buf) {
+            Ok(n) => {
+                assert!(n > 0 && buf[..n] == content[..n], "cut after {cut} bytes");
+                partial += u32::from(n < buf.len());
+            }
+            Err(e) => {
+                assert_eq!(e, RemoteError::Disconnected);
+                failed += 1;
+            }
+        }
+    }
+    assert!(partial > 10 && failed > 5);
+}
