@@ -59,6 +59,17 @@ impl Identity {
         Self { cert, key }
     }
 
+    /// Whether the certificate belongs to the key. Storing one of them can have
+    /// been interrupted.
+    pub fn is_complete(&self) -> bool {
+        // A P-256 key as it stands in a certificate. All of them are made here,
+        // so there is no other place in them where it could be.
+        rcgen::KeyPair::try_from(&self.key[..]).is_ok_and(|key| {
+            let public = rcgen::PublicKeyData::der_bytes(&key);
+            public.len() == 65 && self.cert.windows(public.len()).any(|part| part == public)
+        })
+    }
+
     pub fn cert(&self) -> &[u8] {
         &self.cert
     }

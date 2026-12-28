@@ -32,7 +32,10 @@ impl Settings {
     pub fn identity(&self) -> io::Result<Identity> {
         let (cert_path, key_path) = (self.dir.join("identity.crt"), self.dir.join("identity.key"));
         if let (Some(cert), Some(key)) = (files::read(&cert_path)?, files::read(&key_path)?) {
-            return Ok(Identity::from_der(cert, unprotect(&key)?));
+            let identity = Identity::from_der(cert, unprotect(&key)?);
+            if identity.is_complete() {
+                return Ok(identity);
+            }
         }
         let identity = Identity::generate()?;
         files::write(&key_path, &protect(identity.key())?)?;

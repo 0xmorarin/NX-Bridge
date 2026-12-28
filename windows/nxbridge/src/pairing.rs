@@ -29,7 +29,10 @@ impl fmt::Display for PairError {
             Self::TooManyComputers => {
                 write!(f, "the console is already paired with {MAX_COMPUTERS} computers")
             }
-            Self::Damaged => f.write_str("the list of paired computers on the SD card is damaged"),
+            Self::Damaged => f.write_str(
+                "the list of paired computers on the SD card is damaged; to start over, delete \
+                 nxbridge/paired.bin on it and pair all computers again",
+            ),
             Self::Local(e) => e.fmt(f),
         }
     }
@@ -87,6 +90,8 @@ pub fn remove_others(settings: &Settings, sd: &Path) -> Result<usize, PairError>
 /// The card has to be in this computer: whoever holds it can already read and
 /// change everything on it, so nothing else needs to be proved. Computers that
 /// are paired already stay so. The console notices when it is next started.
+///
+/// If this is interrupted at any point, doing it again completes it.
 pub fn pair(settings: &Settings, sd: &Path) -> Result<Fingerprint, PairError> {
     let dir = sd.join("nxbridge");
     let paired_path = dir.join("paired.bin");
@@ -99,9 +104,15 @@ pub fn pair(settings: &Settings, sd: &Path) -> Result<Fingerprint, PairError> {
 
     fs::create_dir_all(&dir)?;
     let (cert_path, key_path) = (dir.join("console.crt"), dir.join("console.key"));
-    let console = match (files::read(&cert_path)?, files::read(&key_path)?) {
-        (Some(cert), Some(_)) => Fingerprint::of(&cert),
+    let old_cert = files::read(&cert_path)?;
+    let old = old_cert.clone().zip(files::read(&key_path)?).map(|(cert, key)| Identity::from_der(cert, key));
+    let console = match old {
+        Some(identity) if identity.is_complete() => Fingerprint::of(identity.cert()),
+        // Nobody can have connected to a console with an incomplete one.
         _ => {
+            if let Some(cert) = old_cert {
+                settings.remove_console(Fingerprint::of(&cert))?;
+            }
             let identity = Identity::generate()?;
             files::write(&key_path, identity.key())?;
             files::write(&cert_path, identity.cert())?;

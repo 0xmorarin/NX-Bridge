@@ -2,9 +2,10 @@ CC ?= cc
 CFLAGS := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I../common/include
 
 .PHONY: test clean
-test: build/test_path build/test_server
+test: build/test_path build/test_server build/test_net
 	./build/test_path
 	./build/test_server
+	./build/test_net
 
 build/test_path: test_path.c ../common/source/nxb_path.c ../common/include/nxb_path.h
 	mkdir -p build
@@ -13,6 +14,11 @@ build/test_path: test_path.c ../common/source/nxb_path.c ../common/include/nxb_p
 build/test_server: test_server.c $(wildcard ../common/source/*.c ../common/include/*.h)
 	mkdir -p build
 	$(CC) $(CFLAGS) test_server.c ../common/source/nxb_path.c ../common/source/nxb_server.c -o $@
+
+# The network code of the system module, with stand-ins for the system's headers.
+build/test_net: test_net.c $(wildcard fake/*.h ../sysmodule/source/net.*) ../common/source/nxb_gate.c ../common/include/nxb_gate.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -Ifake -I../sysmodule/source test_net.c ../sysmodule/source/net.c ../common/source/nxb_gate.c -lpthread -o $@
 
 clean:
 	rm -rf build

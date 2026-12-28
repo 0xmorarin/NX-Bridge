@@ -9,6 +9,7 @@
 // One connection at a time, from any address.
 typedef struct {
     int fd;
+    u32 addr;
     u64 deadline;
     u64 last_active;
     // Seconds without data after which the connection is given up. While it is
@@ -25,7 +26,8 @@ void on_tick(void);
 bool net_init(void);
 // Makes net_accept start listening anew, as sleep mode ends all connections.
 void net_reset(void);
-// Waits for a connection, for a few seconds at most.
+// Waits for a connection, for a few seconds at most. While it is in use, others
+// may replace it by the rules in nxb_gate.h, and questions are answered.
 bool net_accept(NetConnection *c, u64 login_limit);
 // Call once the peer is known to be paired.
 void net_trust(NetConnection *c, u64 idle_limit);

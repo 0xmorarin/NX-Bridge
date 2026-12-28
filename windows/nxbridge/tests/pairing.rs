@@ -63,6 +63,48 @@ fn paired_computers_can_connect() {
 }
 
 #[test]
+fn pairing_again_completes_an_interrupted_one() {
+    let _turn = ONE_CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (sd, (_dir, pc)) = (sd_card(), computer());
+    pair(&pc, sd.path()).unwrap();
+    let at = |name: &str| sd.path().join("nxbridge").join(name);
+    let cert = fs::read(at("console.crt")).unwrap();
+    let other_key = {
+        let other = sd_card();
+        pair(&pc, other.path()).unwrap();
+        fs::read(other.path().join("nxbridge/console.key")).unwrap()
+    };
+
+    let interruptions: [&dyn Fn(); 6] = [
+        // New key, old certificate.
+        &|| fs::write(at("console.key"), &other_key).unwrap(),
+        &|| fs::write(at("console.key"), b"").unwrap(),
+        &|| fs::write(at("console.crt"), &cert[..cert.len() / 2]).unwrap(),
+        &|| fs::remove_file(at("console.crt")).unwrap(),
+        &|| fs::remove_file(at("console.key")).unwrap(),
+        &|| fs::remove_file(at("paired.bin")).unwrap(),
+    ];
+    for (i, interrupt) in interruptions.iter().enumerate() {
+        interrupt();
+        let console = pair(&pc, sd.path()).unwrap();
+        assert!(can_connect(&start(&sd), &pc, console), "interruption {i}");
+        assert!(pc.consoles().unwrap().contains(&console));
+    }
+}
+
+#[test]
+fn an_incomplete_identity_of_the_computer_is_replaced() {
+    let ((dir_a, a), (dir_b, b)) = (computer(), computer());
+    let old = a.identity().unwrap();
+    assert_eq!(a.identity().unwrap().cert(), old.cert());
+    b.identity().unwrap();
+    fs::copy(dir_b.path().join("identity.key"), dir_a.path().join("identity.key")).unwrap();
+    let new = a.identity().unwrap();
+    assert!(new.is_complete() && new.cert() != old.cert());
+    assert_eq!(a.identity().unwrap().cert(), new.cert());
+}
+
+#[test]
 fn pairings_can_be_ended() {
     let _turn = ONE_CONSOLE.lock().unwrap_or_else(PoisonError::into_inner);
     let (sd, (_dir_a, a), (_dir_b, b), (_dir_c, c)) = (sd_card(), computer(), computer(), computer());
