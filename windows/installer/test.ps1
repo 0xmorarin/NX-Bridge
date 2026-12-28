@@ -166,6 +166,8 @@ Assert ((Remove-App '/DELETESETTINGS=yes') -eq 0 -and (Test-Path "$outside\setti
 Assert ((Invoke-Program $Setup $silent) -eq 0) 'it is installed again'
 Wait-For { Test-Path "$settings\status" }
 Assert ((Remove-App '/DELETESETTINGS=yes') -eq 0) 'it is removed with its settings'
-Wait-For { -not (Test-Path $settings) }
-Assert (-not (Test-Path $settings) -and -not (Test-Path $app)) 'nothing is left'
+# Windows may need a moment to remove the folder of a program that just ended.
+Wait-For { -not (Test-Path $settings) -and -not (Test-Path $app) }
+$left = Get-ChildItem $settings, $app -Recurse -Force -ErrorAction Ignore | ForEach-Object FullName
+Assert (-not (Test-Path $settings) -and -not (Test-Path $app)) "nothing is left ($left)"
 Assert (Test-Path "$backups\x") 'the backups are kept'
