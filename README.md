@@ -20,9 +20,10 @@ The output is `switch/sysmodule/nx-bridge.nsp`.
 
 ### Windows components
 
-Requires Windows 11 and a current stable Rust toolchain.
+Requires Windows 11, a current stable Rust toolchain with the Visual Studio C++ build tools, and Git Bash.
 
 ```
+sh switch/mbedtls/fetch.sh
 cargo test --manifest-path windows/Cargo.toml
 ```
 

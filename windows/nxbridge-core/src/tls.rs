@@ -48,7 +48,8 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> io::Result<Self> {
-        let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
+        // The console supports no other curve.
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(io::Error::other)?;
         let cert = rcgen::CertificateParams::default().self_signed(&key).map_err(io::Error::other)?;
         Ok(Self { cert: cert.der().to_vec(), key: key.serialize_der() })
     }

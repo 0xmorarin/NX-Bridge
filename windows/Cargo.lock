@@ -127,6 +127,7 @@ version = "0.0.0"
 dependencies = [
  "cc",
  "nxbridge-core",
+ "rustls",
  "sha2",
  "tempfile",
 ]

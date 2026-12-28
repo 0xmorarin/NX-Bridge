@@ -6,3 +6,4 @@ target/
 *.npdm
 *.map
 __pycache__/
+switch/mbedtls/mbedtls-*/

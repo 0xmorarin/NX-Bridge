@@ -1,15 +1,16 @@
 //! Runs the console's protocol code, written in C, against a folder on this
-//! computer. Only for tests: connections are neither encrypted nor checked.
+//! computer. Only for tests.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_int};
 use std::fs::{self, File, ReadDir};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
@@ -78,8 +79,27 @@ struct Stream {
     send: unsafe extern "C" fn(&mut TcpStream, *const u8, usize) -> bool,
 }
 
+impl Default for Stream {
+    fn default() -> Self {
+        Self { ctx: null_mut(), recv, send }
+    }
+}
+
+/// Mirrors `NxbSocket`.
+#[repr(C)]
+struct Socket {
+    ctx: *mut TcpStream,
+    recv: unsafe extern "C" fn(&mut TcpStream, *mut u8, usize) -> c_int,
+    send: unsafe extern "C" fn(&mut TcpStream, *const u8, usize) -> c_int,
+}
+
 #[repr(C)]
 struct Server {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+struct Tls {
     _opaque: [u8; 0],
 }
 
@@ -87,7 +107,16 @@ struct Server {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     fn sim_server_new(platform: *const Platform, first_id: u64) -> *mut Server;
-    fn sim_server_free(server: *mut Server);
+    fn sim_tls_new(
+        cert: *const u8,
+        cert_len: usize,
+        key: *const u8,
+        key_len: usize,
+        peers: *const [u8; 32],
+        peer_count: usize,
+    ) -> *mut Tls;
+    fn nxb_tls_accept(tls: *mut Tls, socket: *const Socket, out: *mut Stream) -> bool;
+    fn nxb_tls_close(tls: *mut Tls);
     fn nxb_server_run(server: *mut Server, stream: *const Stream);
 }
 
@@ -275,6 +304,23 @@ unsafe extern "C" fn send(stream: &mut TcpStream, buf: *const u8, len: usize) ->
     stream.write_all(unsafe { std::slice::from_raw_parts(buf, len) }).is_ok()
 }
 
+unsafe extern "C" fn socket_recv(stream: &mut TcpStream, buf: *mut u8, len: usize) -> c_int {
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf, len) };
+    stream.read(buf).map_or(-1, |n| n as c_int)
+}
+
+unsafe extern "C" fn socket_send(stream: &mut TcpStream, buf: *const u8, len: usize) -> c_int {
+    stream.write(unsafe { std::slice::from_raw_parts(buf, len) }).map_or(-1, |n| n as c_int)
+}
+
+/// What the console needs to know for encrypted connections.
+pub struct Pairing {
+    pub cert: Vec<u8>,
+    pub key: Vec<u8>,
+    /// Fingerprints of the computers that may connect.
+    pub peers: Vec<[u8; 32]>,
+}
+
 /// A console whose SD card is a folder on this computer. It keeps running
 /// until the process ends.
 pub struct Console {
@@ -283,18 +329,28 @@ pub struct Console {
 }
 
 impl Console {
+    /// Accepts anyone, without encryption.
     pub fn start(root: &Path, first_id: u64) -> io::Result<Self> {
+        Self::run(root, first_id, None)
+    }
+
+    /// Accepts only paired computers.
+    pub fn start_paired(root: &Path, first_id: u64, pairing: Pairing) -> io::Result<Self> {
+        Self::run(root, first_id, Some(pairing))
+    }
+
+    fn run(root: &Path, first_id: u64, pairing: Option<Pairing>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let knobs = Arc::new(Knobs { free: AtomicU64::new(32 << 30), decay: AtomicBool::new(false) });
         let host =
             Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };
-        thread::spawn(move || serve(&listener, host, first_id));
+        thread::spawn(move || serve(&listener, host, first_id, pairing.as_ref()));
         Ok(Self { addr, knobs })
     }
 }
 
-fn serve(listener: &TcpListener, mut host: Host, first_id: u64) {
+fn serve(listener: &TcpListener, mut host: Host, first_id: u64, pairing: Option<&Pairing>) {
     let platform = Platform {
         ctx: &raw mut host,
         stat,
@@ -315,10 +371,26 @@ fn serve(listener: &TcpListener, mut host: Host, first_id: u64) {
     };
     let server = unsafe { sim_server_new(&platform, first_id) };
     assert!(!server.is_null());
-    for mut stream in listener.incoming().flatten() {
-        let _ = stream.set_nodelay(true);
-        let stream = Stream { ctx: &raw mut stream, recv, send };
-        unsafe { nxb_server_run(server, &stream) };
+    let tls = pairing.map(|p| unsafe {
+        let (cert, key, peers) = (&p.cert, &p.key, &p.peers);
+        sim_tls_new(cert.as_ptr(), cert.len(), key.as_ptr(), key.len(), peers.as_ptr(), peers.len())
+    });
+    assert!(tls.is_none_or(|t| !t.is_null()), "the identity is not usable");
+    for mut tcp in listener.incoming().flatten() {
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+        let Some(tls) = tls else {
+            let stream = Stream { ctx: &raw mut tcp, ..Default::default() };
+            unsafe { nxb_server_run(server, &stream) };
+            continue;
+        };
+        let socket = Socket { ctx: &raw mut tcp, recv: socket_recv, send: socket_send };
+        let mut stream = Stream::default();
+        unsafe {
+            if nxb_tls_accept(tls, &socket, &mut stream) {
+                nxb_server_run(server, &stream);
+            }
+            nxb_tls_close(tls);
+        }
     }
-    unsafe { sim_server_free(server) };
 }

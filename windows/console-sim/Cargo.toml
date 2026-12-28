@@ -13,4 +13,5 @@ cc = "1"
 
 [dev-dependencies]
 nxbridge-core = { path = "../nxbridge-core" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tempfile = "3"
