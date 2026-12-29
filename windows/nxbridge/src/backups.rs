@@ -5,7 +5,7 @@
 //!   each save, and `end`.
 //! - `back-up <console> <save>` is answered by lines with the progress, and at
 //!   last `done <folder>`. Going away meanwhile cancels it.
-//! - `restore <console> <1 to back up first, or 0> <folder>`, which no released
+//! - `restore-save <console> <1 to back up first, or 0> <folder>`, which no released
 //!   program knows, is answered by lines with the progress, and at last `restored
 //!   changed` or `restored same`.
 //! - `traffic <console>` is answered by the number of bytes that were received and
@@ -341,7 +341,7 @@ impl BackupService {
                 writeln!(out, "done {}", folder.display())?;
             }
             #[cfg(feature = "restoring")]
-            Some("restore") => self.restore(console, &mut client, &mut words, out)?,
+            Some("restore-save") => self.restore(console, &mut client, &mut words, out)?,
             _ => return Err(nonsense()),
         }
         Ok(())

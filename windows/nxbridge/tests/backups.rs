@@ -278,7 +278,7 @@ fn another_program_puts_a_backup_back() {
         let restore = |is_backed_up| {
             let mut told = Vec::new();
             let result =
-                client.restore(setup.id, &folder, is_backed_up, |done, total| told.push((done, total)));
+                client.restore_save(setup.id, &folder, is_backed_up, |done, total| told.push((done, total)));
             assert!(told.is_sorted(), "{told:?}");
             result
         };
@@ -296,11 +296,11 @@ fn another_program_puts_a_backup_back() {
         let backups = setup.backups();
         assert_eq!(backups.len(), 2);
         let before = backups.iter().find(|b| **b != folder).unwrap();
-        assert_eq!(client.restore(setup.id, before, false, |_, _| ()), Ok(true));
+        assert_eq!(client.restore_save(setup.id, before, false, |_, _| ()), Ok(true));
         assert_eq!(fs::read(&file).unwrap(), b"newest");
 
         let same = |why: SaveProblem, folder: &std::path::Path| {
-            assert_eq!(client.restore(setup.id, folder, true, |_, _| ()), Err(why));
+            assert_eq!(client.restore_save(setup.id, folder, true, |_, _| ()), Err(why));
             assert_eq!(fs::read(&file).unwrap(), b"newest");
             assert_eq!(setup.backups().len(), 2);
         };

@@ -99,7 +99,7 @@ impl Restores {
                 context.request_repaint();
             };
             let progress = |done, total| set(Phase::Running(done, total));
-            let result = BackupClient::default().restore(console, &backup, is_backed_up, progress);
+            let result = BackupClient::default().restore_save(console, &backup, is_backed_up, progress);
             set(Phase::Done(result));
         });
     }

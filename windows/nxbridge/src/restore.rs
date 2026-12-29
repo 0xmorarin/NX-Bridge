@@ -74,14 +74,14 @@ impl BackupClient {
     ///
     /// Unless the problem is [`SaveProblem::Unknown`], the save is as before after
     /// one. `progress` gets the bytes sent and their total from time to time.
-    pub fn restore(
+    pub fn restore_save(
         &self,
         console: Fingerprint,
         folder: &Path,
         is_backed_up: bool,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<bool, SaveProblem> {
-        let request = format!("restore {console:?} {} {}", u8::from(is_backed_up), folder.display());
+        let request = format!("restore-save {console:?} {} {}", u8::from(is_backed_up), folder.display());
         let mut answer = self.ask(&request)?;
         loop {
             let line = Self::next(&mut answer).map_err(|e| match e {
