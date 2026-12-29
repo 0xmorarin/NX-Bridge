@@ -348,6 +348,9 @@ impl Sending {
             // knows that unless it was restarted. Then only the content can tell.
             Err(RemoteError::NotFound) if tries > 1 => Some(self.confirm(remote)?),
             Err(RemoteError::Disconnected) => return Err(RemoteError::Unknown.into()),
+            // It was put in place, but then the console did not find it there as
+            // it should be.
+            Ok(None) => Some(self.confirm(remote).map_err(|_| RemoteError::Unknown)?),
             result => result?,
         };
         Ok(Report { len: self.len, sha256: self.whole.clone().finalize().into() })
@@ -377,16 +380,10 @@ impl Sending {
     }
 
     /// What is known of the file after the commit.
-    pub fn known<S: Store>(self, remote: &mut S) -> Result<Known, RemoteError> {
+    pub fn known(self) -> Result<Known, RemoteError> {
         match self.stored {
             Some(meta) if meta.len == self.len => Ok(Known { version: meta.version, ..self.content() }),
-            Some(_) => Err(RemoteError::Changed),
-            // The console could not tell which version it is. By now it could be
-            // someone else's.
-            None => {
-                let found = Known::read(remote, &self.path, self.max_retries)?;
-                if found.has_same_content(&self.content()) { Ok(found) } else { Err(RemoteError::Changed) }
-            }
+            _ => Err(RemoteError::Changed),
         }
     }
 

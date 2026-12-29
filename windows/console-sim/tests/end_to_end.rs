@@ -744,10 +744,57 @@ fn an_old_version_goes_only_after_the_new_one_is_seen() {
                 fs::write(to, b"something else").unwrap();
             }
         }));
+        match go() {
+            Err(RemoteError::Failed(why)) if is_move => assert!(why.contains("was moved"), "{why}"),
+            result => assert_eq!(result, Err(RemoteError::Unknown)),
+        }
+        let kept = [('R', "/f".into(), Some(b"its".into())), kept];
+        assert_eq!(trash_of(b.sd.path()), kept);
+        assert!(!at("nxbridge/replacing").exists());
+        // The old one cannot be deleted: it stays there too.
+        fs::write(at("g"), b"new").unwrap();
+        let knobs = b.console.knobs.clone();
+        *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(move |is_done, _, to| {
+            if is_done && to.ends_with("f") {
+                knobs.changes.store(0, Ordering::SeqCst);
+            }
+        }));
         go().unwrap();
-        assert_eq!(trash_of(b.sd.path()), [('R', "/f".into(), Some(b"its".into())), kept]);
+        b.console.knobs.changes.store(u64::MAX, Ordering::SeqCst);
+        *b.console.knobs.on_move.lock().unwrap() = None;
+        assert_eq!(fs::read(at("f")).unwrap(), b"new");
+        fs::write(at("g"), b"new").unwrap();
+        go().unwrap();
+        let mut all = trash_of(b.sd.path());
+        all.retain(|item| !kept.contains(item));
+        assert_eq!(all, [('R', "/f".into(), Some(b"something else".into()))]);
         assert!(!at("nxbridge/replacing").exists());
     }
+}
+
+#[test]
+fn what_took_the_place_of_a_new_file_is_never_replaced_unseen() {
+    let b = Bench::new();
+    let mut c = b.client();
+    let file = b.sd.path().join("f");
+    fs::write(&file, b"old").unwrap();
+    let old = Known::read(&mut c, "/f", 0).unwrap();
+    // Right after the new one is in place, and as long as it: the length does not
+    // tell them apart.
+    *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(|is_done, _, to| {
+        if is_done && to.ends_with("f") {
+            fs::write(to, b"its").unwrap();
+        }
+    }));
+    let mut sending = Sending::begin(&mut c, "/f", 3, 0, Some(old), 0).unwrap();
+    sending.append(&mut c, b"new").unwrap();
+    while sending.prepare(&mut c).unwrap() {}
+    sending.commit(&mut c).unwrap();
+    let known = sending.known().unwrap();
+    *b.console.knobs.on_move.lock().unwrap() = None;
+    let result = replace(&mut c, &b.source(b"newer"), "/f", &known, 0);
+    assert!(matches!(result, Err(UploadError::Remote(RemoteError::Changed))));
+    assert_eq!(fs::read(&file).unwrap(), b"its");
 }
 
 #[test]

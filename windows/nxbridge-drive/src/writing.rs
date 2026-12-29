@@ -793,7 +793,7 @@ impl Drafts {
         }
         let (_, done) = sending.take().expect("it was just committed");
         let content = done.content();
-        lock(tree).change(|r, _| done.known(r)).map_err(|e| {
+        done.known().map_err(|e| {
             state.unsure = Some((state.changes, content));
             // It was stored, but by now nobody knows what is there.
             if e == RemoteError::Changed { e.into() } else { RemoteError::Unknown.into() }

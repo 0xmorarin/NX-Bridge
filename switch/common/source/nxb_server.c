@@ -585,7 +585,7 @@ static bool swap(NxbServer *s, const char *old, uint64_t old_version, const char
     const NxbPlatform *p = s->platform;
     uint8_t raw[NXB_DIGEST_LEN + 8];
     uint64_t id = 0;
-    bool is_changed = false;
+    bool is_changed = false, is_seen = false;
 
     NxbFsResult r = trash_prepare(s, old, 'R', &id);
     if (r != NxbFs_Ok)
@@ -608,14 +608,21 @@ static bool swap(NxbServer *s, const char *old, uint64_t old_version, const char
     }
     if (r == NxbFs_Ok && !is_changed) {
         r = from == NULL ? p->temp_commit(p->ctx, to) : p->rename(p->ctx, from == old ? item.text : from, to);
-        if (r == NxbFs_Ok && from != old && p->stat(p->ctx, to, &info) == NxbFs_Ok && !info.is_dir &&
-            (from == NULL ? info.len == s->upload_len : info.version == version))
+        is_seen = r == NxbFs_Ok && from != old && p->stat(p->ctx, to, &info) == NxbFs_Ok && !info.is_dir &&
+                  (from == NULL ? info.len == s->upload_len : info.version == version);
+        // If this fails, it stays in the trash.
+        if (is_seen)
             p->remove(p->ctx, item.text);
     }
     recover(s);
     if (is_changed)
         return fail(s, Status_Changed, "");
-    return r == NxbFs_Ok || fail_fs(s, r);
+    if (r != NxbFs_Ok)
+        return fail_fs(s, r);
+    // What was uploaded is known well enough to be looked for by the one who sent it.
+    // The other status for this would mean that nothing was done.
+    return is_seen || from == NULL || from == old ||
+           fail(s, Status_Failed, "the file was moved, but then it was not there as it should be");
 }
 
 #define MOVE_IS_DIR 1
