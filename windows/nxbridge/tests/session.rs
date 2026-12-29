@@ -480,7 +480,8 @@ fn a_console_that_refuses_changes_has_a_read_only_drive() {
     let sd = f._dirs.0.path();
     let console = Console::start_with_saves(sd, Some(pairing_on(sd)), Default::default()).unwrap();
     let identity = f.settings.identity().unwrap();
-    let client = Client::new(TlsConnector::new(console.addr, f.id, &identity, PATIENCE).unwrap());
+    let mut client = Client::new(TlsConnector::new(console.addr, f.id, &identity, PATIENCE).unwrap());
+    client.reconnect().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let unsaved = UnsavedFiles::open_in(dir.path().into());
     let (_drive, place) = mount_writable(&f.settings, f.id, client, None, &unsaved, |_| ()).unwrap();
