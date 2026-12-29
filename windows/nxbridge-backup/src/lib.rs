@@ -12,6 +12,8 @@ mod names;
 mod restore;
 mod store;
 mod system;
+#[cfg(feature = "restoring")]
+mod target;
 
 pub use console::ConsoleSave;
 pub use create::{BackupError, Options, SaveSource};
@@ -21,3 +23,5 @@ pub use nxbridge_core::{Environment, SaveKind as Kind};
 pub use restore::{Opened, RestoreError, Restored, Room, SaveTarget};
 pub use store::{Backup, Damage, Folders, check};
 pub use system::local_time;
+#[cfg(feature = "restoring")]
+pub use target::ConsoleTarget;

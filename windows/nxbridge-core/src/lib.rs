@@ -17,5 +17,8 @@ pub use once::{list_trash, once};
 pub use remote::{
     Digest, Entry, Meta, Move, Page, Remote, RemoteError, Store, Subject, TrashItem, TrashPage, Volume,
 };
-pub use saves::{Environment, MAX_SAVES, SaveId, SaveInfo, SaveKind, Saves, System};
+pub use saves::{
+    ChangeSaves, Environment, MAX_CHANGE, MAX_SAVES, SaveChange, SaveId, SaveInfo, SaveKind, SaveRoom, Saves,
+    System,
+};
 pub use upload::{Known, Sending, UploadError, replace, upload};

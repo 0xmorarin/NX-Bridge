@@ -2,8 +2,8 @@
 
 use std::ffi::{CStr, c_char};
 use std::fs::{self, File};
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::read_full;
@@ -96,6 +96,12 @@ pub struct SimSaves {
     pub opened: u64,
     /// Number of calls that touched files of a save.
     pub calls: u64,
+    /// What is known about changing saves here, as in `NxbRestoreNeeds`.
+    pub proven: u32,
+    /// How often changes were kept.
+    pub commits: u64,
+    /// Whether keeping changes fails, after doing so.
+    pub fails_late: bool,
     /// Runs before each of these calls, with its number.
     pub on_call: Option<Hook>,
 }
@@ -103,11 +109,32 @@ pub struct SimSaves {
 pub(crate) struct Host {
     shared: Arc<Mutex<SimSaves>>,
     entries: Option<Vec<fs::DirEntry>>,
+    /// Whether this is the module that changes saves.
+    is_writer: bool,
+}
+
+/// Where the save is with the changes that were not kept yet.
+fn changed(folder: &Path) -> PathBuf {
+    folder.with_extension("changed")
+}
+
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let to = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy(&entry.path(), &to)?
+        } else {
+            fs::copy(entry.path(), to).map(drop)?
+        }
+    }
+    Ok(())
 }
 
 impl Host {
-    pub(crate) fn new(shared: Arc<Mutex<SimSaves>>) -> Self {
-        Self { shared, entries: None }
+    pub(crate) fn new(shared: Arc<Mutex<SimSaves>>, is_writer: bool) -> Self {
+        Self { shared, entries: None, is_writer }
     }
 
     fn lock(&self) -> MutexGuard<'_, SimSaves> {
@@ -124,7 +151,8 @@ impl Host {
             saves.on_call.get_or_insert(hook);
         }
         let open = saves.open.expect("a save is open");
-        saves.saves[open].folder.clone()
+        let folder = &saves.saves[open].folder;
+        if self.is_writer { changed(folder) } else { folder.clone() }
     }
 
     unsafe fn path(&self, path: *const c_char) -> PathBuf {
@@ -178,6 +206,7 @@ unsafe extern "C" fn save_at(host: &mut Host, at: u32, id: &mut SaveId, size: &m
 }
 
 unsafe extern "C" fn open(host: &mut Host, id: &SaveId) -> SavesResult {
+    let is_writer = host.is_writer;
     let mut saves = host.lock();
     assert!(saves.open.is_none(), "one save at a time");
     assert!(!saves.running.contains(&id.title), "its title is running");
@@ -186,13 +215,23 @@ unsafe extern "C" fn open(host: &mut Host, id: &SaveId) -> SavesResult {
         (i.title, i.user, i.index, i.kind) == (id.title, id.user, id.index, id.kind)
     };
     let Some(found) = saves.saves.iter().position(is_it) else { return SavesResult::NotFound };
+    if is_writer {
+        let folder = &saves.saves[found].folder;
+        copy(folder, &changed(folder)).unwrap();
+    }
     saves.open = Some(found);
     saves.opened += 1;
     SavesResult::Ok
 }
 
 unsafe extern "C" fn close(host: &mut Host) {
-    host.lock().open.take().expect("a save is open");
+    let mut saves = host.lock();
+    let open = saves.open.take().expect("a save is open");
+    // Unless they were kept.
+    let changed = changed(&saves.saves[open].folder);
+    if host.is_writer && changed.exists() {
+        fs::remove_dir_all(changed).unwrap();
+    }
 }
 
 unsafe extern "C" fn revision(host: &mut Host, out: &mut u64) -> SavesResult {
@@ -261,4 +300,74 @@ pub(crate) fn backend(host: &mut Host) -> Backend {
         entries_end,
         read,
     }
+}
+
+/// Mirrors `NxbRestoreRoom`.
+#[repr(C)]
+struct Room {
+    total: u64,
+    step: u64,
+    block: u64,
+}
+
+/// Mirrors `NxbSavesChanges`.
+#[repr(C)]
+pub(crate) struct Changes {
+    proven: u32,
+    room: unsafe extern "C" fn(&mut Host, &mut Room) -> SavesResult,
+    remove: unsafe extern "C" fn(&mut Host, *const c_char) -> SavesResult,
+    make_folder: unsafe extern "C" fn(&mut Host, *const c_char) -> SavesResult,
+    make_file: unsafe extern "C" fn(&mut Host, *const c_char, u64) -> SavesResult,
+    write: unsafe extern "C" fn(&mut Host, *const c_char, u64, *const u8, usize) -> SavesResult,
+    commit: unsafe extern "C" fn(&mut Host) -> SavesResult,
+}
+
+unsafe extern "C" fn room(_: &mut Host, out: &mut Room) -> SavesResult {
+    *out = Room { total: 1 << 20, step: 3 << 18, block: 1 << 14 };
+    SavesResult::Ok
+}
+
+unsafe extern "C" fn remove(host: &mut Host, path: *const c_char) -> SavesResult {
+    let path = unsafe { host.path(path) };
+    answer(if path.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) })
+}
+
+unsafe extern "C" fn make_folder(host: &mut Host, path: *const c_char) -> SavesResult {
+    answer(fs::create_dir(unsafe { host.path(path) }))
+}
+
+unsafe extern "C" fn make_file(host: &mut Host, path: *const c_char, len: u64) -> SavesResult {
+    answer(File::create_new(unsafe { host.path(path) }).and_then(|f| f.set_len(len)))
+}
+
+unsafe extern "C" fn write(
+    host: &mut Host,
+    path: *const c_char,
+    offset: u64,
+    data: *const u8,
+    len: usize,
+) -> SavesResult {
+    let data = unsafe { std::slice::from_raw_parts(data, len) };
+    let path = unsafe { host.path(path) };
+    answer(File::options().write(true).open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(offset))?;
+        f.write_all(data)
+    }))
+}
+
+unsafe extern "C" fn commit(host: &mut Host) -> SavesResult {
+    let changed = host.call();
+    let mut saves = host.lock();
+    let open = saves.open.expect("a save is open");
+    let save = &mut saves.saves[open];
+    fs::remove_dir_all(&save.folder).unwrap();
+    fs::rename(changed, &save.folder).unwrap();
+    save.revision += 1;
+    saves.commits += 1;
+    if saves.fails_late { SavesResult::Failed } else { SavesResult::Ok }
+}
+
+pub(crate) fn changes(host: &mut Host) -> Changes {
+    let proven = host.lock().proven;
+    Changes { proven, room, remove, make_folder, make_file, write, commit }
 }

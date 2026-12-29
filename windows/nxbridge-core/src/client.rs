@@ -5,8 +5,8 @@ use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_fram
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    Digest, Entry, Environment, MAX_SAVES, Meta, Move, Page, Remote, RemoteError, SaveId, SaveInfo, SaveKind,
-    Saves, Store, Subject, System, TrashItem, TrashPage, Volume,
+    ChangeSaves, Digest, Entry, Environment, MAX_SAVES, Meta, Move, Page, Remote, RemoteError, SaveChange,
+    SaveId, SaveInfo, SaveKind, SaveRoom, Saves, Store, Subject, System, TrashItem, TrashPage, Volume,
 };
 
 const STATUS_OK: u16 = 0;
@@ -584,5 +584,30 @@ impl<C: Connect> Saves for Client<C> {
 
     fn close_save(&mut self) -> Result<(), RemoteError> {
         self.request(Kind::SaveClose, Vec::new(), 0..=0).map(drop)
+    }
+}
+
+impl<C: Connect> ChangeSaves for Client<C> {
+    fn begin_changes(&mut self, save: &SaveId, revision: u64) -> Result<SaveRoom, RemoteError> {
+        let payload = [&revision.to_le_bytes()[..], &put_save(save)].concat();
+        let body = self.request(Kind::SaveBegin, payload, 24..=24)?;
+        let mut body = &body[..];
+        let mut number = || take_u64(&mut body).unwrap();
+        Ok(SaveRoom { total: number(), step: number(), block: number() })
+    }
+
+    fn change_save(&mut self, change: SaveChange) -> Result<(), RemoteError> {
+        let (what, path, number, data): (u8, &str, u64, &[u8]) = match change {
+            SaveChange::Remove(path) => (1, path, 0, &[]),
+            SaveChange::MakeFolder(path) => (2, path, 0, &[]),
+            SaveChange::MakeFile(path, len) => (3, path, len, &[]),
+            SaveChange::Write(path, offset, data) => (4, path, offset, data),
+            SaveChange::Commit => (5, "", 0, &[]),
+        };
+        let path_len =
+            u16::try_from(path.len()).map_err(|_| RemoteError::Failed("the path is too long".into()))?;
+        let payload =
+            [&[what][..], &number.to_le_bytes(), &path_len.to_le_bytes(), path.as_bytes(), data].concat();
+        self.request(Kind::SaveChange, payload, 0..=0).map(drop)
     }
 }

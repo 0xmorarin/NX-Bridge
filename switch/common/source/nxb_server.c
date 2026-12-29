@@ -30,7 +30,13 @@ enum {
     Kind_SaveRead = 25,
     Kind_SaveClose = 26,
     Kind_Ticket = 27,
+#ifdef NXB_RESTORE
+    Kind_SaveBegin = 28,
+    Kind_SaveChange = 29,
+    Kind_Last = Kind_SaveChange,
+#else
     Kind_Last = Kind_Ticket,
+#endif
 };
 
 typedef enum {
@@ -1052,9 +1058,33 @@ static bool handle_abort(NxbServer *s)
 }
 
 // The saves are apart from the SD card: other requests, other functions, and
-// none that changes anything.
+// none that changes anything unless built with NXB_RESTORE.
 
 _Static_assert(NXB_SAVES_MAX_DATA + NXB_DIGEST_LEN <= MAX_BODY, "room for all that is answered");
+
+#ifdef NXB_RESTORE
+static void drop_changes(NxbServer *s)
+{
+    if (s->is_changing)
+        s->restore->close(s->restore->ctx);
+    s->is_changing = false;
+}
+#endif
+
+static bool call_saves(NxbServer *s, uint8_t *data, NxbSavesReply *out)
+{
+#ifdef NXB_RESTORE
+    uint32_t op = s->saves_request.op;
+    // What is read while a save is changed has the changes.
+    if (s->is_changing && (op == NxbSavesOp_Dir || op == NxbSavesOp_Read))
+        return s->restore->call(s->restore->ctx, &s->saves_request, NULL, 0, data, out);
+    if (op == NxbSavesOp_Open)
+        drop_changes(s);
+#endif
+    return s->saves != NULL && s->saves->call(s->saves->ctx, &s->saves_request, data, out);
+}
+
+static bool check_saves(NxbServer *s, const NxbSavesReply *out);
 
 // Sends s->saves_request, whose data goes to data. Sets the reply and returns
 // false if it fails.
@@ -1063,8 +1093,13 @@ static bool ask_saves(NxbServer *s, uint32_t op, uint8_t *data, NxbSavesReply *o
     memset(out, 0, sizeof(*out));
     s->saves_request.version = NXB_SAVES_VERSION;
     s->saves_request.op = op;
-    if (s->saves == NULL || !s->saves->call(s->saves->ctx, &s->saves_request, data, out))
+    if (!call_saves(s, data, out))
         return fail(s, Status_NoSaves, "");
+    return check_saves(s, out);
+}
+
+static bool check_saves(NxbServer *s, const NxbSavesReply *out)
+{
     switch (out->result) {
     case NxbSaves_Ok:
         if (out->len > NXB_SAVES_MAX_DATA)
@@ -1080,6 +1115,14 @@ static bool ask_saves(NxbServer *s, uint32_t op, uint8_t *data, NxbSavesReply *o
         return fail(s, Status_Refused, "the console could not tell whether the title is running, or which system it runs");
     case NxbSaves_Refused:
         return fail(s, Status_Refused, "the console does not accept this request");
+#ifdef NXB_RESTORE
+    case NxbRestore_Changed:
+        return fail(s, Status_Changed, "");
+    case NxbRestore_NoSpace:
+        return fail(s, Status_NoSpace, "");
+    case NxbRestore_Unproven:
+        return fail(s, Status_Refused, "it has not been shown that this console can restore saves safely");
+#endif
     default:
         return fail(s, Status_Failed, "the console could not read the save");
     }
@@ -1126,17 +1169,22 @@ static bool handle_save_list(NxbServer *s)
     return ok(s, 4 + r.len);
 }
 
-static bool handle_save_open(NxbServer *s)
-{
-    const uint8_t *req = payload(s);
-    NxbSavesReply r;
+#define SAVE_ID_LEN 27
 
-    memset(&s->saves_request, 0, sizeof(s->saves_request));
-    NxbSaveId *id = &s->saves_request.save;
+static void take_save_id(NxbSaveId *id, const uint8_t *req)
+{
     id->title = get_le(req, 8);
     memcpy(id->user, req + 8, 16);
     id->kind = req[24];
     id->index = (uint16_t)get_le(req + 25, 2);
+}
+
+static bool handle_save_open(NxbServer *s)
+{
+    NxbSavesReply r;
+
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    take_save_id(&s->saves_request.save, payload(s));
     if (!ask_saves(s, NxbSavesOp_Open, body(s), &r))
         return false;
     put_le(body(s), r.revision, 8);
@@ -1193,9 +1241,85 @@ static bool handle_save_close(NxbServer *s)
 {
     NxbSavesReply r;
 
+#ifdef NXB_RESTORE
+    if (s->is_changing) {
+        drop_changes(s);
+        return ok(s, 0);
+    }
+#endif
     memset(&s->saves_request, 0, sizeof(s->saves_request));
     return ask_saves(s, NxbSavesOp_Close, body(s), &r) && ok(s, 0);
 }
+
+#ifdef NXB_RESTORE
+#define CHANGE_FIXED_LEN 11
+_Static_assert(CHANGE_FIXED_LEN + NXB_PATH_MAX + NXB_SAVES_MAX_DATA <= NXB_MAX_PAYLOAD, "room for all that is written");
+
+// Payload: revision, save.
+static bool handle_save_begin(NxbServer *s)
+{
+    NxbSavesReply r = {0};
+    NxbRestoreRoom room;
+
+    if (s->saves == NULL || s->restore == NULL)
+        return fail(s, Status_NoSaves, "");
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    s->saves_request.version = NXB_SAVES_VERSION;
+    s->saves_request.op = NxbRestoreOp_Begin;
+    s->saves_request.offset = get_le(payload(s), 8);
+    take_save_id(&s->saves_request.save, payload(s) + 8);
+    // The system lets only one of them use a save at a time.
+    drop_changes(s);
+    s->saves->close(s->saves->ctx);
+    s->is_changing = true;
+    bool is_there = s->restore->call(s->restore->ctx, &s->saves_request, NULL, 0, body(s), &r);
+    if (is_there && r.result == NxbSaves_Ok && r.len == sizeof(room)) {
+        memcpy(&room, body(s), sizeof(room));
+        put_le(body(s), room.total, 8);
+        put_le(body(s) + 8, room.step, 8);
+        put_le(body(s) + 16, room.block, 8);
+        return ok(s, 24);
+    }
+    drop_changes(s);
+    if (!is_there)
+        return fail(s, Status_NoSaves, "");
+    return check_saves(s, &r) && fail_fs(s, NxbFs_Failed);
+}
+
+// Payload: what to do (1 to remove, 2 for a folder, 3 for a file, 4 to write, 5 to
+// commit), length or offset, length of the path in 2 bytes, path, data.
+static bool handle_save_change(NxbServer *s)
+{
+    const uint8_t *req = payload(s);
+    size_t path_len = (size_t)get_le(req + 9, 2), data_len = s->len - CHANGE_FIXED_LEN;
+    NxbSavesReply r = {0};
+
+    // Without the changes before it, it must not be carried out.
+    if (!s->is_changing)
+        return fail(s, Status_Changed, "");
+    if (req[0] == 0 || req[0] > NxbRestoreOp_Commit - NxbRestoreOp_Begin || path_len > data_len ||
+        path_len > NXB_PATH_MAX || data_len - path_len > NXB_SAVES_MAX_DATA ||
+        memchr(req + CHANGE_FIXED_LEN, '\0', path_len) != NULL) {
+        drop_changes(s);
+        return fail(s, Status_Refused, "the console does not accept this request");
+    }
+    data_len -= path_len;
+    memset(&s->saves_request, 0, sizeof(s->saves_request));
+    s->saves_request.version = NXB_SAVES_VERSION;
+    s->saves_request.op = NxbRestoreOp_Begin + req[0];
+    s->saves_request.offset = get_le(req + 1, 8);
+    s->saves_request.len = (uint32_t)data_len;
+    memcpy(s->saves_request.path, req + CHANGE_FIXED_LEN, path_len);
+    bool is_there = s->restore->call(s->restore->ctx, &s->saves_request, req + CHANGE_FIXED_LEN + path_len, data_len,
+                                     NULL, &r);
+    // After any failure nothing may be kept.
+    if (!is_there || r.result != NxbSaves_Ok || s->saves_request.op == NxbRestoreOp_Commit)
+        drop_changes(s);
+    if (!is_there)
+        return fail(s, Status_NoSaves, "");
+    return check_saves(s, &r) && ok(s, 0);
+}
+#endif
 
 // Requests that must not be carried out twice start with a ticket. It is good for
 // one of them.
@@ -1264,11 +1388,15 @@ static const struct {
     [Kind_Digest] = {handle_digest, 20, NXB_MAX_PAYLOAD, false},
     [Kind_SaveInfo] = {handle_save_info, 0, 0, false},
     [Kind_SaveList] = {handle_save_list, 4, 4, false},
-    [Kind_SaveOpen] = {handle_save_open, 27, 27, false},
+    [Kind_SaveOpen] = {handle_save_open, SAVE_ID_LEN, SAVE_ID_LEN, false},
     [Kind_SaveDir] = {handle_save_dir, 4, NXB_MAX_PAYLOAD, false},
     [Kind_SaveRead] = {handle_save_read, 20, NXB_MAX_PAYLOAD, false},
     [Kind_SaveClose] = {handle_save_close, 0, 0, false},
     [Kind_Ticket] = {handle_ticket, 0, 0, false},
+#ifdef NXB_RESTORE
+    [Kind_SaveBegin] = {handle_save_begin, 8 + SAVE_ID_LEN, 8 + SAVE_ID_LEN, false},
+    [Kind_SaveChange] = {handle_save_change, CHANGE_FIXED_LEN, NXB_MAX_PAYLOAD, false},
+#endif
 };
 
 // Receives a request. Returns its kind, or 0 if the connection must end.
@@ -1338,6 +1466,9 @@ void nxb_server_run(NxbServer *s, const NxbStream *stream)
         }
     }
     dir_end(s);
+#ifdef NXB_RESTORE
+    drop_changes(s);
+#endif
     if (s->saves != NULL)
         s->saves->close(s->saves->ctx);
 }

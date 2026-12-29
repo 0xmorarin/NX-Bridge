@@ -52,9 +52,9 @@ MODULES = {
 # lists of services and system calls.
 SERVICES = re.compile(r"^(fs|pm|spl|ns|ncm|acc|bpc|bsd|socket|nifm|ssl|usb|ldr|ro|set|i2c|gpio|psc|es|lr)[a-z]*[A-Z]")
 
-# What changes the SD card, apart from the module's own log. It stays out until it
-# has been checked on a console.
-CHANGES = re.compile(r"^(sd_(temp|create|rename|save|remove)|fsFs(Rename|DeleteDirectory|CleanDirectory))")
+# What changes the SD card, apart from the module's own log, or passes changes of
+# saves on. It stays out until it has been checked on a console.
+CHANGES = re.compile(r"^(handle_save_(begin|change)|sd_(temp|create|rename|save|remove)|fsFs(Rename|DeleteDirectory|CleanDirectory))")
 
 
 def read_npdm(data):

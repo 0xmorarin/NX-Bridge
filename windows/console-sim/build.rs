@@ -24,7 +24,8 @@ fn main() {
     let common = "../../switch/common";
     let tls = "../../switch/tls";
     let reader = "../../switch/savereader/source";
-    for path in [common, tls, reader, "../../switch/mbedtls", "src/shim.c"] {
+    let writer = "../../switch/savewriter/source";
+    for path in [common, tls, reader, writer, "../../switch/mbedtls", "src/shim.c"] {
         println!("cargo::rerun-if-changed={path}");
     }
 
@@ -33,9 +34,12 @@ fn main() {
     ours.include(format!("{common}/include"))
         .include(tls)
         .include(reader)
+        .include(writer)
+        .define("NXB_RESTORE", None)
         .file(format!("{common}/source/nxb_path.c"))
         .file(format!("{common}/source/nxb_server.c"))
-        .file(format!("{reader}/reader.c"))
+        // Contains the reader too.
+        .file(format!("{writer}/writer.c"))
         .file(format!("{tls}/nxb_tls.c"))
         .file("src/shim.c")
         .warnings_into_errors(true)

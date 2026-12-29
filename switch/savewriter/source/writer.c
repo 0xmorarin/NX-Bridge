@@ -123,7 +123,7 @@ static NxbSavesResult change(NxbSaveWriter *w, const uint8_t *data, size_t len)
     case NxbRestoreOp_MakeFolder:
         return w->changes->make_folder(ctx, q->path);
     default:
-        strcpy(w->file, q->path);
+        memcpy(w->file, q->path, sizeof(w->file));
         w->file_len = q->offset;
         w->file_done = 0;
         return w->changes->make_file(ctx, q->path, q->offset);

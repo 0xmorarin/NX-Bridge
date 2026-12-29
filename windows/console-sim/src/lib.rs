@@ -115,7 +115,13 @@ struct Tls {
 // The code in C only passes these pointers on.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn sim_server_new(platform: *const Platform, first_id: u64, saves: *const saves::Backend) -> *mut Server;
+    fn sim_server_new(
+        platform: *const Platform,
+        first_id: u64,
+        saves: *const saves::Backend,
+        restore: *const saves::Backend,
+        changes: *const saves::Changes,
+    ) -> *mut Server;
     fn sim_tls_new(
         cert: *const u8,
         cert_len: usize,
@@ -533,10 +539,13 @@ fn serve(
         hash_update,
         hash_end,
     };
-    let mut saves = saves.map(saves::Host::new);
-    let backend = saves.as_mut().map(saves::backend);
-    let backend_ptr = backend.as_ref().map_or(null(), |b| &raw const *b);
-    let server = unsafe { sim_server_new(&platform, first_id, backend_ptr) };
+    // One for each of the two modules.
+    let mut hosts = saves.map(|s| (saves::Host::new(s.clone(), false), saves::Host::new(s, true)));
+    let backends = hosts.as_mut().map(|(r, w)| (saves::backend(r), saves::backend(w), saves::changes(w)));
+    let (reader, writer, changes) = backends
+        .as_ref()
+        .map_or((null(), null(), null()), |(r, w, c)| (&raw const *r, &raw const *w, &raw const *c));
+    let server = unsafe { sim_server_new(&platform, first_id, reader, writer, changes) };
     assert!(!server.is_null());
     let tls = pairing.map(|p| unsafe {
         let (cert, key, peers) = (&p.cert, &p.key, &p.peers);

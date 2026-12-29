@@ -6,13 +6,13 @@ use crate::create::SaveSource;
 
 /// A save on a connected console.
 pub struct ConsoleSave<'a, S: Saves> {
-    console: &'a mut S,
-    save: SaveId,
+    pub(crate) console: &'a mut S,
+    pub(crate) save: SaveId,
     system: System,
     /// That of the save when it was last opened on purpose.
-    revision: u64,
+    pub(crate) revision: u64,
     /// The files that were listed since then.
-    files: HashMap<String, Meta>,
+    pub(crate) files: HashMap<String, Meta>,
 }
 
 impl<'a, S: Saves> ConsoleSave<'a, S> {

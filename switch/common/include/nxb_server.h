@@ -5,6 +5,9 @@
 
 #include "nxb_path.h"
 #include "nxb_saves.h"
+#ifdef NXB_RESTORE
+#include "nxb_restore.h"
+#endif
 
 // The console's side of the protocol. It knows nothing about the network or
 // the system: both are reached through the functions below, so the same code
@@ -125,6 +128,12 @@ typedef struct {
     // NULL if this console does not offer saves.
     const NxbSavesPort *saves;
     NxbSavesRequest saves_request;
+#ifdef NXB_RESTORE
+    // NULL if this console does not let saves be changed.
+    const NxbRestorePort *restore;
+    // Whether a save is open there. Then none is open for reading.
+    bool is_changing;
+#endif
 
     // The folder being listed.
     bool dir_open;

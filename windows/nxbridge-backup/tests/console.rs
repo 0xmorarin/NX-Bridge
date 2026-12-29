@@ -51,6 +51,11 @@ fn big() -> Vec<u8> {
 
 impl Setup {
     fn new() -> Self {
+        Self::with(0)
+    }
+
+    /// `proven` as in [`SimSaves`].
+    fn with(proven: u32) -> Self {
         let dir = TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join("sd")).unwrap();
         let make = |name: &str, title, user, kind, index| {
@@ -74,7 +79,7 @@ impl Setup {
         );
         fs::create_dir(list[0].folder.join("nothing")).unwrap();
         write(&list[4].folder, &[("x", b"other")]);
-        let saves = Arc::new(Mutex::new(SimSaves { saves: list, ..SimSaves::default() }));
+        let saves = Arc::new(Mutex::new(SimSaves { saves: list, proven, ..SimSaves::default() }));
         let console = Console::start_with_saves(&dir.path().join("sd"), None, saves.clone()).unwrap();
         let mut client = Client::new(Connector(console.addr));
         client.reconnect().unwrap();
@@ -339,4 +344,202 @@ fn paths_do_not_leave_the_save() {
         assert!(matches!(list, Err(RemoteError::Failed(_))), "{path:?}: {list:?}");
     }
     assert_eq!(setup.saves.lock().unwrap().calls, 0);
+}
+
+#[cfg(feature = "restoring")]
+mod restoring {
+    use nxbridge_backup::{ConsoleTarget, RestoreError, Restored};
+    use nxbridge_core::{ChangeSaves, SaveChange};
+
+    use super::*;
+
+    const ALL: u32 = 63;
+    type Items = BTreeMap<String, Option<Vec<u8>>>;
+
+    fn read(folder: &Path) -> Items {
+        let mut items = Items::new();
+        let mut waiting = vec![folder.to_path_buf()];
+        while let Some(dir) = waiting.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.strip_prefix(folder).unwrap().to_str().unwrap().to_owned();
+                items.insert(name, if path.is_dir() { None } else { Some(fs::read(&path).unwrap()) });
+                if path.is_dir() {
+                    waiting.push(path);
+                }
+            }
+        }
+        items
+    }
+
+    struct Restoring {
+        setup: Setup,
+        backup: std::path::PathBuf,
+        old: Items,
+        now: Items,
+    }
+
+    impl Restoring {
+        /// A save that was changed after it was backed up.
+        fn new(proven: u32) -> Self {
+            let mut setup = Setup::with(proven);
+            let old = read(&setup.dir.path().join("account"));
+            setup.back_up(SAVE).unwrap();
+            let backup = setup.folders().list().unwrap()[0].folder.clone();
+            let save = setup.dir.path().join("account");
+            fs::remove_dir_all(save.join("a")).unwrap();
+            write(&save, &[("main.dat", b"newer"), ("a", b"was a folder"), ("more/x", b"")]);
+            let mut saves = setup.saves.lock().unwrap();
+            saves.saves[0].revision = 2;
+            saves.calls = 0;
+            drop(saves);
+            let now = read(&save);
+            assert_ne!(old, now);
+            Self { setup, backup, old, now }
+        }
+
+        fn restore(&mut self, is_backed_up: bool) -> Result<Restored, RestoreError> {
+            let folders = self.setup.folders();
+            let system = self.setup.client.system().unwrap();
+            let id = Fingerprint([7; 32]);
+            let SaveId { title, user, kind, index } = SAVE;
+            let save = Save { console: id, environment: system.environment, title, kind, user, index };
+            let mut target = ConsoleTarget::new(&mut self.setup.client, id, SAVE, system);
+            folders.restore(save, &mut target, &self.backup, is_backed_up, Options::default(), |_, _| true)
+        }
+
+        fn found(&self) -> Items {
+            read(&self.setup.dir.path().join("account"))
+        }
+
+        fn assert_closed(&self) {
+            assert!(self.setup.saves.lock().unwrap().open.is_none(), "the save stays open");
+            assert!(!self.setup.dir.path().join("account.changed").exists());
+        }
+    }
+
+    #[test]
+    fn a_backup_is_restored_completely() {
+        for is_backed_up in [true, false] {
+            let mut r = Restoring::new(ALL);
+            let restored = r.restore(is_backed_up).unwrap();
+            assert_eq!((restored.before.is_some(), restored.is_changed), (is_backed_up, true));
+            assert_eq!(r.found(), r.old);
+            r.assert_closed();
+            r.setup.assert_backups(1 + usize::from(is_backed_up));
+            if let Some(before) = restored.before {
+                // What was there before can be had back.
+                r.backup = before;
+                r.restore(false).unwrap();
+                assert_eq!(r.found(), r.now);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_changed_unless_all_was_shown() {
+        for proven in std::iter::once(0).chain((0..6).map(|bit| ALL & !(1 << bit))) {
+            let mut r = Restoring::new(proven);
+            let result = r.restore(false);
+            assert!(matches!(result, Err(RestoreError::Remote(RemoteError::Failed(_)))), "{result:?}");
+            assert_eq!(r.found(), r.now);
+            assert_eq!(r.setup.saves.lock().unwrap().commits, 0);
+            r.assert_closed();
+        }
+    }
+
+    /// Whatever happens at whichever moment, the save has either all of the backup or
+    /// what was in it.
+    fn assert_never_in_part(event: fn(&mut SimSaves)) {
+        let (mut failed, mut done) = (0, 0);
+        for at in 1.. {
+            let mut r = Restoring::new(ALL);
+            r.setup.saves.lock().unwrap().on_call = Some(Box::new(move |n, saves| {
+                if n == at {
+                    event(saves);
+                }
+            }));
+            let result = r.restore(false);
+            let (calls, commits) = {
+                let saves = r.setup.saves.lock().unwrap();
+                (saves.calls, saves.commits)
+            };
+            assert!(commits <= 1);
+            assert_eq!(r.found(), if commits == 1 { r.old.clone() } else { r.now.clone() }, "call {at}");
+            let is_told = !matches!(result, Ok(_) | Err(RestoreError::Unknown { .. }));
+            assert_eq!(is_told, commits == 0, "call {at}: {result:?}");
+            r.assert_closed();
+            *(if commits == 0 { &mut failed } else { &mut done }) += 1;
+            if calls < at {
+                break;
+            }
+        }
+        assert!(failed > 10 && done > 1, "{failed} {done}");
+    }
+
+    #[test]
+    fn starting_the_title_never_leaves_a_part() {
+        assert_never_in_part(|s| s.running.push(GAME));
+    }
+
+    #[test]
+    fn sleep_never_leaves_a_part() {
+        assert_never_in_part(|s| s.slept += 60_000);
+    }
+
+    #[test]
+    fn a_restart_never_leaves_a_part() {
+        assert_never_in_part(|s| {
+            s.run += 1;
+            s.slept += 60_000;
+        });
+    }
+
+    #[test]
+    fn another_change_never_leaves_a_part() {
+        assert_never_in_part(|s| s.saves[0].revision += 1);
+    }
+
+    #[test]
+    fn only_the_save_tells_whether_it_was_restored() {
+        let mut r = Restoring::new(ALL);
+        r.setup.saves.lock().unwrap().fails_late = true;
+        assert!(r.restore(false).unwrap().is_changed);
+        assert_eq!(r.found(), r.old);
+    }
+
+    #[test]
+    fn changes_are_lost_with_their_session() {
+        let begin = |r: &mut Restoring| {
+            r.setup.client.begin_changes(&SAVE, 2).unwrap();
+            r.setup.client.change_save(SaveChange::Remove("/main.dat")).unwrap();
+        };
+        let mut r = Restoring::new(ALL);
+        let ends: [fn(&mut Client<Connector>); 6] = [
+            |c| c.reconnect().unwrap(),
+            |c| c.close_save().unwrap(),
+            |c| assert_eq!(c.open_save(&SAVE), Ok(2)),
+            |c| assert!(c.begin_changes(&SAVE, 2).is_ok()),
+            // Any change that fails.
+            |c| assert_eq!(c.change_save(SaveChange::Remove("/missing")), Err(RemoteError::NotFound)),
+            |c| assert!(c.change_save(SaveChange::MakeFolder("/../x")).is_err()),
+        ];
+        for (i, end) in ends.into_iter().enumerate() {
+            begin(&mut r);
+            end(&mut r.setup.client);
+            assert_eq!(r.found(), r.now);
+            if i != 3 {
+                let late = r.setup.client.change_save(SaveChange::Commit);
+                assert_eq!(late, Err(RemoteError::Changed), "{i}");
+            }
+            r.setup.client.close_save().unwrap();
+            assert_eq!(r.found(), r.now);
+            r.assert_closed();
+        }
+        // It is not as expected any more.
+        assert_eq!(r.setup.client.begin_changes(&SAVE, 1), Err(RemoteError::Changed));
+        r.setup.saves.lock().unwrap().running = vec![GAME];
+        assert_eq!(r.setup.client.begin_changes(&SAVE, 2), Err(RemoteError::Busy));
+        assert_eq!(r.setup.saves.lock().unwrap().commits, 0);
+    }
 }

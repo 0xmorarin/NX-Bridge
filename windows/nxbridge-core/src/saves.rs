@@ -98,3 +98,42 @@ pub trait Saves: Remote {
     ) -> Result<usize, RemoteError>;
     fn close_save(&mut self) -> Result<(), RemoteError>;
 }
+
+/// How much of a save can be changed at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveRoom {
+    /// Content of the whole save.
+    pub total: u64,
+    /// Changes in one step.
+    pub step: u64,
+    /// Everything takes a multiple of this.
+    pub block: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SaveChange<'a> {
+    /// Removes a file or an empty folder.
+    Remove(&'a str),
+    MakeFolder(&'a str),
+    /// All of its length has to be written next.
+    MakeFile(&'a str, u64),
+    /// At most [`MAX_CHANGE`] bytes, right after those before.
+    Write(&'a str, u64, &'a [u8]),
+    /// Keeps all changes and closes the save. After an error, nobody can tell
+    /// whether it happened until the save is read again.
+    Commit,
+}
+
+/// Most data in one [`SaveChange::Write`].
+pub const MAX_CHANGE: usize = 32 * 1024;
+
+/// Consoles that let saves be changed. No released one does.
+///
+/// Reading sees the changes. They are lost with the connection, after any change
+/// that fails, and when a save is opened or closed.
+pub trait ChangeSaves: Saves {
+    /// Opens a save for changes in place of the one that was open, if it still has
+    /// this revision.
+    fn begin_changes(&mut self, save: &SaveId, revision: u64) -> Result<SaveRoom, RemoteError>;
+    fn change_save(&mut self, change: SaveChange) -> Result<(), RemoteError>;
+}

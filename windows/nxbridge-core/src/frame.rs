@@ -50,10 +50,13 @@ pub enum Kind {
     SaveRead = 25,
     SaveClose = 26,
     Ticket = 27,
+    /// These two only exist on consoles that were built for tests.
+    SaveBegin = 28,
+    SaveChange = 29,
 }
 
 impl Kind {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 29] = [
         Self::Hello,
         Self::Ping,
         Self::Stat,
@@ -81,6 +84,8 @@ impl Kind {
         Self::SaveRead,
         Self::SaveClose,
         Self::Ticket,
+        Self::SaveBegin,
+        Self::SaveChange,
     ];
 
     fn from_byte(b: u8) -> Option<Self> {

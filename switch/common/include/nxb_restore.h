@@ -5,7 +5,7 @@
 // It understands NxbSavesOp_Info, Dir, Read and Close too. Dir and Read see the
 // save with its changes. Close drops them.
 //
-// Not part of any release. Nothing calls it yet.
+// Not part of any release. The protocol only reaches it if built with NXB_RESTORE.
 
 #define NXB_RESTORE_SERVICE "nxb:rest"
 
@@ -64,3 +64,15 @@ typedef struct {
     uint64_t step;  // Changes in one step.
     uint64_t block; // Everything takes a multiple of this.
 } NxbRestoreRoom;
+
+// How the protocol reaches it.
+typedef struct {
+    void *ctx;
+    // As in NxbSavesPort. len bytes at in come with the request, and must not be
+    // used after returning. data is NULL for changes, which give none. Never asks
+    // twice, as nobody can tell whether a request without an answer was carried out.
+    bool (*call)(void *ctx, const NxbSavesRequest *request, const void *in, size_t len, void *data,
+                 NxbSavesReply *reply);
+    // Ends the use, which drops changes that were not committed.
+    void (*close)(void *ctx);
+} NxbRestorePort;
