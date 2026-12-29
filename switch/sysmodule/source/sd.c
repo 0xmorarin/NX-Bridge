@@ -202,6 +202,28 @@ static void sd_hash_end(void *ctx, uint8_t out[NXB_DIGEST_LEN])
     sha256ContextGetHash(&g_hash, out);
 }
 
+#ifdef NXB_SD_WRITE
+// Whether the computer noted that this card has FAT32, which is all that changes
+// have been tried with. The system does not tell. The size shows whether the note
+// is about the card as it is now.
+bool sd_may_change(void)
+{
+    char text[24];
+    u64 noted = 0;
+    s64 total = 0;
+    size_t len = sd_load(NXB_INTERNAL_DIR "/fat32", text, sizeof(text));
+
+    if (len == 0 || len > 19)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] < '0' || text[i] > '9')
+            return false;
+        noted = noted * 10 + (u64)(text[i] - '0');
+    }
+    return R_SUCCEEDED(fsFsGetTotalSpace(&g_sd, "/", &total)) && total > 0 && (u64)total == noted;
+}
+#endif
+
 const NxbPlatform SD_PLATFORM = {
     .stat = sd_stat,
     .volume = sd_volume,

@@ -149,6 +149,8 @@ pub fn pair(settings: &Settings, sd: &Path) -> Result<Fingerprint, PairError> {
             Fingerprint::of(identity.cert())
         }
     };
+    #[cfg(feature = "writing")]
+    crate::cards::note_system(sd)?;
     settings.add_console(console)?;
     if !known {
         paired.extend_from_slice(&own.0);

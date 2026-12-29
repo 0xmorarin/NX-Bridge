@@ -269,7 +269,8 @@ Result fsFsGetFileTimeStampRaw(FsFileSystem *fs, const char *path, FsTimeStampRa
     return 0;
 }
 
-Result fsFsGetTotalSpace(FsFileSystem *fs, const char *path, s64 *out) { (void)fs, (void)path; *out = 1 << 20; return 0; }
+static s64 g_total = 1 << 20;
+Result fsFsGetTotalSpace(FsFileSystem *fs, const char *path, s64 *out) { (void)fs, (void)path; *out = g_total; return g_total < 0 ? FAULT : 0; }
 Result fsFsGetFreeSpace(FsFileSystem *fs, const char *path, s64 *out) { (void)fs, (void)path; *out = g_space; return 0; }
 
 // Folders are only listed by code that has run on the console.
@@ -354,6 +355,29 @@ static void test_nothing_is_replaced(void)
     assert(P->temp_commit(NULL, "/other") == NxbFs_Ok && holds("/other", "new"));
 }
 
+static void test_only_noted_cards(void)
+{
+    const char *path = NXB_INTERNAL_DIR "/fat32";
+    reset();
+    g_total = 63831015424;
+    assert(!sd_may_change());
+    assert(P->create_dir(NULL, NXB_INTERNAL_DIR) == NxbFs_Ok);
+    // Those of another card, and nothing that merely starts well.
+    const char *others[] = {"", "63831015425", "6383101542", "63831015424\n", " 63831015424", "638310154240", "-1", "x",
+                            "18446744137540567040"};
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        put(path, others[i]);
+        assert(!sd_may_change());
+        erase(find(path));
+    }
+    put(path, "63831015424");
+    assert(sd_may_change());
+    g_total = 0;
+    assert(!sd_may_change());
+    g_total = -1; // The system does not answer.
+    assert(!sd_may_change());
+}
+
 static void test_lost_card(void)
 {
     char back[4];
@@ -432,6 +456,7 @@ int main(void)
 {
     test_receiving();
     test_nothing_is_replaced();
+    test_only_noted_cards();
     test_lost_card();
     test_space();
     test_moving();

@@ -282,7 +282,17 @@ int main(int argc, char *argv[])
     }
     while (!net_init())
         idle();
+#ifdef NXB_SD_WRITE
+    static NxbPlatform platform;
+    platform = SD_PLATFORM;
+    // The server refuses every change without this.
+    if (!sd_may_change())
+        platform.temp_create = NULL;
+    log_event("changes", now_seconds() - g_start, platform.temp_create != NULL);
+    nxb_server_init(&server, &platform, randomGet64());
+#else
     nxb_server_init(&server, &SD_PLATFORM, randomGet64());
+#endif
     saves_init();
     server.saves = &SAVES_PORT;
 #ifdef NXB_RESTORE

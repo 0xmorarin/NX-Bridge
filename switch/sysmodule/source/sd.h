@@ -14,6 +14,10 @@ size_t sd_load(const char *path, void *buf, size_t size);
 
 // Access for the protocol, read-only unless built with NXB_SD_WRITE.
 extern const NxbPlatform SD_PLATFORM;
+#ifdef NXB_SD_WRITE
+// Whether this card may be changed. If not, SD_PLATFORM must not be used for it.
+bool sd_may_change(void);
+#endif
 
 // Ticks spent on the SD card and on checksums, for the log.
 typedef struct {

@@ -1,3 +1,5 @@
+#[cfg(feature = "writing")]
+use std::io;
 use std::path::Path;
 
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
@@ -14,11 +16,21 @@ pub fn cards() -> Vec<String> {
 }
 
 fn is_card(root: &str) -> bool {
-    let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    let wide = wide(root);
     // Others can take long to answer.
     if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, DRIVE_FIXED | DRIVE_REMOVABLE) {
         return false;
     }
+    system_of(root).is_some_and(|name| is_card_system(&name)) && Path::new(root).join("atmosphere").is_dir()
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// The file system of a drive.
+fn system_of(root: &str) -> Option<String> {
+    let wide = wide(root);
     let mut system = [0u16; 64];
     let null = std::ptr::null_mut();
     let ok = unsafe {
@@ -34,8 +46,35 @@ fn is_card(root: &str) -> bool {
         )
     };
     let len = system.iter().position(|c| *c == 0).unwrap_or(system.len());
-    let system = String::from_utf16_lossy(&system[..len]);
-    ok != 0 && is_card_system(&system) && Path::new(root).join("atmosphere").is_dir()
+    (ok != 0).then(|| String::from_utf16_lossy(&system[..len]))
+}
+
+/// Notes on the card whether the console may change files on it. The console
+/// cannot tell the file system, and changes have only been tried with FAT32. The
+/// size shows whether the note was copied from another card, or is from before the
+/// card was formatted: with exFAT, the same card has another size.
+#[cfg(feature = "writing")]
+pub fn note_system(sd: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut total = 0u64;
+    let null = std::ptr::null_mut();
+    let place = wide(&sd.to_string_lossy());
+    let is_known = unsafe { GetDiskFreeSpaceExW(place.as_ptr(), null, &mut total, null) } != 0;
+    // Only the root of a drive has one.
+    let system = system_of(&sd.to_string_lossy()).filter(|_| is_known);
+    note(sd, system.as_deref(), total)
+}
+
+#[cfg(feature = "writing")]
+fn note(sd: &Path, system: Option<&str>, total: u64) -> io::Result<()> {
+    let path = sd.join("nxbridge/fat32");
+    if system.is_some_and(|name| name.eq_ignore_ascii_case("FAT32")) {
+        return crate::files::write(&path, total.to_string().as_bytes());
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Consoles read no other file systems.
@@ -51,6 +90,24 @@ mod tests {
     fn only_file_systems_of_consoles_count() {
         assert!(is_card_system("FAT32") && is_card_system("exFAT"));
         assert!(!is_card_system("NTFS") && !is_card_system("NXBridge") && !is_card_system(""));
+    }
+
+    #[cfg(feature = "writing")]
+    #[test]
+    fn only_fat32_is_noted() {
+        let sd = tempfile::TempDir::new().unwrap();
+        let path = sd.path().join("nxbridge/fat32");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        for other in [Some("exFAT"), Some("NTFS"), None] {
+            note(sd.path(), Some("FAT32"), 63_831_015_424).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"63831015424");
+            note(sd.path(), other, 63_831_015_424).unwrap();
+            assert!(!path.exists());
+        }
+        // This is no card.
+        note_system(sd.path()).unwrap();
+        assert!(!path.exists());
+        assert!(system_of("C:\\").is_some());
     }
 
     #[test]
