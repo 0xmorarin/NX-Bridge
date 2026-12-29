@@ -128,8 +128,9 @@ impl State {
                 if self.impostor {
                     *done.data.last_mut().unwrap() ^= 1;
                 }
+                let words = [0, done.data.len() as u64, 1, done.modified];
                 self.files.insert(path, (done.data, done.modified));
-                (OK, vec![])
+                (OK, words.map(u64::to_le_bytes).concat())
             }
             Kind::Abort => {
                 self.pending.remove(&int(0));

@@ -27,7 +27,7 @@
 #define NXB_TEMP_PATH NXB_INTERNAL_DIR "/incoming.tmp"
 
 // Files and folders that were deleted, and old versions of files while they are
-// being replaced, which stay if that is not certain to have worked. Each has a
+// being replaced, which stay until the other side has compared the new ones. Each has a
 // folder named after its id, with "item" and "info", which holds 'D' or 'R' and
 // the path where the item was.
 #define NXB_TRASH_DIR NXB_INTERNAL_DIR "/trash"
@@ -156,6 +156,7 @@ typedef struct {
     // The last file that was stored completely, or 0, and what it was then.
     uint64_t committed_id;
     bool committed_known;
+    uint64_t committed_old; // The replaced file in the trash, or 0.
     NxbFileInfo committed;
     char upload_path[NXB_PATH_MAX + 1];
 

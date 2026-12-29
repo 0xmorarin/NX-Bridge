@@ -13,7 +13,7 @@ use std::time::Duration;
 use console_sim::Console;
 use nxbridge_core::{
     Client, Connect, DownloadError, Known, Move, Options, Remote, RemoteError, Sending, Store, Subject,
-    TrashItem, UploadError, download, list, list_trash, once, replace, upload,
+    TrashItem, UploadError, download, list, list_trash, move_over, once, replace, upload,
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -34,6 +34,7 @@ trait Now: Store + Sized {
     fn rename_now(&mut self, from: &str, to: &str) -> Result<(), RemoteError> {
         let what = self.subject(from);
         once(self, 0, |r, ticket| r.rename(ticket, from, what, to, Move::ToFree))
+            .map(|old| assert_eq!(old, None))
     }
     fn create_dir_now(&mut self, path: &str) -> Result<(), RemoteError> {
         once(self, 0, |r, ticket| r.create_dir(ticket, path))
@@ -363,6 +364,14 @@ fn a_read_only_console_stores_nothing() {
     }
     assert_eq!(names(&mut c, "/"), HashSet::new());
     assert!(sd.path().join("nxbridge/incoming.tmp").exists());
+}
+
+/// Changes a file so that neither its length nor its time tells.
+fn overwrite_unseen(path: &Path, content: &[u8]) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), content.len() as u64);
+    fs::write(path, content).unwrap();
+    fs::File::options().write(true).open(path).unwrap().set_modified(before.modified().unwrap()).unwrap();
 }
 
 /// What is in the trash: why, where it was, and its content if it is a file.
@@ -706,7 +715,9 @@ fn an_old_version_goes_only_after_the_new_one_is_seen() {
             if is_move {
                 let Subject::File(version) = c.subject("/f") else { panic!() };
                 let what = c.subject("/g");
-                return once(&mut c, 0, |c, t| c.rename(t, "/g", what, "/f", Move::Replacing(version)));
+                let known = Known::read(&mut c, "/g", 0).unwrap();
+                assert_eq!(what, Subject::File(known.version()));
+                return move_over(&mut c, "/g", &known, "/f", version, 0);
             }
             let known = Known::read(&mut c, "/f", 0).unwrap();
             match replace(&mut c, &b.source(b"new"), "/f", &known, 0) {
@@ -751,6 +762,20 @@ fn an_old_version_goes_only_after_the_new_one_is_seen() {
         let kept = [('R', "/f".into(), Some(b"its".into())), kept];
         assert_eq!(trash_of(b.sd.path()), kept);
         assert!(!at("nxbridge/replacing").exists());
+        // The same, but as long as the new one and at the same time.
+        fs::write(at("g"), b"new").unwrap();
+        *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(|is_done, _, to| {
+            if is_done && to.ends_with("f") {
+                overwrite_unseen(to, b"its");
+            }
+        }));
+        assert_eq!(go(), Err(RemoteError::Unknown));
+        assert_eq!(fs::read(at("f")).unwrap(), b"its");
+        let mut kept = kept.to_vec();
+        kept.insert(1, ('R', "/f".into(), Some(b"something else".into())));
+        assert_eq!(trash_of(b.sd.path()), kept);
+        fs::write(at("f"), b"the last").unwrap();
+        assert!(!at("nxbridge/replacing").exists());
         // The old one cannot be deleted: it stays there too.
         fs::write(at("g"), b"new").unwrap();
         let knobs = b.console.knobs.clone();
@@ -767,34 +792,39 @@ fn an_old_version_goes_only_after_the_new_one_is_seen() {
         go().unwrap();
         let mut all = trash_of(b.sd.path());
         all.retain(|item| !kept.contains(item));
-        assert_eq!(all, [('R', "/f".into(), Some(b"something else".into()))]);
+        assert_eq!(all, [('R', "/f".into(), Some(b"the last".into()))]);
         assert!(!at("nxbridge/replacing").exists());
     }
 }
 
+/// The length and the time are those of the new file: only the content tells.
 #[test]
-fn what_took_the_place_of_a_new_file_is_never_replaced_unseen() {
-    let b = Bench::new();
-    let mut c = b.client();
-    let file = b.sd.path().join("f");
-    fs::write(&file, b"old").unwrap();
-    let old = Known::read(&mut c, "/f", 0).unwrap();
-    // Right after the new one is in place, and as long as it: the length does not
-    // tell them apart.
-    *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(|is_done, _, to| {
-        if is_done && to.ends_with("f") {
-            fs::write(to, b"its").unwrap();
-        }
-    }));
-    let mut sending = Sending::begin(&mut c, "/f", 3, 0, Some(old), 0).unwrap();
-    sending.append(&mut c, b"new").unwrap();
-    while sending.prepare(&mut c).unwrap() {}
-    sending.commit(&mut c).unwrap();
-    let known = sending.known().unwrap();
-    *b.console.knobs.on_move.lock().unwrap() = None;
-    let result = replace(&mut c, &b.source(b"newer"), "/f", &known, 0);
-    assert!(matches!(result, Err(UploadError::Remote(RemoteError::Changed))));
-    assert_eq!(fs::read(&file).unwrap(), b"its");
+fn what_took_the_place_of_a_new_file_is_never_taken_for_it() {
+    // A new file and a new version, with the change in the last of several parts.
+    let new = [vec![b'n'; 1024 * 1024], b"new".to_vec()].concat();
+    let its = [vec![b'n'; 1024 * 1024], b"its".to_vec()].concat();
+    for exists in [false, true] {
+        let b = Bench::new();
+        let mut c = b.client();
+        let file = b.sd.path().join("f");
+        let taken = its.clone();
+        *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(move |is_done, _, to| {
+            if is_done && to.ends_with("f") {
+                overwrite_unseen(to, &taken);
+            }
+        }));
+        let result = if exists {
+            fs::write(&file, b"old").unwrap();
+            let old = Known::read(&mut c, "/f", 0).unwrap();
+            replace(&mut c, &b.source(&new), "/f", &old, 0)
+        } else {
+            upload(&mut c, &b.source(&new), "/f", 0)
+        };
+        assert!(matches!(result, Err(UploadError::Remote(RemoteError::Unknown))), "{result:?}");
+        assert!(fs::read(&file).unwrap() == its);
+        let kept = [('R', "/f".into(), Some(b"old".into()))];
+        assert_eq!(trash_of(b.sd.path()), kept[..usize::from(exists)]);
+    }
 }
 
 #[test]
@@ -1238,7 +1268,8 @@ fn only_the_version_that_was_seen_is_changed() {
     for what in [Subject::File(f + 1), Subject::Folder] {
         assert_eq!(once(&mut c, 0, |c, t| c.trash(t, "/g", what)), Err(RemoteError::Changed));
     }
-    assert!(trash_of(b.sd.path()).is_empty());
+    // It is up to whoever moved it to compare it and delete the other.
+    assert_eq!(trash_of(b.sd.path()), [('R', "/g".into(), Some(b"target".into()))]);
 }
 
 #[test]
@@ -1319,8 +1350,8 @@ fn nothing_is_stored_before_everything_was_compared() {
     assert!(refused(c.commit(id)));
     c.digest("/f", version, 0, 2).unwrap();
     c.digest("/f", version, 2, 1).unwrap();
-    assert_eq!(c.commit(id).unwrap(), Some(c.stat("/f").unwrap()));
-    assert_eq!(c.commit(id).unwrap(), Some(c.stat("/f").unwrap()));
+    assert_eq!(c.commit(id).unwrap().meta, Some(c.stat("/f").unwrap()));
+    assert_eq!(c.commit(id).unwrap().meta, Some(c.stat("/f").unwrap()));
 
     // So does the computer.
     let known = Known::read(&mut c, "/f", 0).unwrap();

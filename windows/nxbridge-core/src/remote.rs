@@ -115,6 +115,15 @@ pub enum Move {
     Respelling,
 }
 
+/// What the console tells about a file that it put in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Committed {
+    /// The file, unless it was not there any more as it should be.
+    pub meta: Option<Meta>,
+    /// The id that the replaced file has in the trash.
+    pub old: Option<u64>,
+}
+
 impl fmt::Display for RemoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -179,7 +188,8 @@ pub trait Remote {
 /// Consoles that accept new files.
 ///
 /// A file is collected out of sight and appears at its path only when
-/// committed. A file that is replaced goes away once the new one is in its place.
+/// committed. A file that is replaced goes to the trash, until the new one has been
+/// compared in its place.
 /// What is deleted moves to the console's trash, and only [`purge`](Self::purge)
 /// destroys it.
 ///
@@ -212,13 +222,13 @@ pub trait Store: Remote {
     fn digest(&mut self, path: &str, version: u64, offset: u64, len: u32) -> Result<Digest, RemoteError>;
     /// Makes the complete file appear at its path, unless another exists there.
     /// All of it must have been [checked](Self::check), and all of the replaced file
-    /// [compared](Self::digest). Returns what the console knows of the new file.
-    fn commit(&mut self, id: u64) -> Result<Option<Meta>, RemoteError>;
+    /// [compared](Self::digest).
+    fn commit(&mut self, id: u64) -> Result<Committed, RemoteError>;
     /// Forgets the file and what was stored of it.
     fn abort(&mut self, id: u64) -> Result<(), RemoteError>;
     /// Creates a folder in one that exists.
     fn create_dir(&mut self, ticket: u64, path: &str) -> Result<(), RemoteError>;
-    /// Moves a file or folder.
+    /// Moves a file or folder. Returns the id that a replaced file has in the trash.
     fn rename(
         &mut self,
         ticket: u64,
@@ -226,7 +236,7 @@ pub trait Store: Remote {
         what: Subject,
         to: &str,
         how: Move,
-    ) -> Result<(), RemoteError>;
+    ) -> Result<Option<u64>, RemoteError>;
     /// Moves a file or an empty folder to the trash, and returns its id there.
     fn trash(&mut self, ticket: u64, path: &str, what: Subject) -> Result<u64, RemoteError>;
     /// Lists the trash, starting at `first`, which is 0 or from the page before.

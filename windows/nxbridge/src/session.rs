@@ -15,7 +15,7 @@ use nxbridge_core::{
     Client, Connect, Entry, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, Saves, System, Volume,
 };
 #[cfg(feature = "writing")]
-use nxbridge_core::{Digest, Move, Store, Subject, TrashPage};
+use nxbridge_core::{Committed, Digest, Move, Store, Subject, TrashPage};
 use nxbridge_drive::{Drive, MountError, MountOptions};
 
 use crate::Settings;
@@ -270,7 +270,7 @@ impl<C: Connect> Store for Shared<C> {
         self.lock().digest(path, version, offset, len)
     }
 
-    fn commit(&mut self, id: u64) -> Result<Option<Meta>, RemoteError> {
+    fn commit(&mut self, id: u64) -> Result<Committed, RemoteError> {
         self.lock().commit(id)
     }
 
@@ -289,7 +289,7 @@ impl<C: Connect> Store for Shared<C> {
         what: Subject,
         to: &str,
         how: Move,
-    ) -> Result<(), RemoteError> {
+    ) -> Result<Option<u64>, RemoteError> {
         self.lock().rename(ticket, from, what, to, how)
     }
 

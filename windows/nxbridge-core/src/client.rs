@@ -5,8 +5,9 @@ use crate::frame::{Frame, Kind, MAGIC, MAX_PAYLOAD, MAX_READ, VERSION, read_fram
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    ChangeSaves, Digest, Entry, Environment, MAX_SAVES, Meta, Move, Page, Remote, RemoteError, SaveChange,
-    SaveId, SaveInfo, SaveKind, SaveRoom, Saves, Store, Subject, System, TrashItem, TrashPage, Volume,
+    ChangeSaves, Committed, Digest, Entry, Environment, MAX_SAVES, Meta, Move, Page, Remote, RemoteError,
+    SaveChange, SaveId, SaveInfo, SaveKind, SaveRoom, Saves, Store, Subject, System, TrashItem, TrashPage,
+    Volume,
 };
 
 const STATUS_OK: u16 = 0;
@@ -389,7 +390,7 @@ impl<C: Connect> Store for Client<C> {
         what: Subject,
         to: &str,
         how: Move,
-    ) -> Result<(), RemoteError> {
+    ) -> Result<Option<u64>, RemoteError> {
         let Ok(from_len) = u16::try_from(from.len()) else {
             return Err(RemoteError::Failed("the path is too long".into()));
         };
@@ -408,7 +409,8 @@ impl<C: Connect> Store for Client<C> {
             from.as_bytes(),
             to.as_bytes(),
         ];
-        self.request(Kind::Move, payload.concat(), 0..=0).map(drop)
+        let body = self.request(Kind::Move, payload.concat(), 8..=8)?;
+        Ok(take_u64(&mut &body[..]).filter(|id| *id != 0))
     }
 
     fn trash(&mut self, ticket: u64, path: &str, what: Subject) -> Result<u64, RemoteError> {
@@ -462,9 +464,11 @@ impl<C: Connect> Store for Client<C> {
         Ok(body.try_into().unwrap())
     }
 
-    fn commit(&mut self, id: u64) -> Result<Option<Meta>, RemoteError> {
-        let body = self.request(Kind::Commit, id.to_le_bytes().into(), 0..=24)?;
-        Ok(take_meta(&mut &body[..]))
+    fn commit(&mut self, id: u64) -> Result<Committed, RemoteError> {
+        let body = self.request(Kind::Commit, id.to_le_bytes().into(), 8..=32)?;
+        let mut body = &body[..];
+        let old = take_u64(&mut body).filter(|id| *id != 0);
+        Ok(Committed { meta: take_meta(&mut body), old })
     }
 
     fn abort(&mut self, id: u64) -> Result<(), RemoteError> {

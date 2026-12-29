@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nxbridge_core::{
-    Entry, Known, Meta, Move, RemoteError, Sending, Store, Subject, UploadError, once, retrying,
+    Entry, Known, Meta, Move, RemoteError, Sending, Store, Subject, UploadError, move_over, once, retrying,
 };
 
 use crate::tree::{LookupError, Open, Place, Tree, fold, is_usable};
@@ -775,15 +775,14 @@ impl Drafts {
     ) -> Result<Known> {
         self.send(tree, draft, state, sending, draft.meta().len)?;
         let current = &mut sending.as_mut().expect("it was just sent").1;
-        let result = loop {
+        let mut store = || {
             // Others can use the drive in between.
-            let is_more = lock(tree).change(|r, _| current.prepare(r));
-            match is_more {
-                Ok(true) => {}
-                Ok(false) => break lock(tree).change(|r, _| current.commit(r)),
-                Err(e) => break Err(e),
-            }
+            while lock(tree).change(|r, _| current.prepare(r))? {}
+            lock(tree).change(|r, _| current.commit(r))?;
+            while lock(tree).change(|r, _| current.confirm(r))? {}
+            Ok(())
         };
+        let result: std::result::Result<(), UploadError> = store();
         if let Err(e) = result {
             if matches!(e, UploadError::Remote(RemoteError::Unknown)) {
                 state.unsure = Some((state.changes, current.content()));
@@ -792,12 +791,7 @@ impl Drafts {
             return Err(e.into());
         }
         let (_, done) = sending.take().expect("it was just committed");
-        let content = done.content();
-        done.known().map_err(|e| {
-            state.unsure = Some((state.changes, content));
-            // It was stored, but by now nobody knows what is there.
-            if e == RemoteError::Changed { e.into() } else { RemoteError::Unknown.into() }
-        })
+        Ok(done.known())
     }
 
     /// Stores a file now, if there is anything to store.
@@ -1015,8 +1009,18 @@ impl Drafts {
             self.finish(tree, draft, state)?;
             what = state.subject(open);
         }
+        let known = state.as_ref().and_then(|state| state.old.clone());
         let result = lock(tree).change(|remote, retries| {
-            once(remote, retries, |r, ticket| r.rename(ticket, &node.path, what, &to, how))
+            let Move::Replacing(old) = how else {
+                return once(remote, retries, |r, ticket| r.rename(ticket, &node.path, what, &to, how))
+                    .map(drop);
+            };
+            // What is moved has to be recognized before the old file is deleted.
+            let known = known.map_or_else(|| Known::read(remote, &node.path, retries), Ok)?;
+            if what != Subject::File(known.version()) {
+                return Err(RemoteError::Changed);
+            }
+            move_over(remote, &node.path, &known, &to, old, retries)
         });
         if result == Err(RemoteError::Unknown) {
             let what = Task::Move { to: to.clone() };

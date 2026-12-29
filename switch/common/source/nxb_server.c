@@ -576,11 +576,12 @@ static bool is_same(NxbServer *s, const char *path, bool is_dir, uint64_t versio
 // it only gets the new spelling. At any moment, what was at old is either
 // there or found by recover, which also puts it back if the second step fails.
 //
-// A file that was replaced is deleted once the new one is seen in its place.
-// If anything prevents that, it stays in the trash. The versions are those of the
-// file at old, and of the one at from.
+// A file that was replaced stays in the trash, with the id that is put in kept.
+// Only its content tells whether the new one is still what it was, and comparing
+// that takes too long for one request. So the other side does, and then deletes
+// the old one. The versions are those of the file at old, and of the one at from.
 static bool swap(NxbServer *s, const char *old, uint64_t old_version, const char *from, uint64_t version,
-                 const char *to)
+                 const char *to, uint64_t *kept)
 {
     const NxbPlatform *p = s->platform;
     uint8_t raw[NXB_DIGEST_LEN + 8];
@@ -610,11 +611,12 @@ static bool swap(NxbServer *s, const char *old, uint64_t old_version, const char
         r = from == NULL ? p->temp_commit(p->ctx, to) : p->rename(p->ctx, from == old ? item.text : from, to);
         is_seen = r == NxbFs_Ok && from != old && p->stat(p->ctx, to, &info) == NxbFs_Ok && !info.is_dir &&
                   (from == NULL ? info.len == s->upload_len : info.version == version);
-        // If this fails, it stays in the trash.
-        if (is_seen)
-            p->remove(p->ctx, item.text);
     }
-    recover(s);
+    if (is_seen)
+        s->replacing = p->remove(p->ctx, NXB_REPLACING_PATH) != NxbFs_Ok;
+    else
+        recover(s);
+    *kept = from == old ? 0 : id;
     if (is_changed)
         return fail(s, Status_Changed, "");
     if (r != NxbFs_Ok)
@@ -625,6 +627,12 @@ static bool swap(NxbServer *s, const char *old, uint64_t old_version, const char
            fail(s, Status_Failed, "the file was moved, but then it was not there as it should be");
 }
 
+static bool tell_id(NxbServer *s, uint64_t id)
+{
+    put_le(body(s), id, 8);
+    return ok(s, 8);
+}
+
 #define MOVE_IS_DIR 1
 // A file at the destination, with the second version, is replaced.
 #define MOVE_REPLACES 2
@@ -633,7 +641,8 @@ static bool swap(NxbServer *s, const char *old, uint64_t old_version, const char
 #define MOVE_FIXED_LEN 19
 
 // Flags, version of the file, version of the replaced file, length of the first
-// path, first path, second path.
+// path, first path, second path. Answers with the id that a replaced file has in
+// the trash, or 0.
 static bool handle_move(NxbServer *s)
 {
     const NxbPlatform *p = s->platform;
@@ -642,6 +651,7 @@ static bool handle_move(NxbServer *s)
     uint64_t old_version = get_le(payload(s) + 9, 8);
     size_t from_len = (size_t)get_le(payload(s) + 17, 2);
     bool is_dir = flags & MOVE_IS_DIR;
+    uint64_t kept = 0;
 
     if (from_len > s->len - MOVE_FIXED_LEN)
         return fail(s, Status_Refused, "the console does not accept this path");
@@ -657,16 +667,16 @@ static bool handle_move(NxbServer *s)
     if (!is_same(s, s->path, is_dir, version))
         return false;
     if (flags & MOVE_RESPELLS)
-        return swap(s, s->path, version, s->path, version, s->child) && ok(s, 0);
+        return swap(s, s->path, version, s->path, version, s->child, &kept) && tell_id(s, kept);
     if (flags & MOVE_REPLACES) {
         if (is_dir)
             return fail(s, Status_Refused, "a folder cannot replace anything");
         if (!is_same(s, s->child, false, old_version))
             return false;
-        return swap(s, s->child, old_version, s->path, version, s->child) && ok(s, 0);
+        return swap(s, s->child, old_version, s->path, version, s->child, &kept) && tell_id(s, kept);
     }
     NxbFsResult r = p->rename(p->ctx, s->path, s->child);
-    return r == NxbFs_Ok ? ok(s, 0) : fail_fs(s, r);
+    return r == NxbFs_Ok ? tell_id(s, 0) : fail_fs(s, r);
 }
 
 // Whether it is a folder, version of the file, path. A folder must be empty: what
@@ -1008,14 +1018,15 @@ static bool handle_check(NxbServer *s)
 
 static bool tell_committed(NxbServer *s)
 {
+    put_le(body(s), s->committed_old, 8);
     if (!s->committed_known)
-        return ok(s, 0);
-    put_info(body(s), &s->committed);
-    return ok(s, 24);
+        return ok(s, 8);
+    put_info(body(s) + 8, &s->committed);
+    return ok(s, 32);
 }
 
-// Answers with what is known of the file at its path, or nothing if that could
-// not be told any more.
+// Answers with the id that the replaced file has in the trash, or 0, and with what
+// is known of the file at its path, unless that could not be told any more.
 static bool handle_commit(NxbServer *s)
 {
     const NxbPlatform *p = s->platform;
@@ -1034,6 +1045,7 @@ static bool handle_commit(NxbServer *s)
     recover(s);
     if (s->replacing)
         return fail_fs(s, NxbFs_Failed);
+    uint64_t kept = 0;
     NxbFsResult r = upload_flush(s);
     if (r == NxbFs_Ok && s->upload_replaces) {
         NxbFileInfo info = {0};
@@ -1042,7 +1054,7 @@ static bool handle_commit(NxbServer *s)
             return fail(s, Status_Changed, "");
         if (r == NxbFs_Ok && s->upload_compared != info.len)
             return fail(s, Status_Refused, "the old file has not been compared");
-        if (r == NxbFs_Ok && !swap(s, s->upload_path, s->upload_old_version, NULL, 0, s->upload_path))
+        if (r == NxbFs_Ok && !swap(s, s->upload_path, s->upload_old_version, NULL, 0, s->upload_path, &kept))
             return false;
     } else if (r == NxbFs_Ok) {
         r = p->temp_commit(p->ctx, s->upload_path);
@@ -1050,6 +1062,7 @@ static bool handle_commit(NxbServer *s)
     if (r != NxbFs_Ok)
         return fail_fs(s, r);
     s->committed_id = s->upload_id;
+    s->committed_old = kept;
     s->upload_id = 0;
     s->committed_known = p->stat(p->ctx, s->upload_path, &s->committed) == NxbFs_Ok &&
                          !s->committed.is_dir && s->committed.len == s->upload_len;

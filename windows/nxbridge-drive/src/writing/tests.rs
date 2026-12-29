@@ -210,8 +210,8 @@ fn what_nobody_can_tell_is_reported_as_unknown() {
     assert_eq!(told.len(), 1);
     assert_eq!((&*told[0].path, &told[0].why), ("/a", &Why::Unknown));
     assert_eq!(told[0].what, Task::Move { to: "/b".into() });
-    // Nothing is taken back on a guess.
-    assert_eq!((b.on_sd("b").as_deref(), b.trash().len()), (Some("a"), 0));
+    // Nothing is taken back on a guess, and nothing is lost.
+    assert_eq!((b.on_sd("b").as_deref(), b.trash()), (Some("a"), vec!["/b".to_string()]));
 
     b.lose(TRASH, true);
     let c = b.open("\\c");
@@ -225,7 +225,8 @@ fn what_nobody_can_tell_is_reported_as_unknown() {
 
 #[test]
 fn a_file_that_may_be_stored_is_looked_at() {
-    // It was stored, and is not stored a second time.
+    // It was stored, and is not stored a second time. The old one stays in the trash,
+    // as nobody was told where it is.
     let b = Bench::new(&[("f", "old")]);
     let f = b.open("\\f");
     b.write(&f, "+new").unwrap();
@@ -233,7 +234,7 @@ fn a_file_that_may_be_stored_is_looked_at() {
     assert!(is_unknown(b.drafts.flush(&b.tree, &f.path)));
     b.back_online();
     b.close(&f, true);
-    assert_eq!((b.on_sd("f").as_deref(), b.trash().len()), (Some("old+new"), 0));
+    assert_eq!((b.on_sd("f").as_deref(), b.trash().len()), (Some("old+new"), 1));
     assert!(b.told().is_empty());
     b.assert_clean();
 

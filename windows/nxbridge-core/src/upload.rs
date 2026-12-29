@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::download::retrying;
 use crate::frame::MAX_READ;
-use crate::{Digest, Meta, RemoteError, Report, Store};
+use crate::{Committed, Digest, Meta, Move, RemoteError, Report, Store, Subject, once};
 
 /// How much the console reads back at a time. Small enough to answer quickly;
 /// one checksum is kept in memory for each block.
@@ -164,8 +164,8 @@ fn blocks_of(len: u64) -> impl Iterator<Item = (u64, u32)> {
 }
 
 /// Like [`upload`], but takes the place of the file that exists at `path`, if it
-/// still contains what is `known` of it. The old file stays until the new one is
-/// complete and in its place. If that is not certain, it is in the console's trash.
+/// still contains what is `known` of it. The old file stays until the new one has
+/// been read back in its place. If that fails, it is in the console's trash.
 ///
 /// It is compared right before that. Should a program on the console change it
 /// in the moment between, it stays, and this fails.
@@ -198,12 +198,45 @@ fn send<S: Store>(
             return Err(UploadError::SourceChanged);
         }
         while sending.prepare(remote)? {}
-        sending.commit(remote)
+        sending.commit(remote)?;
+        while sending.confirm(remote)? {}
+        Ok(())
     });
-    if result.is_err() {
-        sending.abort(remote);
+    match result {
+        Ok(()) => Ok(sending.report()),
+        Err(e) => {
+            sending.abort(remote);
+            Err(e)
+        }
     }
-    result
+}
+
+/// Moves a file of which everything is `known` to where another one is, which has
+/// the version `old`. That one is only deleted once the moved one has been read back
+/// in its place. If that fails, the result is [`RemoteError::Unknown`], and the old
+/// one is in the console's trash.
+pub fn move_over<S: Store>(
+    remote: &mut S,
+    from: &str,
+    known: &Known,
+    to: &str,
+    old: u64,
+    max_retries: u32,
+) -> Result<(), RemoteError> {
+    let what = Subject::File(known.version);
+    let old = once(remote, max_retries, |r, ticket| r.rename(ticket, from, what, to, Move::Replacing(old)))?;
+    for block in 0..known.blocks.len() {
+        known.compare(remote, to, block, max_retries).map_err(|_| RemoteError::Unknown)?;
+    }
+    forget_old(remote, old, max_retries);
+    Ok(())
+}
+
+/// Deletes a file that was replaced. If that fails, it stays in the trash.
+fn forget_old<S: Store>(remote: &mut S, old: Option<u64>, max_retries: u32) {
+    if let Some(id) = old {
+        let _ = once(remote, max_retries, |r, ticket| r.purge(ticket, id));
+    }
 }
 
 /// Sends the content.
@@ -222,7 +255,8 @@ fn transfer<S: Store>(remote: &mut S, file: &mut File, sending: &mut Sending) ->
 /// After [`begin`](Self::begin), all of the content is given to
 /// [`append`](Self::append), then [`prepare`](Self::prepare) is called until it
 /// returns `false`, and then [`commit`](Self::commit). Until that nothing can be
-/// seen at the path. If a step fails, only [`abort`](Self::abort) is left.
+/// seen at the path. Then [`confirm`](Self::confirm) is called until it returns
+/// `false`. If a step fails, only [`abort`](Self::abort) is left.
 pub struct Sending {
     id: u64,
     path: String,
@@ -235,8 +269,12 @@ pub struct Sending {
     blocks: Vec<Digest>,
     checked: usize,
     compared: usize,
-    /// Of the new file, after the commit.
+    /// The new file, after the commit.
     stored: Option<Meta>,
+    /// How much of it was compared there.
+    confirmed: usize,
+    /// The replaced file in the trash.
+    replaced: Option<u64>,
 }
 
 impl Sending {
@@ -269,6 +307,8 @@ impl Sending {
             checked: 0,
             compared: 0,
             stored: None,
+            confirmed: 0,
+            replaced: None,
         })
     }
 
@@ -333,7 +373,7 @@ impl Sending {
 
     /// Makes the file appear at its path. The result is [`RemoteError::Unknown`] if
     /// nobody can tell whether it did.
-    pub fn commit<S: Store>(&mut self, remote: &mut S) -> Result<Report, UploadError> {
+    pub fn commit<S: Store>(&mut self, remote: &mut S) -> Result<(), UploadError> {
         let is_checked = self.sent == self.len && self.checked == blocks_of(self.len).count();
         if !is_checked || self.old.as_ref().is_some_and(|old| self.compared != old.blocks.len()) {
             return Err(UploadError::NotCompared);
@@ -346,19 +386,50 @@ impl Sending {
         self.stored = match result {
             // If the reply was lost, the file may be in place already. The console
             // knows that unless it was restarted. Then only the content can tell.
-            Err(RemoteError::NotFound) if tries > 1 => Some(self.confirm(remote)?),
+            Err(RemoteError::NotFound) if tries > 1 => Some(self.look_for(remote)?),
             Err(RemoteError::Disconnected) => return Err(RemoteError::Unknown.into()),
-            // It was put in place, but then the console did not find it there as
-            // it should be.
-            Ok(None) => Some(self.confirm(remote).map_err(|_| RemoteError::Unknown)?),
-            result => result?,
+            result => {
+                let Committed { meta, old } = result?;
+                self.replaced = old;
+                meta
+            }
         };
-        Ok(Report { len: self.len, sha256: self.whole.clone().finalize().into() })
+        Ok(())
+    }
+
+    /// Compares a part of the file that is at the path now. Another program may have
+    /// changed it already, and its length and version do not tell. Only after all
+    /// of it was compared, the replaced file is deleted.
+    ///
+    /// Returns whether there may be more to do. If it is not what was sent, the
+    /// result is [`RemoteError::Unknown`], and a replaced file stays in the trash.
+    pub fn confirm<S: Store>(&mut self, remote: &mut S) -> Result<bool, RemoteError> {
+        let Some(meta) = self.stored.filter(|m| m.len == self.len) else { return Err(RemoteError::Unknown) };
+        let new = Known { version: meta.version, ..self.content() };
+        if new
+            .compare(remote, &self.path, self.confirmed, self.max_retries)
+            .map_err(|_| RemoteError::Unknown)?
+        {
+            self.confirmed += 1;
+            return Ok(true);
+        }
+        forget_old(remote, self.replaced.take(), self.max_retries);
+        Ok(false)
+    }
+
+    /// What was sent, after all of it was confirmed.
+    fn report(&self) -> Report {
+        self.assert_confirmed();
+        Report { len: self.len, sha256: self.whole.clone().finalize().into() }
+    }
+
+    fn assert_confirmed(&self) {
+        assert!(self.stored.is_some() && self.confirmed == self.blocks.len(), "it was not compared");
     }
 
     /// Has the console read the file at the path, and compares it. Its length and
     /// version are not enough: the file from before can have the same.
-    fn confirm<S: Store>(&self, remote: &mut S) -> Result<Meta, RemoteError> {
+    fn look_for<S: Store>(&self, remote: &mut S) -> Result<Meta, RemoteError> {
         let not_stored = || Err(RemoteError::Failed("the console was restarted before it was stored".into()));
         let found = match Known::read(remote, &self.path, self.max_retries) {
             Ok(found) => found,
@@ -379,12 +450,10 @@ impl Sending {
         Known { version: 0, len: self.len, blocks: self.blocks.clone() }
     }
 
-    /// What is known of the file after the commit.
-    pub fn known(self) -> Result<Known, RemoteError> {
-        match self.stored {
-            Some(meta) if meta.len == self.len => Ok(Known { version: meta.version, ..self.content() }),
-            _ => Err(RemoteError::Changed),
-        }
+    /// What is known of the file after all of it was confirmed.
+    pub fn known(self) -> Known {
+        self.assert_confirmed();
+        Known { version: self.stored.map_or(0, |m| m.version), ..self.content() }
     }
 
     /// Discards what was sent. The console also clears out what is left behind.
