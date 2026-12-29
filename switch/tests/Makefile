@@ -5,10 +5,11 @@ CFLAGS := -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fn
 LIBNX ?= /opt/devkitpro/libnx/include
 
 .PHONY: test test_ipc clean
-test: build/test_path build/test_server build/test_reader build/test_net
+test: build/test_path build/test_server build/test_reader build/test_writer build/test_net
 	./build/test_path
 	./build/test_server
 	./build/test_reader
+	./build/test_writer
 	./build/test_net
 
 build/test_path: test_path.c ../common/source/nxb_path.c ../common/include/nxb_path.h
@@ -22,6 +23,10 @@ build/test_server: test_server.c $(wildcard ../common/source/*.c ../common/inclu
 build/test_reader: test_reader.c $(wildcard ../savereader/source/reader.*) ../common/source/nxb_emummc.c $(wildcard ../common/include/*.h)
 	mkdir -p build
 	$(CC) $(CFLAGS) -I../savereader/source test_reader.c ../savereader/source/reader.c ../common/source/nxb_emummc.c -o $@
+
+build/test_writer: test_writer.c $(wildcard ../savewriter/source/writer.* ../savereader/source/reader.*) $(wildcard ../common/include/*.h)
+	mkdir -p build
+	$(CC) $(CFLAGS) -I../savewriter/source -I../savereader/source test_writer.c ../savewriter/source/writer.c -o $@
 
 # The network code of the system module, with stand-ins for the system's headers.
 # _FORTIFY_SOURCE would call other functions than those that are wrapped.
