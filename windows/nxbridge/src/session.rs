@@ -503,16 +503,22 @@ pub fn mount_console(
 }
 
 /// Like [`mount_console`], but programs can also change files. What cannot be
-/// stored goes to `unsaved`, and `told` is called then.
+/// stored goes to `unsaved`, and `told` is called then. If the console does not
+/// let anyone change its SD card, the drive is read-only, so that Windows says so
+/// at once.
 #[cfg(feature = "writing")]
 pub fn mount_writable(
     settings: &Settings,
     console: Fingerprint,
-    client: impl Store + Send + 'static,
+    mut client: impl Store + Send + 'static,
     letter: Option<char>,
     unsaved: &crate::UnsavedFiles,
     told: impl Fn(&crate::Unsaved) + Send + Sync + 'static,
 ) -> Result<(Drive, String), MountError> {
+    // Without a ticket nothing can change. After any other error it may work later.
+    if let Err(RemoteError::Failed(_)) = client.ticket() {
+        return mount_console(settings, console, client, letter);
+    }
     let writing = unsaved.of_drive(console, told).map_err(MountError::Local)?;
     mount_with(settings, console, letter, |options| Drive::mount_writable(client, options, writing))
 }

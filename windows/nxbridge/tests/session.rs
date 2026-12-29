@@ -100,13 +100,16 @@ fn paired() -> Fixture {
 
 /// Starts the console with this SD card.
 fn start_console(sd: &Path) -> SocketAddr {
+    Console::start_paired(sd, 1, pairing_on(sd)).unwrap().addr
+}
+
+fn pairing_on(sd: &Path) -> Pairing {
     let dir = sd.join("nxbridge");
-    let pairing = Pairing {
+    Pairing {
         cert: fs::read(dir.join("console.crt")).unwrap(),
         key: fs::read(dir.join("console.key")).unwrap(),
         peers: fs::read(dir.join("paired.bin")).unwrap().as_chunks().0.to_vec(),
-    };
-    Console::start_paired(sd, 1, pairing).unwrap().addr
+    }
 }
 
 /// A console in a process of its own.
@@ -464,6 +467,31 @@ fn a_change_that_the_console_refuses_is_kept() {
     assert_eq!(list(), [one]);
     drop(stop);
     worker.join().unwrap();
+}
+
+#[cfg(feature = "writing")]
+#[test]
+#[ignore = "needs WinFsp"]
+fn a_console_that_refuses_changes_has_a_read_only_drive() {
+    use nxbridge::{UnsavedFiles, mount_writable};
+    use nxbridge_core::{Client, tls::TlsConnector};
+
+    let f = paired();
+    let sd = f._dirs.0.path();
+    let console = Console::start_with_saves(sd, Some(pairing_on(sd)), Default::default()).unwrap();
+    let identity = f.settings.identity().unwrap();
+    let client = Client::new(TlsConnector::new(console.addr, f.id, &identity, PATIENCE).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let unsaved = UnsavedFiles::open_in(dir.path().into());
+    let (_drive, place) = mount_writable(&f.settings, f.id, client, None, &unsaved, |_| ()).unwrap();
+    assert_eq!(fs::read(format!("{place}\\hello.txt")).unwrap(), b"hello");
+    // At once, with ERROR_ACCESS_DENIED or ERROR_WRITE_PROTECT.
+    let refused = |r: io::Result<()>| assert!(matches!(r.unwrap_err().raw_os_error(), Some(5 | 19)));
+    refused(fs::write(format!("{place}\\new.txt"), b"new"));
+    refused(fs::write(format!("{place}\\hello.txt"), b"new"));
+    refused(fs::remove_file(format!("{place}\\hello.txt")));
+    assert_eq!(fs::read(sd.join("hello.txt")).unwrap(), b"hello");
+    assert_eq!(unsaved.list().0, []);
 }
 
 const CYCLES: &str = "TEST_CYCLES";

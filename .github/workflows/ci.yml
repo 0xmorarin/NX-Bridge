@@ -101,7 +101,7 @@ jobs:
           'NXB_SMALL_DRIVE=S:\' >> $env:GITHUB_ENV
       - run: cargo test --locked -- --include-ignored
       - run: cargo test --locked -p nxbridge-drive --features writing -- --include-ignored
-      - run: cargo test --locked -p nxbridge -p nxbridge-app --features writing -- --include-ignored trash unsaved a_change
+      - run: cargo test --locked -p nxbridge -p nxbridge-app --features writing -- --include-ignored trash unsaved a_change refuses_changes
       - run: cargo test --locked -p nxbridge-backup --features restoring --test restore --test console
       - run: cargo test --locked -p nxbridge -p nxbridge-app --features restoring,writing -- restore a_backup_before another_program_puts
 
