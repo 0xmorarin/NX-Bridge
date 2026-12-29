@@ -5,6 +5,8 @@ mod activity;
 mod backups;
 mod folder_dialog;
 mod fonts;
+#[cfg(feature = "restoring")]
+mod restore;
 mod saves;
 #[cfg(feature = "writing")]
 mod trash;

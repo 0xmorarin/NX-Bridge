@@ -51,7 +51,7 @@ impl Setup {
         fs::write(folder.join("セーブ"), vec![5; 3_000_000]).unwrap();
         fs::write(sd.join("hello.txt"), b"hello").unwrap();
         let save = SimSave { title: GAME, user: 7, kind: 1, index: 0, folder, revision: 1 };
-        let saves = Arc::new(Mutex::new(SimSaves { saves: vec![save], ..SimSaves::default() }));
+        let saves = Arc::new(Mutex::new(SimSaves { saves: vec![save], proven: 63, ..SimSaves::default() }));
         let console = if offers {
             Console::start_with_saves(&sd, Some(pairing), saves.clone())
         } else {
@@ -260,4 +260,64 @@ fn trash_is_listed_restored_and_deleted() {
         assert_eq!(client.trash(id), Ok(Vec::new()));
         assert_eq!(client.purge(id, find("/ゲーム 1.txt")), Err(SaveProblem::NotFound));
     });
+}
+
+#[cfg(feature = "restoring")]
+#[test]
+fn another_program_puts_a_backup_back() {
+    let setup = Setup::new(true);
+    let file = setup.dir.path().join("save/セーブ");
+    let change = |data: &[u8]| {
+        fs::write(&file, data).unwrap();
+        setup.saves.lock().unwrap().saves[0].revision += 1;
+    };
+    // The simulated save has room for less than the file that is there otherwise.
+    change(&[1; 300_000]);
+    setup.run("restore", |client, _| {
+        let folder = client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
+        let restore = |is_backed_up| {
+            let mut told = Vec::new();
+            let result =
+                client.restore(setup.id, &folder, is_backed_up, |done, total| told.push((done, total)));
+            assert!(told.is_sorted(), "{told:?}");
+            result
+        };
+        assert_eq!(restore(false), Ok(false));
+
+        change(b"newer");
+        let sent = client.traffic(setup.id).unwrap().sent;
+        assert_eq!(restore(false), Ok(true));
+        assert_eq!(fs::read(&file).unwrap(), [1; 300_000]);
+        assert_eq!(client.traffic(setup.id).unwrap().sent, sent + 300_000);
+        assert_eq!(setup.backups().len(), 1);
+
+        change(b"newest");
+        assert_eq!(restore(true), Ok(true));
+        let backups = setup.backups();
+        assert_eq!(backups.len(), 2);
+        let before = backups.iter().find(|b| **b != folder).unwrap();
+        assert_eq!(client.restore(setup.id, before, false, |_, _| ()), Ok(true));
+        assert_eq!(fs::read(&file).unwrap(), b"newest");
+
+        let same = |why: SaveProblem, folder: &std::path::Path| {
+            assert_eq!(client.restore(setup.id, folder, true, |_, _| ()), Err(why));
+            assert_eq!(fs::read(&file).unwrap(), b"newest");
+            assert_eq!(setup.backups().len(), 2);
+        };
+        let set = |f: fn(&mut SimSaves)| f(&mut setup.saves.lock().unwrap());
+        set(|s| s.running = vec![GAME]);
+        same(SaveProblem::Running, &folder);
+        set(|s| s.running.clear());
+        set(|s| s.is_emummc = true);
+        same(SaveProblem::OtherSystem, &folder);
+        set(|s| s.is_emummc = false);
+        // Only what is in the folder for backups.
+        same(SaveProblem::Damaged, &setup.dir.path().join("save"));
+        fs::write(folder.join("files/セーブ"), b"x").unwrap();
+        same(SaveProblem::Damaged, &folder);
+    });
+    let events = setup.events();
+    let count = |event: &Event| events.iter().filter(|e| *e == event).count();
+    assert_eq!(count(&Event::Restored { save: SAVE }), 4);
+    assert_eq!(count(&Event::NotRestored { save: SAVE, why: SaveProblem::Running }), 1);
 }

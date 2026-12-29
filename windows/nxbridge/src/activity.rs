@@ -22,8 +22,21 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 pub enum Event {
     Connected,
     Disconnected,
-    BackedUp { save: SaveId },
-    Failed { save: SaveId, why: SaveProblem },
+    BackedUp {
+        save: SaveId,
+    },
+    Failed {
+        save: SaveId,
+        why: SaveProblem,
+    },
+    Restored {
+        save: SaveId,
+    },
+    /// If the problem is [`SaveProblem::Unknown`], it may have been.
+    NotRestored {
+        save: SaveId,
+        why: SaveProblem,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +59,8 @@ impl Activity {
             Event::Disconnected => "disconnected".into(),
             Event::BackedUp { save } => format!("backed-up {}", Words(save)),
             Event::Failed { save, why } => format!("failed {} {}", Words(save), why.words()),
+            Event::Restored { save } => format!("restored {}", Words(save)),
+            Event::NotRestored { save, why } => format!("not-restored {} {}", Words(save), why.words()),
         };
         format!("{} {:?} {event}\n", self.time, self.console)
     }
@@ -57,9 +72,11 @@ impl Activity {
             "connected" => Event::Connected,
             "disconnected" => Event::Disconnected,
             "backed-up" => Event::BackedUp { save: save_of(&mut words)? },
-            "failed" => {
+            "restored" => Event::Restored { save: save_of(&mut words)? },
+            kind @ ("failed" | "not-restored") => {
                 let save = save_of(&mut words)?;
-                Event::Failed { save, why: SaveProblem::of(&words.collect::<Vec<_>>().join(" ")) }
+                let why = SaveProblem::of(&words.collect::<Vec<_>>().join(" "));
+                if kind == "failed" { Event::Failed { save, why } } else { Event::NotRestored { save, why } }
             }
             _ => return None,
         };
@@ -118,7 +135,9 @@ mod tests {
             Event::Disconnected,
             Event::BackedUp { save },
             Event::Failed { save, why: SaveProblem::NoSpace },
-            Event::Failed { save, why },
+            Event::Failed { save, why: why.clone() },
+            Event::Restored { save },
+            Event::NotRestored { save, why },
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("activity");

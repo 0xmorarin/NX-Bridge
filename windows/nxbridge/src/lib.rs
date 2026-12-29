@@ -12,6 +12,8 @@ mod language;
 mod pairing;
 mod pipe;
 mod protect;
+#[cfg(feature = "restoring")]
+mod restore;
 mod session;
 mod settings;
 mod status_file;

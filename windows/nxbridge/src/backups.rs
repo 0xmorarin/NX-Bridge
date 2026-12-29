@@ -5,6 +5,9 @@
 //!   each save, and `end`.
 //! - `back-up <console> <save>` is answered by lines with the progress, and at
 //!   last `done <folder>`. Going away meanwhile cancels it.
+//! - `restore <console> <1 to back up first, or 0> <folder>`, which no released
+//!   program knows, is answered by lines with the progress, and at last `restored
+//!   changed` or `restored same`.
 //! - `traffic <console>` is answered by the number of bytes that were received and
 //!   sent on the connection, whatever else is going on.
 //!
@@ -55,6 +58,12 @@ pub enum SaveProblem {
     Corrupt,
     Unsupported,
     Cancelled,
+    /// The backup is not what it was when it was made.
+    Damaged,
+    /// The backup is not of the system that the console runs.
+    OtherSystem,
+    /// More than can be changed in the save at once.
+    TooLarge,
     /// Something exists at the place where a file should go.
     Exists,
     /// The answer was lost, so nobody can tell whether it was done.
@@ -64,7 +73,7 @@ pub enum SaveProblem {
     Other(String),
 }
 
-const WORDS: [(&str, SaveProblem); 14] = [
+const WORDS: [(&str, SaveProblem); 17] = [
     ("not-running", SaveProblem::NotRunning),
     ("not-connected", SaveProblem::NotConnected),
     ("disconnected", SaveProblem::Disconnected),
@@ -76,6 +85,9 @@ const WORDS: [(&str, SaveProblem); 14] = [
     ("corrupt", SaveProblem::Corrupt),
     ("unsupported", SaveProblem::Unsupported),
     ("cancelled", SaveProblem::Cancelled),
+    ("damaged", SaveProblem::Damaged),
+    ("other-system", SaveProblem::OtherSystem),
+    ("too-large", SaveProblem::TooLarge),
     ("exists", SaveProblem::Exists),
     ("unknown", SaveProblem::Unknown),
     ("partial", SaveProblem::Partial),
@@ -164,6 +176,26 @@ fn read_line(from: &mut impl BufRead) -> io::Result<String> {
     }
 }
 
+/// Tells the other program the progress from time to time. Returns whether it is
+/// still there.
+pub(crate) fn teller(out: &mut impl Write) -> impl FnMut(u64, u64) -> bool {
+    let mut told: Option<Instant> = None;
+    move |done, total| {
+        if told.is_some_and(|t| t.elapsed() < PROGRESS) {
+            return true;
+        }
+        told = Some(Instant::now());
+        writeln!(out, "progress {done} {total}").and_then(|()| out.flush()).is_ok()
+    }
+}
+
+/// Reads a line with the progress.
+pub(crate) fn progress_of(line: &str) -> Result<(u64, u64), SaveProblem> {
+    let numbers = line.strip_prefix("progress ").and_then(|l| l.split_once(' '));
+    let numbers = numbers.and_then(|(done, total)| Some((done.parse().ok()?, total.parse().ok()?)));
+    numbers.ok_or_else(|| SaveProblem::Other("the answer makes no sense".into()))
+}
+
 #[derive(Clone)]
 struct Connected {
     /// Another one after each time the console was offered.
@@ -184,7 +216,7 @@ struct Consoles {
 /// this one is connected to.
 #[derive(Clone)]
 pub struct BackupService {
-    settings: Arc<Settings>,
+    pub(crate) settings: Arc<Settings>,
     consoles: Arc<Mutex<Consoles>>,
 }
 
@@ -197,7 +229,7 @@ pub struct Offer {
 }
 
 /// The console may have ended a connection that was not used for a while.
-fn ask<C: Connect, T>(
+pub(crate) fn ask<C: Connect, T>(
     client: &mut Shared<C>,
     question: impl FnMut(&mut Shared<C>) -> Result<T, RemoteError>,
 ) -> Result<T, RemoteError> {
@@ -299,16 +331,7 @@ impl BackupService {
             }
             Some("back-up") => {
                 let id = save_of(&mut words).ok_or_else(nonsense)?;
-                let mut told: Option<Instant> = None;
-                let progress = |done, total| {
-                    if told.is_some_and(|t| t.elapsed() < PROGRESS) {
-                        return true;
-                    }
-                    told = Some(Instant::now());
-                    // Fails if the other program is gone.
-                    writeln!(out, "progress {done} {total}").and_then(|()| out.flush()).is_ok()
-                };
-                let result = self.back_up(console, &mut client, id, Options::default(), progress);
+                let result = self.back_up(console, &mut client, id, Options::default(), teller(out));
                 match &result {
                     Ok(_) => self.remember(console, Event::BackedUp { save: id }),
                     Err(SaveProblem::Cancelled) => {}
@@ -317,13 +340,15 @@ impl BackupService {
                 let folder = result?;
                 writeln!(out, "done {}", folder.display())?;
             }
+            #[cfg(feature = "restoring")]
+            Some("restore") => self.restore(console, &mut client, &mut words, out)?,
             _ => return Err(nonsense()),
         }
         Ok(())
     }
 
     /// A backup is as good without it.
-    fn remember(&self, console: Fingerprint, event: Event) {
+    pub(crate) fn remember(&self, console: Fingerprint, event: Event) {
         let _ = self.settings.add_activity(&[Activity::now(console, event)]);
     }
 
@@ -418,11 +443,7 @@ impl BackupClient {
             if let Some(folder) = line.strip_prefix("done ") {
                 return Ok(folder.into());
             }
-            let numbers = line.strip_prefix("progress ").and_then(|l| l.split_once(' '));
-            let numbers = numbers.and_then(|(done, total)| Some((done.parse().ok()?, total.parse().ok()?)));
-            let Some((done, total)) = numbers else {
-                return Err(SaveProblem::Other("the answer makes no sense".into()));
-            };
+            let (done, total) = progress_of(&line)?;
             if !progress(done, total) {
                 return Err(SaveProblem::Cancelled);
             }

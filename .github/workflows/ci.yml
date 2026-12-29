@@ -82,7 +82,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p nxbridge-drive -p nxbridge -p nxbridge-app --features writing --all-targets -- -D warnings
-      - run: cargo clippy --locked -p nxbridge-backup --features restoring --all-targets -- -D warnings
+      - run: cargo clippy --locked -p nxbridge-backup -p nxbridge -p nxbridge-app --features restoring --all-targets -- -D warnings
       - name: Install WinFsp
         shell: pwsh
         run: |
@@ -103,6 +103,7 @@ jobs:
       - run: cargo test --locked -p nxbridge-drive --features writing -- --include-ignored
       - run: cargo test --locked -p nxbridge -p nxbridge-app --features writing -- --include-ignored trash unsaved a_change
       - run: cargo test --locked -p nxbridge-backup --features restoring --test restore --test console
+      - run: cargo test --locked -p nxbridge -p nxbridge-app --features restoring -- restore a_backup_before another_program_puts
 
   windows-package:
     name: Windows package

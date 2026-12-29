@@ -25,8 +25,11 @@ fn describe(texts: &Texts, event: &Event) -> String {
         Event::Connected => texts.get("activity_connected").into(),
         Event::Disconnected => texts.get("activity_disconnected").into(),
         Event::BackedUp { save: id } => texts.with("activity_backed_up", &save(id)),
-        Event::Failed { save: id, why } => {
-            texts.with("activity_failed", &format!("{} · {}", save(id), saves::problem(texts, why)))
+        Event::Restored { save: id } => texts.with("activity_restored", &save(id)),
+        Event::Failed { save: id, why } | Event::NotRestored { save: id, why } => {
+            let is_backup = matches!(event, Event::Failed { .. });
+            let key = if is_backup { "activity_failed" } else { "activity_not_restored" };
+            texts.with(key, &format!("{} · {}", save(id), saves::problem(texts, why)))
         }
     }
 }
@@ -46,7 +49,7 @@ pub fn show(ui: &mut egui::Ui, texts: &Texts, recent: &Recent) {
             let time = local_time(activity.time).unwrap_or_default().replace('.', ":");
             let text = format!("{time} · {name} · {}", describe(texts, &activity.event));
             let color = match activity.event {
-                Event::Failed { .. } => ui.visuals().error_fg_color,
+                Event::Failed { .. } | Event::NotRestored { .. } => ui.visuals().error_fg_color,
                 _ => ui.visuals().text_color(),
             };
             ui.colored_label(color, text);
@@ -67,16 +70,21 @@ mod tests {
         let save = SaveId { title: 0xABC, user: 0, kind: Kind::Device, index: 0 };
         for (code, ..) in &LANGUAGES {
             let texts = Texts::for_names([*code]);
-            let failed = Event::Failed { save, why: SaveProblem::Other("why".into()) };
-            let about_a_save = [Event::BackedUp { save }, failed];
+            let why = SaveProblem::Other("why".into());
+            let about_a_save = [
+                Event::BackedUp { save },
+                Event::Failed { save, why: why.clone() },
+                Event::Restored { save },
+                Event::NotRestored { save, why },
+            ];
             let mut all: Vec<_> = about_a_save.iter().map(|e| describe(&texts, e)).collect();
             assert!(all.iter().all(|text| text.contains("0000000000000ABC")), "{code}: {all:?}");
             all.extend([Event::Connected, Event::Disconnected].map(|e| describe(&texts, &e)));
             assert!(all.iter().all(|text| !text.is_empty() && !text.contains("{}")), "{code}: {all:?}");
-            assert_eq!(all.iter().filter(|text| text.contains("why")).count(), 1, "{code}");
+            assert_eq!(all.iter().filter(|text| text.contains("why")).count(), 2, "{code}");
             all.sort();
             all.dedup();
-            assert_eq!(all.len(), 4, "{code}: each has its own text");
+            assert_eq!(all.len(), 6, "{code}: each has its own text");
         }
     }
 }

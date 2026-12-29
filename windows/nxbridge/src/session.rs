@@ -9,6 +9,8 @@ use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use nxbridge_core::tls::{Fingerprint, Identity, TlsConnector};
+#[cfg(feature = "restoring")]
+use nxbridge_core::{ChangeSaves, SaveChange, SaveRoom};
 use nxbridge_core::{
     Client, Connect, Entry, Meta, Page, Remote, RemoteError, SaveId, SaveInfo, Saves, System, Volume,
 };
@@ -210,6 +212,23 @@ impl<C: Connect> Saves for Shared<C> {
 
     fn close_save(&mut self) -> Result<(), RemoteError> {
         self.lock().close_save()
+    }
+}
+
+/// If something else makes a new connection meanwhile, the changes are lost, and
+/// the next one fails.
+#[cfg(feature = "restoring")]
+impl<C: Connect> ChangeSaves for Shared<C> {
+    fn begin_changes(&mut self, save: &SaveId, revision: u64) -> Result<SaveRoom, RemoteError> {
+        self.lock().begin_changes(save, revision)
+    }
+
+    fn change_save(&mut self, change: SaveChange) -> Result<(), RemoteError> {
+        self.lock().change_save(change)?;
+        if let SaveChange::Write(_, _, data) = change {
+            self.counters.sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }
 

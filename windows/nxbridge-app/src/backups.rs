@@ -12,6 +12,8 @@ use nxbridge::{Settings, Texts, default_name};
 use nxbridge_backup::{Damage, Environment, Folders, Kind, Manifest, check, local_time};
 
 use crate::folder_dialog::choose_folder;
+#[cfg(feature = "restoring")]
+use crate::restore::Restores;
 
 const REFRESH: Duration = Duration::from_secs(5);
 /// So many are found without searching.
@@ -28,6 +30,8 @@ struct Listed {
 /// What the list shows of a [`Manifest`].
 #[derive(Clone, PartialEq)]
 struct About {
+    #[cfg(feature = "restoring")]
+    id: nxbridge_core::tls::Fingerprint,
     console: String,
     time: String,
     title: u64,
@@ -60,6 +64,8 @@ struct State {
 pub struct Backups {
     settings: Arc<Settings>,
     state: Arc<Mutex<State>>,
+    #[cfg(feature = "restoring")]
+    restores: Restores,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -69,6 +75,8 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 fn about(settings: &Settings, manifest: &Manifest) -> About {
     let save = &manifest.save;
     About {
+        #[cfg(feature = "restoring")]
+        id: save.console,
         console: settings.name(save.console).ok().flatten().unwrap_or_else(|| default_name(save.console)),
         time: local_time(manifest.created).unwrap_or_default().replace('.', ":"),
         title: save.title,
@@ -125,6 +133,12 @@ fn describe(texts: &Texts, about: &About) -> String {
     format!("{title}\n{kind} · {} · {environment} · {}", about.console, size(about.len))
 }
 
+/// Others are refused in any case.
+#[cfg(feature = "restoring")]
+fn is_restorable(about: &About) -> bool {
+    about.environment == Environment::SysMmc && matches!(about.kind, Kind::Account | Kind::Device)
+}
+
 /// Whether everything that the user looks for is in the text about a backup. One
 /// with a damaged description is always shown, as nobody knows what it is.
 fn is_wanted(texts: &Texts, backup: &Listed, search: &str) -> bool {
@@ -157,7 +171,12 @@ impl Backups {
                 thread::sleep(REFRESH);
             }
         });
-        Self { settings, state }
+        Self {
+            settings,
+            state,
+            #[cfg(feature = "restoring")]
+            restores: Restores::default(),
+        }
     }
 
     /// Everything shown that is not from the [`Texts`].
@@ -196,8 +215,12 @@ impl Backups {
                 self.choose(texts.get("backups"), ui.ctx().clone());
             }
         });
-        if state.list.iter().any(|b| b.about.is_some()) {
-            ui.label(texts.get("not_restorable"));
+        #[cfg(feature = "restoring")]
+        let (is_hinted, hint) = (|a: &About| !is_restorable(a), "restorable_hint");
+        #[cfg(not(feature = "restoring"))]
+        let (is_hinted, hint) = (|_: &About| true, "not_restorable");
+        if state.list.iter().filter_map(|b| b.about.as_ref()).any(is_hinted) {
+            ui.label(texts.get(hint));
         }
         let State { list, checks, search, deleting, problem, .. } = &mut *state;
         if list.len() > FEW {
@@ -223,6 +246,8 @@ impl Backups {
                         Some(Action::Open) => *problem = crate::open(&backup.folder).err(),
                         None => {}
                     }
+                    #[cfg(feature = "restoring")]
+                    self.restores.show(ui, texts, &backup.folder);
                     if deleting.as_ref() != Some(&backup.folder) {
                         return;
                     }
@@ -261,7 +286,15 @@ impl Backups {
             if ui.add_enabled(!matches!(result, Some(Check::Running)), button).clicked() {
                 action = Some(Action::Check);
             }
-            if ui.button(texts.get("delete")).clicked() {
+            #[cfg(feature = "restoring")]
+            if let Some(about) = backup.about.as_ref().filter(|a| is_restorable(a)) {
+                self.restores.show_button(ui, texts, &backup.folder, about.id);
+            }
+            #[cfg(feature = "restoring")]
+            let is_used = self.restores.is_running(&backup.folder);
+            #[cfg(not(feature = "restoring"))]
+            let is_used = false;
+            if ui.add_enabled(!is_used, egui::Button::new(texts.get("delete"))).clicked() {
                 action = Some(Action::Delete);
             }
         });
@@ -332,6 +365,8 @@ mod tests {
     fn backups_are_found_by_what_is_shown_of_them() {
         let texts = Texts::for_names(["en"]);
         let about = About {
+            #[cfg(feature = "restoring")]
+            id: nxbridge_core::tls::Fingerprint([1; 32]),
             console: "Living room".into(),
             time: "2026-12-29 08:15:00".into(),
             title: 0xABC0,
@@ -355,7 +390,12 @@ mod tests {
     fn the_folder_can_be_chosen_before_the_first_backup() {
         let dir = tempfile::tempdir().unwrap();
         let settings = Arc::new(Settings::open_in(dir.path().into()).unwrap());
-        let backups = Backups { settings, state: Arc::default() };
+        let backups = Backups {
+            settings,
+            state: Arc::default(),
+            #[cfg(feature = "restoring")]
+            restores: Restores::default(),
+        };
         let texts = Texts::for_names(["en"]);
         for can_be_made in [false, true] {
             let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
