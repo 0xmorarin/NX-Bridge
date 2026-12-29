@@ -37,15 +37,16 @@ jobs:
       - name: Build
         run: >
           docker run --rm -v "$PWD:/work" -w /work/switch "$IMAGE"
-          sh -ec 'make -C sysmodule -j4; make -C savereader -j4'
+          sh -ec 'make -C sysmodule -j4; make -C savereader -j4; make -C savewriter -j4'
       - name: Check permissions
         run: >
           docker run --rm -v "$PWD:/work" -w /work "$IMAGE" sh -ec '
           bin=/opt/devkitpro/devkitA64/bin/aarch64-none-elf;
           python3 tools/check_npdm.py $bin-objdump switch/sysmodule/nx-bridge.elf switch/sysmodule/nx-bridge.json;
           python3 tools/check_npdm.py $bin-objdump switch/savereader/nx-bridge-saves.elf switch/savereader/nx-bridge-saves.json;
+          python3 tools/check_npdm.py $bin-objdump switch/savewriter/nx-bridge-restore.elf switch/savewriter/nx-bridge-restore.json;
           python3 tools/check_modules.py $bin-nm switch'
-      # Without the module that reads saves, which is not released yet.
+      # Without the modules for saves, which are not released yet.
       - name: Package
         run: |
           dir=dist/atmosphere/contents/42004E5842524700
@@ -55,7 +56,7 @@ jobs:
           cp LICENSE dist
           python3 tools/third_party_switch.py switch/sysmodule/build/nx-bridge.map > dist/THIRD-PARTY.txt
           cd dist && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | tee SHA256SUMS
-          if grep saves SHA256SUMS; then exit 1; fi
+          if grep -E 'saves|restore|4252470[12]' SHA256SUMS; then exit 1; fi
           # The order in the finished file differs from build to build, its parts do not.
           sha256sum ../switch/savereader/nx-bridge-saves.{nso,npdm}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

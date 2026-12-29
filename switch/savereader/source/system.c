@@ -2,6 +2,11 @@
 
 #include <string.h>
 
+// The module that changes saves includes this file, and opens them for that.
+#ifndef OPEN_SAVE
+#define OPEN_SAVE fsOpenReadOnlySaveDataFileSystem
+#endif
+
 // Atmosphere's own items.
 #define CONFIG_EMUMMC_TYPE 65007
 #define PM_GET_PROCESS_ID 65000
@@ -220,7 +225,7 @@ static NxbSavesResult system_open(void *ctx, const NxbSaveId *id)
         .save_data_type = to_type(id->kind),
         .save_data_index = id->index,
     };
-    return to_result(fsOpenReadOnlySaveDataFileSystem(&g_save, g_save_space, &attr));
+    return to_result(OPEN_SAVE(&g_save, g_save_space, &attr));
 }
 
 static void entries_end(void *ctx)

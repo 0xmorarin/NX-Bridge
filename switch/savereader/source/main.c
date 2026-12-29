@@ -27,7 +27,13 @@ static Handle g_session;
 static bool g_greeted;
 // When the session was accepted, or had its last request.
 static u64 g_last_use;
+// The module that changes saves includes this file, with others of these.
+#ifndef SERVICE_NAME
+#define SERVICE_NAME NXB_SAVES_SERVICE
+#define INIT_READER() nxb_reader_init(&g_reader, &SYSTEM_BACKEND)
+#define CALL_READER(...) nxb_reader_call(&g_reader, __VA_ARGS__)
 static NxbSaveReader g_reader;
+#endif
 
 void __libnx_initheap(void)
 {
@@ -54,7 +60,7 @@ void __appInit(void)
     if (spl_ready)
         splExit();
     g_ready = hosversionGet() != 0 && R_SUCCEEDED(pminfoInitialize()) && R_SUCCEEDED(fsInitialize()) &&
-              R_SUCCEEDED(smRegisterService(&g_port, smEncodeName(NXB_SAVES_SERVICE), false, 8));
+              R_SUCCEEDED(smRegisterService(&g_port, smEncodeName(SERVICE_NAME), false, 8));
     // One is used at a time. Those that ended here count until the other side
     // closes them too.
     // The connection to sm stays, as closing it would remove the service.
@@ -135,8 +141,8 @@ static bool handle_message(void)
     if (!g_greeted)
         return false;
     if (has_buffers && header.magic == CMIF_IN_HEADER_MAGIC && header.command_id == 0) {
-        nxb_reader_call(&g_reader, hipcGetBufferAddress(&in), hipcGetBufferSize(&in), hipcGetBufferAddress(&out),
-                        hipcGetBufferSize(&out), &reply);
+        CALL_READER(hipcGetBufferAddress(&in), hipcGetBufferSize(&in), hipcGetBufferAddress(&out),
+                    hipcGetBufferSize(&out), &reply);
         rc = 0;
     }
 
@@ -153,7 +159,7 @@ int main(int argc, char *argv[])
 {
     (void)argc;
     (void)argv;
-    nxb_reader_init(&g_reader, &SYSTEM_BACKEND);
+    INIT_READER();
     while (!g_ready)
         svcSleepThread(1000000000000);
 

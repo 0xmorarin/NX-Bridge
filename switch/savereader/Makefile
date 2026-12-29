@@ -37,11 +37,11 @@ include $(DEVKITPRO)/libnx/switch_rules
 #   of a homebrew executable (.nro). This is intended to be used for sysmodules.
 #   NACP building is skipped as well.
 #---------------------------------------------------------------------------------
-TARGET		:=	nx-bridge-saves
+TARGET		?=	nx-bridge-saves
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
-INCLUDES	:=	../common/include
+INCLUDES	?=	../common/include
 #ROMFS	:=	romfs
 
 #---------------------------------------------------------------------------------

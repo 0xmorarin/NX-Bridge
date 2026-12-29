@@ -1,8 +1,8 @@
 """Checks the finished modules: check_modules.py <nm> <folder with the modules>
 
 The right to read saves is also the right to change them. So this makes sure that
-only one module has it, that this module has nothing else, and that it contains
-only the functions listed here. This finds mistakes. It cannot prove that a
+only the modules for that have it, that these have nothing else, and that they
+contain only the functions listed here. This finds mistakes. It cannot prove that a
 module could not be made to do something else.
 """
 import re
@@ -13,6 +13,14 @@ import sys
 SD_CARD = 1 << 21
 SAVES = 1 << 5
 
+READING = {
+    "fsDirClose", "fsDirRead", "fsExit", "fsFileClose", "fsFileGetSize", "fsFileRead", "fsFsClose",
+    "fsFsOpenDirectory", "fsFsOpenFile", "fsInitialize",
+    "fsOpenSaveDataInfoReader", "fsReadSaveDataFileSystemExtraDataBySaveDataSpaceId",
+    "fsSaveDataInfoReaderClose", "fsSaveDataInfoReaderRead",
+    "pminfoExit", "pminfoGetProgramId", "pminfoGetServiceSession", "pminfoInitialize",
+    "splExit", "splGetConfig", "splInitialize",
+}
 MODULES = {
     "sysmodule/nx-bridge": {
         "program": 0x42004E5842524700,
@@ -26,13 +34,17 @@ MODULES = {
         "rights": SAVES,
         "uses": {"fsp-srv", "pm:info", "spl:"},
         "offers": {"nxb:save"},
-        "functions": {
-            "fsDirClose", "fsDirRead", "fsExit", "fsFileClose", "fsFileGetSize", "fsFileRead", "fsFsClose",
-            "fsFsOpenDirectory", "fsFsOpenFile", "fsInitialize", "fsOpenReadOnlySaveDataFileSystem",
-            "fsOpenSaveDataInfoReader", "fsReadSaveDataFileSystemExtraDataBySaveDataSpaceId",
-            "fsSaveDataInfoReaderClose", "fsSaveDataInfoReaderRead",
-            "pminfoExit", "pminfoGetProgramId", "pminfoGetServiceSession", "pminfoInitialize",
-            "splExit", "splGetConfig", "splInitialize",
+        "functions": READING | {"fsOpenReadOnlySaveDataFileSystem"},
+    },
+    # Not part of any release.
+    "savewriter/nx-bridge-restore": {
+        "program": 0x42004E5842524702,
+        "rights": SAVES,
+        "uses": {"fsp-srv", "pm:info", "spl:"},
+        "offers": {"nxb:rest"},
+        "functions": READING | {
+            "fsOpenSaveDataFileSystem", "fsFsGetEntryType", "fsFsDeleteFile", "fsFsDeleteDirectory",
+            "fsFsCreateDirectory", "fsFsCreateFile", "fsFileWrite", "fsFsCommit",
         },
     },
 }

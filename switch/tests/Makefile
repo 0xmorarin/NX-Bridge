@@ -36,9 +36,10 @@ build/test_net: test_net.c $(wildcard fake/*.h ../sysmodule/source/net.*) ../com
 		-Wl,--wrap=accept,--wrap=poll,--wrap=send,--wrap=setsockopt -o $@
 
 # Both modules with the real headers of libnx, which build and read the messages.
-test_ipc: build/test_ipc build/test_sd
+test_ipc: build/test_ipc build/test_sd build/test_changes
 	./build/test_ipc
 	./build/test_sd
+	./build/test_changes
 
 # libnx reads the process id where the console allows it.
 IPC_FLAGS := $(CFLAGS) -std=gnu11 -fno-sanitize=alignment -D_GNU_SOURCE -Ifake/ipc -isystem $(LIBNX) -I../savereader/source -I../sysmodule/source
@@ -51,6 +52,10 @@ build/test_ipc: test_ipc.c $(wildcard fake/ipc/*.h ../savereader/source/* ../sys
 build/test_sd: test_sd.c $(wildcard fake/ipc/*.h ../sysmodule/source/sd*) $(wildcard ../common/include/*.h)
 	mkdir -p build
 	$(CC) $(IPC_FLAGS) -DNXB_SD_WRITE test_sd.c ../sysmodule/source/sd.c ../sysmodule/source/sd_write.c -o $@
+
+build/test_changes: test_changes.c $(wildcard fake/ipc/*.h ../savewriter/source/* ../savereader/source/*) $(wildcard ../common/include/*.h)
+	mkdir -p build
+	$(CC) $(IPC_FLAGS) -I../savewriter/source test_changes.c ../savewriter/source/changes.c ../savewriter/source/writer.c -o $@
 
 clean:
 	rm -rf build
