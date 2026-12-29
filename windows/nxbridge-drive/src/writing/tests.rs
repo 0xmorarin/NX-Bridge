@@ -193,7 +193,7 @@ fn a_lost_answer_is_asked_for_again() {
     b.lose(CREATE_DIR, false);
     b.close(&b.drafts.create_folder(&b.tree, "\\d").unwrap(), false);
     assert!(b.sd.path().join("d").is_dir());
-    assert_eq!(b.trash(), ["/b", "/c"]);
+    assert_eq!(b.trash(), ["/c"]);
     assert!(b.told().is_empty());
     b.assert_clean();
 }
@@ -210,8 +210,8 @@ fn what_nobody_can_tell_is_reported_as_unknown() {
     assert_eq!(told.len(), 1);
     assert_eq!((&*told[0].path, &told[0].why), ("/a", &Why::Unknown));
     assert_eq!(told[0].what, Task::Move { to: "/b".into() });
-    // Nothing is taken back on a guess. The old one is in the trash.
-    assert_eq!((b.on_sd("b").as_deref(), b.trash()), (Some("a"), vec!["/b".to_string()]));
+    // Nothing is taken back on a guess.
+    assert_eq!((b.on_sd("b").as_deref(), b.trash().len()), (Some("a"), 0));
 
     b.lose(TRASH, true);
     let c = b.open("\\c");
@@ -233,7 +233,7 @@ fn a_file_that_may_be_stored_is_looked_at() {
     assert!(is_unknown(b.drafts.flush(&b.tree, &f.path)));
     b.back_online();
     b.close(&f, true);
-    assert_eq!((b.on_sd("f").as_deref(), b.trash().len()), (Some("old+new"), 1));
+    assert_eq!((b.on_sd("f").as_deref(), b.trash().len()), (Some("old+new"), 0));
     assert!(b.told().is_empty());
     b.assert_clean();
 

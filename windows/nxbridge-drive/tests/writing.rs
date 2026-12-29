@@ -172,14 +172,12 @@ fn copies_files_in() {
         assert!(b.on_sd(&name).unwrap() == data);
         assert!(fs::read(b.root.join(&name)).unwrap() == data);
     }
-    // An existing file is replaced, and moves to the trash.
+    // An existing file is replaced.
     fs::copy(b.source(b"new"), b.root.join("ゲーム/OLD.bin")).unwrap();
     assert_eq!(b.on_sd("ゲーム/old.bin").unwrap(), b"new");
     assert_eq!(names(&b.root.join("ゲーム")).len(), 5);
     b.unmount();
-    let trash = b.trash();
-    assert_eq!(trash.len(), 1, "nothing appeared before it was complete: {trash:?}");
-    assert!(trash[0].replaced && trash[0].path.as_deref() == Some("/ゲーム/old.bin"));
+    assert_eq!(b.trash(), []);
     assert_eq!(b.failures(), 0);
 }
 
@@ -246,7 +244,7 @@ fn changes_parts_of_files() {
     assert!(b.on_sd("f.bin").unwrap() == expected);
     assert_eq!(fs::metadata(&path).unwrap().len(), 2_100_003);
     b.unmount();
-    assert_eq!(b.trash().len(), 3);
+    assert_eq!(b.trash(), []);
 }
 
 #[test]
@@ -340,7 +338,7 @@ fn moves_and_deletes() {
     b.unmount();
     let mut paths: Vec<_> = b.trash().into_iter().filter_map(|i| i.path).collect();
     paths.sort();
-    assert_eq!(paths, ["/a", "/a/two.txt", "/b/three.txt"]);
+    assert_eq!(paths, ["/a", "/a/two.txt"]);
     assert_eq!(b.failures(), 0);
 }
 

@@ -401,15 +401,15 @@ fn the_trash_can_be_listed_restored_and_emptied() {
     assert_eq!(trash_items(&mut c), []);
     fs::write(at("f"), b"old").unwrap();
     trash_tree(b.sd.path(), &mut c, "/d");
-    let known = Known::read(&mut c, "/f", 0).unwrap();
-    replace(&mut c, &b.source(b"new"), "/f", &known, 0).unwrap();
+    c.trash_now("/f").unwrap();
+    fs::write(at("f"), b"new").unwrap();
 
     let items = trash_items(&mut c);
     assert_eq!(items.len(), 2);
     let dir = items.iter().find(|i| i.is_dir).unwrap();
     let file = items.iter().find(|i| !i.is_dir).unwrap();
     assert_eq!((dir.path.as_deref(), dir.replaced), (Some("/d"), false));
-    assert_eq!((file.path.as_deref(), file.replaced, file.len), (Some("/f"), true, 3));
+    assert_eq!((file.path.as_deref(), file.replaced, file.len), (Some("/f"), false, 3));
     assert!(file.removed > 0);
 
     // Nothing is overwritten, and the item stays if it cannot be restored.
@@ -667,7 +667,7 @@ fn deleted_things_move_to_the_trash() {
 }
 
 #[test]
-fn a_replaced_file_moves_to_the_trash() {
+fn a_file_that_was_replaced_is_gone() {
     let b = Bench::new();
     let mut c = b.client();
     let file = b.sd.path().join("f");
@@ -675,7 +675,7 @@ fn a_replaced_file_moves_to_the_trash() {
     let known = Known::read(&mut c, "/f", 2).unwrap();
     replace(&mut c, &b.source(b"newer"), "/f", &known, 2).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"newer");
-    assert_eq!(trash_of(b.sd.path()), [('R', "/f".into(), Some(b"old".into()))]);
+    assert!(trash_of(b.sd.path()).is_empty());
 
     // Neither a file nobody has seen nor a folder is replaced.
     let source = b.source(b"x");
@@ -690,7 +690,64 @@ fn a_replaced_file_moves_to_the_trash() {
     assert_eq!(c.begin_replacing("/none", 0, 0, 0), Err(RemoteError::NotFound));
     c.create_dir_now("/d").unwrap();
     assert!(c.begin_replacing("/d", 0, 0, 0).is_err());
-    assert_eq!(trash_of(b.sd.path()).len(), 1);
+    assert!(trash_of(b.sd.path()).is_empty());
+}
+
+/// A program on the console uses the file in the worst moments.
+#[test]
+fn an_old_version_goes_only_after_the_new_one_is_seen() {
+    for is_move in [false, true] {
+        let b = Bench::new();
+        let mut c = b.client();
+        let at = |p: &str| b.sd.path().join(p);
+        fs::write(at("f"), b"old").unwrap();
+        fs::write(at("g"), b"new").unwrap();
+        let mut go = || {
+            if is_move {
+                let Subject::File(version) = c.subject("/f") else { panic!() };
+                let what = c.subject("/g");
+                return once(&mut c, 0, |c, t| c.rename(t, "/g", what, "/f", Move::Replacing(version)));
+            }
+            let known = Known::read(&mut c, "/f", 0).unwrap();
+            match replace(&mut c, &b.source(b"new"), "/f", &known, 0) {
+                Err(UploadError::Remote(e)) => Err(e),
+                Err(UploadError::DestinationExists) => Err(RemoteError::AlreadyExists),
+                result => {
+                    result.unwrap();
+                    Ok(())
+                }
+            }
+        };
+        // It writes to it right before it is moved away: that stays.
+        *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(|is_done, from, _| {
+            if !is_done && from.ends_with("f") {
+                fs::write(from, b"written by a game").unwrap();
+            }
+        }));
+        assert_eq!(go(), Err(RemoteError::Changed));
+        assert_eq!(fs::read(at("f")).unwrap(), b"written by a game");
+        assert_eq!(fs::read(at("g")).unwrap(), b"new");
+        assert!(trash_of(b.sd.path()).is_empty());
+        // It makes another file in the place, as long as the new one: both stay.
+        *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(|is_done, from, _| {
+            if is_done && from.ends_with("f") {
+                fs::write(from, b"its").unwrap();
+            }
+        }));
+        assert_eq!(go(), Err(RemoteError::AlreadyExists));
+        assert_eq!(fs::read(at("f")).unwrap(), b"its");
+        let kept = ('R', "/f".into(), Some(b"written by a game".into()));
+        assert_eq!(trash_of(b.sd.path()), std::slice::from_ref(&kept));
+        // The new one is not there as it should be: the old one can be restored.
+        *b.console.knobs.on_move.lock().unwrap() = Some(Box::new(|is_done, _, to| {
+            if is_done && to.ends_with("f") {
+                fs::write(to, b"something else").unwrap();
+            }
+        }));
+        go().unwrap();
+        assert_eq!(trash_of(b.sd.path()), [('R', "/f".into(), Some(b"its".into())), kept]);
+        assert!(!at("nxbridge/replacing").exists());
+    }
 }
 
 #[test]
@@ -745,7 +802,7 @@ fn a_replacement_survives_a_cut_at_every_byte() {
         replace(&mut c, &source, &path, &known, 3).unwrap_or_else(|e| panic!("cut after {cut} bytes: {e}"));
         assert_eq!(fs::read(b.sd.path().join(name)).unwrap(), b"new");
     }
-    assert_eq!(trash_of(b.sd.path()).len(), 800 - 38);
+    assert!(trash_of(b.sd.path()).is_empty());
 }
 
 /// Loses the first connection after some bytes, and finds the console restarted
@@ -815,7 +872,7 @@ fn restart(sd: &Path, first_id: u64) -> Client<Cutting> {
 #[test]
 fn losing_power_never_loses_a_file() {
     let mut outcomes = HashSet::new();
-    let mut gaps = 0;
+    let (mut gaps, mut left) = (0, 0);
     for changes in 0..40 {
         for again in [None, Some(0), Some(1), Some(2)] {
             let b = Bench::new();
@@ -846,7 +903,8 @@ fn losing_power_never_loses_a_file() {
             let trash = trash_of(b.sd.path());
             let old_in_trash = trash.contains(&('R', "/replaced".into(), Some(b"old".into())));
             match &now[..] {
-                b"new" => assert!(old_in_trash, "{why}"),
+                // Nobody can tell after an interruption whether it is the new one.
+                b"new" => left += u32::from(old_in_trash),
                 b"old" => assert!(!replaced && !old_in_trash, "{why}"),
                 _ => panic!("{why}: damaged"),
             }
@@ -865,7 +923,7 @@ fn losing_power_never_loses_a_file() {
     // Power was lost before, between, and after both changes, and while neither
     // version was in place.
     assert_eq!(outcomes.len(), 3, "{outcomes:?}");
-    assert!(gaps > 0);
+    assert!(gaps > 0 && left > 0);
 }
 
 #[test]
@@ -1133,12 +1191,12 @@ fn only_the_version_that_was_seen_is_changed() {
     for what in [Subject::File(f + 1), Subject::Folder] {
         assert_eq!(once(&mut c, 0, |c, t| c.trash(t, "/g", what)), Err(RemoteError::Changed));
     }
-    assert_eq!(trash_of(b.sd.path()), [('R', "/g".into(), Some(b"target".into()))]);
+    assert!(trash_of(b.sd.path()).is_empty());
 }
 
 #[test]
 fn moving_over_a_file_or_respelling_it_survives_losing_power() {
-    let mut seen = HashSet::new();
+    let (mut seen, mut left) = (HashSet::new(), 0);
     for changes in 0..14 {
         for how in ["replace", "respell", "respell folder"] {
             let b = Bench::new();
@@ -1179,11 +1237,13 @@ fn moving_over_a_file_or_respelling_it_survives_losing_power() {
             let is_replaced = is_new && how == "replace";
             assert_eq!(fs::read(at("name")).unwrap(), if is_replaced { b"new" } else { b"old" }, "{why}");
             assert_eq!(names.len(), 2 - usize::from(is_replaced), "{why}");
-            assert_eq!(trash.len(), usize::from(is_replaced), "{why}");
+            assert!(trash.is_empty() || is_replaced, "{why}");
+            left += trash.len();
             seen.insert((how, is_new));
         }
     }
     assert_eq!(seen.len(), 6, "{seen:?}");
+    assert!(left > 0);
 }
 
 #[test]
@@ -1249,7 +1309,7 @@ fn an_empty_file_that_grew_is_not_replaced() {
     fs::write(&file, b"").unwrap();
     let known = Known::read(&mut c, "/f", 0).unwrap();
     replace(&mut c, &b.source(b""), "/f", &known, 0).unwrap();
-    assert_eq!(trash_items(&mut c).len(), 1);
+    assert_eq!(trash_items(&mut c), []);
 }
 
 #[test]

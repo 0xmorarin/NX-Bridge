@@ -23,9 +23,10 @@
 // Where platforms keep a file that is still being received.
 #define NXB_TEMP_PATH NXB_INTERNAL_DIR "/incoming.tmp"
 
-// Files and folders that were deleted or replaced. Each has a folder named
-// after its id, with "item" and "info", which holds 'D' or 'R' and the path
-// where the item was.
+// Files and folders that were deleted, and old versions of files while they are
+// being replaced, which stay if that is not certain to have worked. Each has a
+// folder named after its id, with "item" and "info", which holds 'D' or 'R' and
+// the path where the item was.
 #define NXB_TRASH_DIR NXB_INTERNAL_DIR "/trash"
 // Exists while a file is being replaced, and holds the id of the old version,
 // after a checksum of it.

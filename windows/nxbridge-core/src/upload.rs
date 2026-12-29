@@ -165,10 +165,10 @@ fn blocks_of(len: u64) -> impl Iterator<Item = (u64, u32)> {
 
 /// Like [`upload`], but takes the place of the file that exists at `path`, if it
 /// still contains what is `known` of it. The old file stays until the new one is
-/// complete, and moves to the console's trash then.
+/// complete and in its place. If that is not certain, it is in the console's trash.
 ///
 /// It is compared right before that. Should a program on the console change it
-/// in the moment between, what it wrote is in the trash.
+/// in the moment between, it stays, and this fails.
 pub fn replace<S: Store>(
     remote: &mut S,
     source: &Path,

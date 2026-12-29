@@ -129,6 +129,9 @@ unsafe extern "C" {
     fn nxb_server_run(server: *mut Server, stream: *const Stream);
 }
 
+/// Gets whether it was moved already, from where and to where.
+type OnMove = Box<dyn FnMut(bool, &Path, &Path) + Send>;
+
 /// Things tests can change while the console runs.
 pub struct Knobs {
     pub free: AtomicU64,
@@ -139,6 +142,9 @@ pub struct Knobs {
     pub changes: AtomicU64,
     /// The storage does not tell anything about what has this name in the trash.
     pub unreadable: Mutex<Option<&'static str>>,
+    /// Runs right before and after something is moved, as a program on the
+    /// console could.
+    pub on_move: Mutex<Option<OnMove>>,
 }
 
 struct Host {
@@ -162,6 +168,20 @@ impl Host {
             u64::MAX => {}
             n => self.knobs.changes.store(n - 1, Ordering::SeqCst),
         }
+        Ok(())
+    }
+
+    /// Moves something, to where nothing is.
+    fn move_to(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let tell = |is_done| {
+            if let Some(hook) = self.knobs.on_move.lock().unwrap().as_mut() {
+                hook(is_done, from, to);
+            }
+        };
+        self.change()?;
+        tell(false);
+        fs::rename(from, to)?;
+        tell(true);
         Ok(())
     }
 
@@ -304,7 +324,7 @@ unsafe extern "C" fn temp_commit(host: &mut Host, path: *const c_char) -> FsResu
         return FsResult::AlreadyExists;
     }
     host.temp = None;
-    match host.change().and_then(|()| fs::rename(host.temp_path(), path)) {
+    match host.move_to(&host.temp_path(), &path) {
         Ok(()) => FsResult::Ok,
         Err(e) => {
             host.temp = File::options().read(true).write(true).open(host.temp_path()).ok();
@@ -332,7 +352,7 @@ unsafe extern "C" fn rename(host: &mut Host, from: *const c_char, to: *const c_c
     if to.exists() {
         return FsResult::AlreadyExists;
     }
-    answer(host.change().and_then(|()| fs::rename(from, to)))
+    answer(host.move_to(&from, &to))
 }
 
 unsafe extern "C" fn save(host: &mut Host, path: *const c_char, data: *const u8, len: usize) -> FsResult {
@@ -468,6 +488,7 @@ impl Console {
             decay: AtomicBool::new(false),
             changes: AtomicU64::new(changes),
             unreadable: Mutex::new(None),
+            on_move: Mutex::new(None),
         });
         let host =
             Host { root: root.into(), knobs: knobs.clone(), dir: None, temp: None, hash: Sha256::new() };

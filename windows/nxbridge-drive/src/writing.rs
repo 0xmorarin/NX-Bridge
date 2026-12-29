@@ -952,7 +952,7 @@ impl Drafts {
         }
     }
 
-    /// Moves a file or folder. A file that is replaced goes to the console's trash.
+    /// Moves a file or folder.
     ///
     /// Nothing is moved while someone has something open that would be lost sight
     /// of: something below a folder, or the file that would be replaced.

@@ -1,4 +1,4 @@
-//! What was deleted or replaced on a console stays in its trash. More requests
+//! What was deleted on a console stays in its trash. More requests
 //! to the program that is connected to it:
 //!
 //! - `trash <console>` is answered by a line for each item, and `end`.

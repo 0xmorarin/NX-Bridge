@@ -565,19 +565,25 @@ static bool is_same(NxbServer *s, const char *path, bool is_dir, uint64_t versio
     return true;
 }
 
-// Moves what is at old to the trash, and then something else to its place: the
+// Moves what is at old out of the way, and then something else to its place: the
 // received file if from is NULL, or else what is at from. If that is old itself,
 // it only gets the new spelling. At any moment, what was at old is either
 // there or found by recover, which also puts it back if the second step fails.
-static NxbFsResult swap(NxbServer *s, const char *old, const char *from, const char *to)
+//
+// A file that was replaced is deleted once the new one is seen in its place.
+// If anything prevents that, it stays in the trash. The versions are those of the
+// file at old, and of the one at from.
+static bool swap(NxbServer *s, const char *old, uint64_t old_version, const char *from, uint64_t version,
+                 const char *to)
 {
     const NxbPlatform *p = s->platform;
     uint8_t raw[NXB_DIGEST_LEN + 8];
     uint64_t id = 0;
+    bool is_changed = false;
 
     NxbFsResult r = trash_prepare(s, old, 'R', &id);
     if (r != NxbFs_Ok)
-        return r;
+        return fail_fs(s, r);
     TrashPath item = trash_path(id, "/item");
     put_le(raw + NXB_DIGEST_LEN, id, 8);
     hash(s, raw + NXB_DIGEST_LEN, 8, raw);
@@ -587,16 +593,27 @@ static NxbFsResult swap(NxbServer *s, const char *old, const char *from, const c
         r = p->rename(p->ctx, old, item.text);
     else
         trash_forget(s, id);
-    if (r == NxbFs_Ok && from == NULL)
-        r = p->temp_commit(p->ctx, to);
-    else if (r == NxbFs_Ok)
-        r = p->rename(p->ctx, from == old ? item.text : from, to);
+    NxbFileInfo info = {0};
+    if (r == NxbFs_Ok && from != old) {
+        // Nobody can write to it any more. This finds what was written since the
+        // request was checked.
+        r = p->stat(p->ctx, item.text, &info);
+        is_changed = r == NxbFs_Ok && (info.is_dir || info.version != old_version);
+    }
+    if (r == NxbFs_Ok && !is_changed) {
+        r = from == NULL ? p->temp_commit(p->ctx, to) : p->rename(p->ctx, from == old ? item.text : from, to);
+        if (r == NxbFs_Ok && from != old && p->stat(p->ctx, to, &info) == NxbFs_Ok && !info.is_dir &&
+            (from == NULL ? info.len == s->upload_len : info.version == version))
+            p->remove(p->ctx, item.text);
+    }
     recover(s);
-    return r;
+    if (is_changed)
+        return fail(s, Status_Changed, "");
+    return r == NxbFs_Ok || fail_fs(s, r);
 }
 
 #define MOVE_IS_DIR 1
-// A file at the destination, with the second version, goes to the trash.
+// A file at the destination, with the second version, is replaced.
 #define MOVE_REPLACES 2
 // Both paths mean the same to the storage, which would not allow the move.
 #define MOVE_RESPELLS 4
@@ -626,18 +643,16 @@ static bool handle_move(NxbServer *s)
         return fail(s, Status_Refused, "a folder cannot be moved into itself");
     if (!is_same(s, s->path, is_dir, version))
         return false;
-    NxbFsResult r;
-    if (flags & MOVE_RESPELLS) {
-        r = swap(s, s->path, s->path, s->child);
-    } else if (flags & MOVE_REPLACES) {
+    if (flags & MOVE_RESPELLS)
+        return swap(s, s->path, version, s->path, version, s->child) && ok(s, 0);
+    if (flags & MOVE_REPLACES) {
         if (is_dir)
             return fail(s, Status_Refused, "a folder cannot replace anything");
         if (!is_same(s, s->child, false, old_version))
             return false;
-        r = swap(s, s->child, s->path, s->child);
-    } else {
-        r = p->rename(p->ctx, s->path, s->child);
+        return swap(s, s->child, old_version, s->path, version, s->child) && ok(s, 0);
     }
+    NxbFsResult r = p->rename(p->ctx, s->path, s->child);
     return r == NxbFs_Ok ? ok(s, 0) : fail_fs(s, r);
 }
 
@@ -797,7 +812,7 @@ static bool handle_restore(NxbServer *s)
     return ok(s, 0);
 }
 
-// Takes an id. This is the only request that destroys anything. The item gets
+// Takes an id. This is the only request that destroys what was deleted. The item gets
 // another name first, so that what is left of it after an interruption is not
 // taken for something complete. Doing it again deletes the rest.
 static bool handle_purge(NxbServer *s)
@@ -1014,8 +1029,8 @@ static bool handle_commit(NxbServer *s)
             return fail(s, Status_Changed, "");
         if (r == NxbFs_Ok && s->upload_compared != info.len)
             return fail(s, Status_Refused, "the old file has not been compared");
-        if (r == NxbFs_Ok)
-            r = swap(s, s->upload_path, NULL, s->upload_path);
+        if (r == NxbFs_Ok && !swap(s, s->upload_path, s->upload_old_version, NULL, 0, s->upload_path))
+            return false;
     } else if (r == NxbFs_Ok) {
         r = p->temp_commit(p->ctx, s->upload_path);
     }

@@ -42,7 +42,8 @@ pub struct TrashItem {
     pub id: u64,
     /// Where it was, or `None` if that is not known any more.
     pub path: Option<String>,
-    /// Whether a new version took its place, rather than being deleted.
+    /// Whether it is an earlier version of a file, and not something that was
+    /// deleted. These are left if replacing the file was interrupted.
     pub replaced: bool,
     pub is_dir: bool,
     /// Deleting it for good was interrupted. What is left cannot be restored,
@@ -178,8 +179,9 @@ pub trait Remote {
 /// Consoles that accept new files.
 ///
 /// A file is collected out of sight and appears at its path only when
-/// committed. What is deleted or replaced moves to the console's trash, and only
-/// [`purge`](Self::purge) destroys anything.
+/// committed. A file that is replaced goes away once the new one is in its place.
+/// What is deleted moves to the console's trash, and only [`purge`](Self::purge)
+/// destroys it.
 ///
 /// What must not be done twice takes a ticket, and is best called through
 /// [`once`](crate::once).

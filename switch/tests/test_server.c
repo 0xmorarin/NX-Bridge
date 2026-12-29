@@ -137,6 +137,8 @@ static void fs_dir_close(void *ctx)
     g_dir_open = false;
 }
 
+static bool g_in_place;
+
 static NxbFsResult temp_create(void *ctx, uint64_t len)
 {
     (void)ctx;
@@ -179,6 +181,7 @@ static NxbFsResult temp_commit(void *ctx, const char *path)
     NxbFsResult r = maybe_fail();
     if (r == NxbFs_Ok) {
         g_temp = false;
+        g_in_place = true;
         g_commits++;
     }
     return r;
@@ -218,7 +221,10 @@ static NxbFsResult fs_rename(void *ctx, const char *from, const char *to)
     if (!is_own(to))
         check_path(to);
     g_moves++;
-    return maybe_fail();
+    NxbFsResult r = maybe_fail();
+    // Out of the way, or into the place.
+    g_in_place = r == NxbFs_Ok && !is_own(from) && !is_own(to);
+    return r;
 }
 
 static NxbFsResult save(void *ctx, const char *path, const void *data, size_t len)
@@ -233,9 +239,10 @@ static NxbFsResult save(void *ctx, const char *path, const void *data, size_t le
 static NxbFsResult fs_remove(void *ctx, const char *path)
 {
     (void)ctx;
-    // Only the server's own files are ever deleted.
+    // Only the server's own files are ever deleted, and a file that was replaced
+    // after the new one was moved to its place.
     assert(is_own(path) && strcmp(path, NXB_INTERNAL_DIR) != 0 && strcmp(path, NXB_TRASH_DIR) != 0);
-    assert(strstr(path, "/item") == NULL);
+    assert(strstr(path, "/item") == NULL || g_in_place);
     return maybe_fail();
 }
 
