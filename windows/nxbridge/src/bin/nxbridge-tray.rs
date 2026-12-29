@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 #[cfg(not(feature = "writing"))]
 use nxbridge::mount_console;
 use nxbridge::{
-    Autostart, BackupService, Instance, Overview, Pace, Problem, Settings, Shared, Status, Texts, Timing,
-    changes, keep_connected, search,
+    Autostart, BackupService, Instance, Overview, Problem, Settings, Shared, Status, Texts, Timing, changes,
+    keep_connected, search,
 };
 #[cfg(feature = "writing")]
 use nxbridge::{UnsavedFiles, mount_writable};
@@ -306,7 +306,6 @@ fn main() {
     let backups = BackupService::new(settings.clone());
     // Without it there are drives, and the window says that it cannot make backups.
     let _ = backups.start();
-    backups.start_automatic(Pace::default());
 
     let (stop, stopped) = mpsc::channel();
     let target = window as usize;

@@ -7,12 +7,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use console_sim::{Console, Pairing, SimSave, SimSaves};
 use nxbridge::{
-    BackupClient, BackupService, Event, KEPT, Pace, SaveProblem, Settings, Shared, Timing, Traffic,
-    keep_connected, pair,
+    BackupClient, BackupService, Event, SaveProblem, Settings, Shared, Timing, Traffic, keep_connected, pair,
 };
 use nxbridge_backup::{Environment, Folders, Kind, check};
 use nxbridge_core::tls::Fingerprint;
@@ -24,11 +23,6 @@ use tempfile::TempDir;
 static ONE_CONSOLE: Mutex<()> = Mutex::new(());
 
 const GAME: u64 = 0x0100_0000_0001_0000;
-const PACE: Pace = Pace {
-    waiting: Duration::from_millis(20),
-    all: Duration::from_millis(100),
-    gap: Duration::from_millis(1),
-};
 const SAVE: SaveId = SaveId { title: GAME, user: 7, kind: Kind::Account, index: 0 };
 
 struct Setup {
@@ -71,7 +65,6 @@ impl Setup {
         let name = format!("NX Bridge test {name} {}", std::process::id());
         let service = BackupService::new(self.settings.clone());
         service.start_as(&name).unwrap();
-        service.start_automatic(PACE);
         let client = BackupClient::of(&name);
         assert_eq!(client.saves(self.id), Err(SaveProblem::NotConnected));
         let ((stop, stopped), (sender, mounted)) = (channel(), channel());
@@ -96,18 +89,6 @@ impl Setup {
             test(BackupClient::of(&name), shared);
         });
         assert_eq!(client.saves(self.id), Err(SaveProblem::NotConnected));
-    }
-
-    /// Waits for a number of automatic backups, and that there are no more.
-    fn wait_for_backups(&self, count: usize) {
-        let folders = Folders::new(self.dir.path().join("backups"));
-        let start = Instant::now();
-        while folders.list().unwrap().len() < count {
-            assert!(start.elapsed() < Duration::from_secs(20), "there are not {count}");
-            thread::sleep(Duration::from_millis(5));
-        }
-        thread::sleep(5 * PACE.all);
-        assert_eq!(folders.list().unwrap().len(), count);
     }
 
     fn events(&self) -> Vec<Event> {
@@ -142,7 +123,7 @@ fn another_program_gets_a_backup() {
         let folder = folder.unwrap();
         assert!(!told.is_empty() && told.is_sorted(), "{told:?}");
         assert_eq!(setup.backups(), std::slice::from_ref(&folder));
-        assert_eq!(setup.events(), [Event::BackedUp { save: SAVE, is_automatic: false }]);
+        assert_eq!(setup.events(), [Event::BackedUp { save: SAVE }]);
         let manifest = check(&folder).unwrap();
         assert_eq!((manifest.save.console, manifest.save.title), (setup.id, GAME));
         // The drive uses the same connection.
@@ -170,7 +151,7 @@ fn the_reason_of_a_failure_is_told() {
         setup.saves.lock().unwrap().on_call = Some(Box::new(|_, saves| saves.saves[0].revision += 1));
         assert_eq!(back_up(&SAVE), Err(SaveProblem::KeepsChanging));
         assert!(setup.backups().is_empty());
-        let failed = |save, why| Event::Failed { save: Some(save), why };
+        let failed = |save, why| Event::Failed { save, why };
         let other = SaveId { user: 8, ..SAVE };
         let all = [
             failed(SAVE, SaveProblem::Running),
@@ -216,83 +197,12 @@ fn nobody_may_be_there() {
 }
 
 #[test]
-fn changed_saves_are_backed_up_automatically() {
+fn all_backups_can_be_checked_at_once() {
     let setup = Setup::new(true);
-    setup.run("automatic", |client, _| {
-        // Not without being wanted.
-        setup.wait_for_backups(0);
-        setup.settings.set_automatic(setup.id, true).unwrap();
-        setup.wait_for_backups(1);
-        let change = |running: Vec<u64>| {
-            let mut saves = setup.saves.lock().unwrap();
-            saves.saves[0].revision += 1;
-            saves.running = running;
-        };
-        // Another title does not matter.
-        change(vec![GAME + 0x1_0000]);
-        setup.wait_for_backups(2);
-        // The title itself has to end first.
-        change(vec![GAME]);
-        setup.wait_for_backups(2);
-        assert_eq!(client.automatic(setup.id), Ok(()));
-        setup.saves.lock().unwrap().running.clear();
-        setup.wait_for_backups(3);
-        // One that the user asked for counts, and stays one.
-        setup.settings.set_automatic(setup.id, false).unwrap();
-        change(Vec::new());
-        client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
-        setup.settings.set_automatic(setup.id, true).unwrap();
-        setup.wait_for_backups(4);
-        let made = setup.backups().iter().map(|b| check(b).unwrap().is_automatic).collect::<Vec<_>>();
-        assert_eq!(made.iter().filter(|a| **a).count(), 3);
-        // Waiting for the title to end is no failure.
-        let event = |is_automatic| Event::BackedUp { save: SAVE, is_automatic };
-        assert_eq!(setup.events(), [true, true, true, false].map(event));
-    });
-}
-
-#[test]
-fn only_automatic_backups_make_room() {
-    let setup = Setup::new(true);
-    setup.run("generations", |client, _| {
-        client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
-        let own = setup.backups().remove(0);
-        setup.settings.set_automatic(setup.id, true).unwrap();
-        for n in 1..=KEPT + 3 {
-            let revision = {
-                let mut saves = setup.saves.lock().unwrap();
-                saves.saves[0].revision += 1;
-                saves.saves[0].revision
-            };
-            let start = Instant::now();
-            loop {
-                let list = Folders::new(setup.dir.path().join("backups")).list().unwrap();
-                assert!(list.len() > (n - 1).min(KEPT), "one was deleted too early");
-                if list.iter().any(|b| b.content.as_ref().is_ok_and(|m| m.revision == Some(revision))) {
-                    break;
-                }
-                assert!(start.elapsed() < Duration::from_secs(20));
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        setup.wait_for_backups(1 + KEPT);
-        assert!(!check(&own).unwrap().is_automatic);
-        assert_eq!(client.automatic(setup.id), Ok(()));
-    });
-}
-
-#[test]
-fn a_damaged_backup_does_not_count() {
-    let setup = Setup::new(true);
-    setup.settings.set_automatic(setup.id, true).unwrap();
     setup.run("damaged", |client, _| {
-        setup.wait_for_backups(1);
-        let first = setup.backups().remove(0);
+        let [first, _] = [(); 2].map(|()| client.back_up(setup.id, &SAVE, |_, _| true).unwrap());
         fs::write(first.join("files/セーブ"), b"x").unwrap();
-        setup.wait_for_backups(2);
         assert!(check(&first).is_err());
-        assert_eq!(setup.backups().iter().filter(|b| check(b).is_ok()).count(), 1);
-        assert_eq!(client.automatic(setup.id), Ok(()));
 
         let run = |folder: &str| {
             let exe = env!("CARGO_BIN_EXE_nxbridge");
@@ -307,91 +217,6 @@ fn a_damaged_backup_does_not_count() {
         let (is_sound, text) = run(root.to_str().unwrap());
         assert!(is_sound && text.ends_with("total\tsound 1\tdamaged 0\tunfinished 0\n"), "{text}");
         assert!(!run(root.join("none").to_str().unwrap()).0);
-    });
-}
-
-/// Another system can be at the same place, with the same number for its last
-/// change.
-#[test]
-fn systems_on_the_sd_card_are_compared_after_each_start() {
-    let setup = Setup::new(true);
-    {
-        let mut saves = setup.saves.lock().unwrap();
-        (saves.is_emummc, saves.emummc_id, saves.run) = (true, Some(5), 1);
-    }
-    setup.settings.set_automatic(setup.id, true).unwrap();
-    setup.run("systems", |client, _| {
-        setup.wait_for_backups(1);
-        let opened = setup.saves.lock().unwrap().calls;
-        thread::sleep(5 * PACE.all);
-        assert_eq!(setup.saves.lock().unwrap().calls, opened, "it was read again without need");
-        // Started again, and the same as before.
-        setup.saves.lock().unwrap().run = 2;
-        let start = Instant::now();
-        while setup.saves.lock().unwrap().calls == opened {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            thread::sleep(Duration::from_millis(5));
-        }
-        // Waits until it was compared, as starting again would interrupt that.
-        client.saves(setup.id).unwrap();
-        setup.wait_for_backups(1);
-        // Started again as another one.
-        {
-            let mut saves = setup.saves.lock().unwrap();
-            fs::write(saves.saves[0].folder.join("セーブ"), b"of a copy").unwrap();
-            saves.run = 3;
-        }
-        setup.wait_for_backups(2);
-        // Nothing is deleted.
-        for _ in 0..KEPT {
-            let count = setup.backups().len();
-            setup.saves.lock().unwrap().saves[0].revision += 1;
-            let start = Instant::now();
-            while Folders::new(setup.dir.path().join("backups")).list().unwrap().len() == count {
-                assert!(start.elapsed() < Duration::from_secs(20));
-                thread::sleep(Duration::from_millis(5));
-            }
-        }
-        setup.wait_for_backups(2 + KEPT);
-        assert_eq!(client.automatic(setup.id), Ok(()));
-        // Those that turned out to be needless do not count.
-        let event = Event::BackedUp { save: SAVE, is_automatic: true };
-        assert_eq!(setup.events(), vec![event; 2 + KEPT]);
-    });
-}
-
-#[test]
-fn unknown_systems_are_not_backed_up_automatically() {
-    let setup = Setup::new(true);
-    setup.saves.lock().unwrap().is_emummc = true;
-    setup.settings.set_automatic(setup.id, true).unwrap();
-    setup.run("unknown", |client, _| {
-        setup.wait_for_backups(0);
-        client.back_up(setup.id, &SAVE, |_, _| true).unwrap();
-        setup.wait_for_backups(1);
-    });
-}
-
-#[test]
-fn failures_of_automatic_backups_are_told() {
-    let setup = Setup::new(true);
-    // A file is where the folder should be.
-    let folder = setup.dir.path().join("backups");
-    fs::write(&folder, "").unwrap();
-    setup.settings.set_automatic(setup.id, true).unwrap();
-    setup.run("trouble", |client, _| {
-        let start = Instant::now();
-        while client.automatic(setup.id).is_ok() {
-            assert!(start.elapsed() < Duration::from_secs(20));
-            thread::sleep(Duration::from_millis(5));
-        }
-        // It is tried again and again, but told once.
-        thread::sleep(5 * PACE.all);
-        let events = setup.events();
-        assert!(matches!(events[..], [Event::Failed { save: None, .. }]), "{events:?}");
-        fs::remove_file(&folder).unwrap();
-        setup.wait_for_backups(1);
-        assert_eq!(client.automatic(setup.id), Ok(()));
     });
 }
 

@@ -7,8 +7,6 @@
 //!   last `done <folder>`. Going away meanwhile cancels it.
 //! - `traffic <console>` is answered by the number of bytes that were received and
 //!   sent on the connection, whatever else is going on.
-//! - `automatic <console>` is answered by `done` if nothing went wrong with the
-//!   latest automatic backups.
 //!
 //! Either can end with `error <word>` instead.
 
@@ -167,13 +165,13 @@ fn read_line(from: &mut impl BufRead) -> io::Result<String> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Connected {
+struct Connected {
     /// Another one after each time the console was offered.
-    pub id: u64,
-    pub client: Shared<TlsConnector>,
+    id: u64,
+    client: Shared<TlsConnector>,
     /// Held while something is done with the saves, as a console has one open at
     /// a time.
-    pub turn: Arc<Mutex<()>>,
+    turn: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -186,10 +184,8 @@ struct Consoles {
 /// this one is connected to.
 #[derive(Clone)]
 pub struct BackupService {
-    pub(crate) settings: Arc<Settings>,
+    settings: Arc<Settings>,
     consoles: Arc<Mutex<Consoles>>,
-    /// What went wrong with the latest automatic backups.
-    pub(crate) failures: Arc<Mutex<HashMap<Fingerprint, SaveProblem>>>,
 }
 
 /// Ends the use of a connection for backups when dropped. One that is being
@@ -201,7 +197,7 @@ pub struct Offer {
 }
 
 /// The console may have ended a connection that was not used for a while.
-pub(crate) fn ask<C: Connect, T>(
+fn ask<C: Connect, T>(
     client: &mut Shared<C>,
     question: impl FnMut(&mut Shared<C>) -> Result<T, RemoteError>,
 ) -> Result<T, RemoteError> {
@@ -223,7 +219,7 @@ impl Drop for Offer {
 
 impl BackupService {
     pub fn new(settings: Arc<Settings>) -> Self {
-        Self { settings, consoles: Arc::default(), failures: Arc::default() }
+        Self { settings, consoles: Arc::default() }
     }
 
     /// Makes the saves of a console available.
@@ -233,10 +229,6 @@ impl BackupService {
         let id = consoles.count;
         consoles.connected.insert(console, Connected { id, client, turn: Arc::default() });
         Offer { consoles: self.consoles.clone(), console, id }
-    }
-
-    pub(crate) fn connected(&self) -> Vec<(Fingerprint, Connected)> {
-        lock(&self.consoles).connected.iter().map(|(console, c)| (*console, c.clone())).collect()
     }
 
     /// Answers other programs from now on, as long as this one runs.
@@ -283,13 +275,6 @@ impl BackupService {
         let mut words = line.split(' ');
         let request = words.next();
         let console = words.next().and_then(fingerprint_of).ok_or_else(nonsense)?;
-        if request == Some("automatic") {
-            if let Some(failure) = lock(&self.failures).get(&console) {
-                return Err(failure.clone());
-            }
-            writeln!(out, "done")?;
-            return Ok(());
-        }
         let (mut client, turn) = {
             let consoles = lock(&self.consoles);
             let connected = consoles.connected.get(&console).ok_or(SaveProblem::NotConnected)?;
@@ -325,9 +310,9 @@ impl BackupService {
                 };
                 let result = self.back_up(console, &mut client, id, Options::default(), progress);
                 match &result {
-                    Ok(_) => self.remember(console, Event::BackedUp { save: id, is_automatic: false }),
+                    Ok(_) => self.remember(console, Event::BackedUp { save: id }),
                     Err(SaveProblem::Cancelled) => {}
-                    Err(why) => self.remember(console, Event::Failed { save: Some(id), why: why.clone() }),
+                    Err(why) => self.remember(console, Event::Failed { save: id, why: why.clone() }),
                 }
                 let folder = result?;
                 writeln!(out, "done {}", folder.display())?;
@@ -338,11 +323,11 @@ impl BackupService {
     }
 
     /// A backup is as good without it.
-    pub(crate) fn remember(&self, console: Fingerprint, event: Event) {
+    fn remember(&self, console: Fingerprint, event: Event) {
         let _ = self.settings.add_activity(&[Activity::now(console, event)]);
     }
 
-    pub(crate) fn back_up(
+    fn back_up(
         &self,
         console: Fingerprint,
         client: &mut Shared<TlsConnector>,
@@ -417,11 +402,6 @@ impl BackupClient {
             let size = words.next().and_then(|w| w.parse().ok()).ok_or_else(nonsense)?;
             saves.push(SaveInfo { id, size });
         }
-    }
-
-    /// Fails if something went wrong with the latest automatic backups.
-    pub fn automatic(&self, console: Fingerprint) -> Result<(), SaveProblem> {
-        Self::next(&mut self.ask(&format!("automatic {console:?}"))?).map(drop)
     }
 
     /// Makes a backup and returns its folder. `progress` gets the bytes read and

@@ -30,7 +30,6 @@ struct Listed {
 struct About {
     console: String,
     time: String,
-    is_automatic: bool,
     title: u64,
     kind: Kind,
     user: u128,
@@ -72,7 +71,6 @@ fn about(settings: &Settings, manifest: &Manifest) -> About {
     About {
         console: settings.name(save.console).ok().flatten().unwrap_or_else(|| default_name(save.console)),
         time: local_time(manifest.created).unwrap_or_default().replace('.', ":"),
-        is_automatic: manifest.is_automatic,
         title: save.title,
         kind: save.kind,
         user: save.user,
@@ -124,11 +122,7 @@ pub fn environment(environment: Environment) -> String {
 fn describe(texts: &Texts, about: &About) -> String {
     let (kind, environment) = (kind(texts, about.kind, about.user), environment(about.environment));
     let title = texts.with("title_id", &format!("{:016X}", about.title));
-    let mut text = format!("{title}\n{kind} · {} · {environment} · {}", about.console, size(about.len));
-    if about.is_automatic {
-        text = format!("{text} · {}", texts.get("made_automatically"));
-    }
-    text
+    format!("{title}\n{kind} · {} · {environment} · {}", about.console, size(about.len))
 }
 
 /// Whether everything that the user looks for is in the text about a backup. One
@@ -340,7 +334,6 @@ mod tests {
         let about = About {
             console: "Living room".into(),
             time: "2026-12-29 08:15:00".into(),
-            is_automatic: true,
             title: 0xABC0,
             kind: Kind::Account,
             user: 7,
@@ -348,7 +341,7 @@ mod tests {
             len: 1,
         };
         let mut backup = Listed { folder: PathBuf::new(), about: Some(about) };
-        for search in ["", " ", "abc0", "2026-12-29", "living AUTOMATIC", "room 08:15"] {
+        for search in ["", " ", "abc0", "2026-12-29", "living SYSMMC", "room 08:15"] {
             assert!(is_wanted(&texts, &backup, search), "{search}");
         }
         for search in ["abc1", "2026-12-30", "living emummc"] {

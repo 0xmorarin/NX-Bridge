@@ -89,7 +89,7 @@ const
 
   { What the program keeps in its folder. Nothing else there is ever deleted. }
   SettingsFiles = 'activity|backup-folder|identity.crt|identity.key|language|status';
-  SettingsFolders = 'addresses|automatic|consoles|letters|names';
+  SettingsFolders = 'addresses|consoles|letters|names';
 
 var
   WinFspExitCode: Integer;

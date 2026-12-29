@@ -25,19 +25,7 @@ Each backup is a folder of its own, with a description and, in the folder `files
 
 If there are more than a few, you can search for a title ID, a date, a user, or the name of a console. **Activity** shows which backups were made lately, and which failed and why.
 
-## Automatic backups
-
-With **Back up automatically when save data has changed**, NX Bridge looks for changes while the console is connected: soon after connecting, and then every 15 minutes. It backs up only what has changed since the last backup, and only save data of users and of the console, not caches or received data.
-
-- If a game is running at that time, NX Bridge waits until it has ended, and then backs it up within about a minute.
-- Of each save data, the newest 20 automatic backups are kept. Older ones are deleted only after the new one has been stored and all of it has been checked.
-- Of an emuMMC, all automatic backups are kept, as NX Bridge cannot be certain that it is the same one as before (see above). Delete those that you do not need yourself. After each start of the console, NX Bridge also reads each save data once to compare it with its backup.
-- If the backup of the present save data turns out to be damaged, a new one is made.
-- Backups that you made yourself are never deleted automatically. Neither are those that do not say how they were made, which test versions of NX Bridge left, or whose description is damaged.
-- If there is too little space for a new backup, the old ones stay and the window tells you.
-- If the console cannot tell which emuMMC it runs, there are no automatic backups. You can still make them yourself.
-
-This is off until you turn it on, for each console.
+Each backup is complete by itself. NX Bridge keeps all of them until you delete them.
 
 ## How it is separated
 
@@ -74,7 +62,7 @@ NX Bridgeは、ゲームのセーブデータをPCのフォルダーへコピー
 - ほかのゲームは起動していてもかまいません。あるゲームを遊びながら、別のゲームのセーブデータをバックアップできます。
 - バックアップ中に対象のゲームを起動すると、バックアップは中止され、途中のデータは残りません。ゲームを終了してから、もう一度行ってください。NX Bridgeがゲームの起動に気付くのは、起動の直後です。起動の前に知ることはできません。
 - NX Bridgeがゲームを終了させることはありません。
-- NX Bridgeでの復元には、まだ対応していません。
+- NX Bridgeでのリストアには、まだ対応していません。
 
 sysMMCとemuMMCのセーブデータは別のものです。NX Bridgeは起動しているほうのセーブデータを表示し、どちらのものかをバックアップに記録します。
 
@@ -86,19 +74,7 @@ sysMMCとemuMMCのセーブデータは別のものです。NX Bridgeは起動�
 
 件数が増えると、タイトルID、日付、ユーザー、Switchの名前で検索できます。「**最近の操作**」には、最近作成したバックアップと、失敗したものの理由が表示されます。
 
-## 自動バックアップ
-
-「**セーブデータが変わったら自動でバックアップする**」を有効にすると、Switchとの接続中にセーブデータの変化を確認します。確認するのは、接続した直後と、その後15分ごとです。前回のバックアップから変わったものだけを保存します。対象は、ユーザーと本体のセーブデータです。キャッシュや受信データは含みません。
-
-- 確認したときにゲームが起動中だった場合は、終了を待ち、終了後およそ1分以内にバックアップします。
-- 自動バックアップは、セーブデータごとに新しい20個を残します。古いものを削除するのは、新しいバックアップを保存し、その全体を検査した後です。
-- emuMMCの自動バックアップは、すべて残します。前と同じemuMMCだと確実には言えないためです（上を参照）。不要なものは、自分で削除してください。また、Switchを起動するたびに一度だけ、各セーブデータを読み取ってバックアップと比べます。
-- 今のセーブデータのバックアップが壊れていた場合は、新しく作成します。
-- 自分で作成したバックアップを自動で削除することはありません。作成方法が記録されていないもの（以前の試験版で作成）や、説明ファイルが壊れているものも削除しません。
-- 空き容量が足りず新しいバックアップを保存できない場合、古いものは残り、画面に表示されます。
-- どのemuMMCが起動しているかを判別できない場合、自動バックアップは行いません。手動でのバックアップはできます。
-
-最初は無効です。Switchごとに有効にできます。
+バックアップは1件ごとに、それだけで完全なデータです。自分で削除するまで、すべて残ります。
 
 ## 分離のしくみ
 

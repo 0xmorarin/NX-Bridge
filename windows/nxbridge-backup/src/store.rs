@@ -12,7 +12,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nxbridge_core::{Digest, Environment};
+use nxbridge_core::Digest;
 use sha2::{Digest as _, Sha256};
 
 use crate::manifest::{Manifest, Save};
@@ -251,88 +251,11 @@ impl Folders {
         Ok(title)
     }
 
-    /// All backups of one save whose description is intact. There are none of a
-    /// save in an unknown system, as those could be from another one.
-    pub fn of_save(&self, save: &Save) -> io::Result<Vec<(PathBuf, Manifest)>> {
-        let mut found = Vec::new();
-        let (console, title) = self.places(save);
-        // What is behind a link was not put there by this program.
-        for place in [&console, &title] {
-            match fs::symlink_metadata(place) {
-                Ok(about) if about.is_dir() => {}
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => return Ok(found),
-            }
-        }
-        for folder in folders_in(&title)? {
-            let Ok(manifest) = read_manifest(&folder) else { continue };
-            if manifest.save == *save && save.environment.is_same(manifest.save.environment) {
-                found.push((folder, manifest));
-            }
-        }
-        Ok(found)
-    }
-
-    /// The newest backup of a save that `is_wanted` accepts and that is
-    /// [as it was made](check). Damaged ones are passed over.
-    pub fn find_sound(
-        &self,
-        save: &Save,
-        is_wanted: impl Fn(&Path, &Manifest) -> bool,
-    ) -> io::Result<Option<PathBuf>> {
-        let mut found = self.of_save(save)?;
-        found.retain(|(folder, manifest)| is_wanted(folder, manifest));
-        found.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
-        let is_sound = |(folder, manifest): &(PathBuf, Manifest)| check(folder).is_ok_and(|m| m == *manifest);
-        Ok(found.into_iter().find(is_sound).map(|(folder, _)| folder))
-    }
-
     /// Deletes a backup. If that is interrupted, it is gone from the list, and
     /// [`Self::remove_interrupted`] finds the rest.
     pub fn delete(&self, backup: &Path) -> io::Result<()> {
         let bin = self.begin()?;
         move_new(backup, &bin.folder.join("deleted"))
-    }
-
-    /// Deletes the oldest automatic backups of a save, so that at most `keep` are
-    /// left, and returns how many it deleted. `newest` always stays, whatever the clock
-    /// said when the others were made, and unless all of it can still be read as it
-    /// was made, nothing is deleted. Those
-    /// that the user asked for, those that do not tell, and those with a damaged
-    /// description stay too.
-    ///
-    /// Nothing is deleted of a system on the SD card. A copy of it, or another one
-    /// that was started from the same place, looks the same, so what seems to be
-    /// old could be the newest of its kind.
-    ///
-    /// One that cannot be deleted stays whole and does not keep the others from
-    /// being deleted. Then the first error is returned.
-    pub fn thin(&self, save: &Save, keep: usize, newest: &Path) -> io::Result<usize> {
-        let mut old = self.of_save(save)?;
-        if !old.iter().any(|(folder, _)| folder == newest) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "the new backup is not there"));
-        }
-        if save.environment != Environment::SysMmc {
-            return Ok(0);
-        }
-        if let Err(damage) = check(newest) {
-            let why = format!("the new backup is damaged: {damage:?}");
-            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
-        }
-        old.retain(|(folder, manifest)| manifest.is_automatic && folder != newest);
-        old.sort_by(|(a, x), (b, y)| (y.created, b).cmp(&(x.created, a)));
-        let surplus = old.split_off(old.len().min(keep.saturating_sub(1)));
-        let (mut count, mut result) = (0, Ok(()));
-        for (folder, _) in &surplus {
-            match self.delete(folder) {
-                Ok(()) => count += 1,
-                // Somebody else did it.
-                Err(_)
-                    if fs::symlink_metadata(folder).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
-                Err(e) => result = result.and(Err(e)),
-            }
-        }
-        result.map(|()| count)
     }
 
     pub(crate) fn begin(&self) -> io::Result<Incoming> {

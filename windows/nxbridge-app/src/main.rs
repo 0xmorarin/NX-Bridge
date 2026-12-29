@@ -298,8 +298,7 @@ impl App {
             }
         }
         if is_running && matches!(status, Status::Connected(_)) {
-            let shown = self.saves.show(ui, &self.texts, &self.settings, console);
-            result = result.or(shown.err().map(Err));
+            self.saves.show(ui, &self.texts, console);
             #[cfg(feature = "writing")]
             self.trash.show(ui, &self.texts, console);
         }

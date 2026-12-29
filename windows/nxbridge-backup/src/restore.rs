@@ -118,9 +118,9 @@ pub enum RestoreError {
     Local(io::Error),
     Cancelled,
     /// The save is neither certain to be as before nor as in the backup. The
-    /// folder has the backup of what was in it.
+    /// folder has the backup of what was in it, if there was to be one.
     Unknown {
-        before: PathBuf,
+        before: Option<PathBuf>,
         why: RemoteError,
     },
 }
@@ -143,7 +143,8 @@ impl fmt::Display for RestoreError {
             Self::Local(e) => write!(f, "could not read the backup: {e}"),
             Self::Cancelled => f.write_str("cancelled"),
             Self::Unknown { before, why } => {
-                write!(f, "it is not known what the save contains now ({why}); before: {}", before.display())
+                write!(f, "it is not known what the save contains now ({why})")?;
+                before.as_ref().map_or(Ok(()), |folder| write!(f, "; before: {}", folder.display()))
             }
         }
     }
@@ -265,8 +266,8 @@ fn space(len: u64, block: u64) -> u64 {
 /// What came of restoring.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Restored {
-    /// The backup of what was in the save before.
-    pub before: PathBuf,
+    /// The backup of what was in the save before, if there was to be one.
+    pub before: Option<PathBuf>,
     /// False if the save was the same as the backup already.
     pub is_changed: bool,
 }
@@ -312,8 +313,8 @@ fn send_file<T: SaveTarget>(
 
 impl Folders {
     /// Makes `save`, which `target` reaches, the same as the backup in the folder
-    /// `backup`. What was in it is backed up first, and that is never deleted
-    /// automatically.
+    /// `backup`. If the user wants it, what is in it is backed up first, and nothing
+    /// is changed unless that backup is sound. Otherwise what is in it is lost.
     ///
     /// Unless the error is [`RestoreError::Unknown`], the save is as before after
     /// an error. `progress` gets the bytes sent and their total, and returns
@@ -324,6 +325,7 @@ impl Folders {
         save: Save,
         target: &mut T,
         backup: &Path,
+        is_backed_up: bool,
         options: Options,
         mut progress: impl FnMut(u64, u64) -> bool,
     ) -> Result<Restored, RestoreError> {
@@ -342,15 +344,24 @@ impl Folders {
             return Err(RestoreError::Unsupported);
         }
 
-        let options = Options { is_automatic: false, ..options };
-        let (before, now) =
-            self.create(save, target, options, |_, _| progress(0, 0)).map_err(|e| match e {
+        let wanted = content_of(&manifest);
+        let (before, revision, now) = if is_backed_up {
+            let made = self.create(save, target, options, |_, _| progress(0, 0));
+            let (folder, made) = made.map_err(|e| match e {
                 BackupError::Cancelled => RestoreError::Cancelled,
                 e => RestoreError::Before(e),
             })?;
-        // Without it, changes since the backup could not be noticed.
-        let revision = now.revision.ok_or(RestoreError::Before(BackupError::Unsupported))?;
-        let (now, wanted) = (content_of(&now), content_of(&manifest));
+            // Without it, changes since the backup could not be noticed.
+            let revision = made.revision.ok_or(RestoreError::Before(BackupError::Unsupported))?;
+            (Some(folder), revision, content_of(&made))
+        } else {
+            target.reopen()?;
+            let opened = target.opened()?;
+            if opened.save != save {
+                return Err(RestoreError::OtherSave);
+            }
+            (None, opened.revision, read_content(target)?)
+        };
         let plan = Plan::new(&now, &wanted);
         if plan.is_empty() {
             return Ok(Restored { before, is_changed: false });
@@ -361,7 +372,7 @@ impl Folders {
         if opened.save != save {
             return Err(RestoreError::OtherSave);
         }
-        // It is what was just backed up.
+        // It is what was just read.
         if opened.revision != revision {
             return Err(RemoteError::Changed.into());
         }

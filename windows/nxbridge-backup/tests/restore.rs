@@ -356,7 +356,7 @@ fn setup() -> Setup {
 
 impl Setup {
     fn restore(&self, console: &mut Console) -> Result<Restored, RestoreError> {
-        self.folders.restore(SAVE, console, &self.backup, options(), |_, _| true)
+        self.folders.restore(SAVE, console, &self.backup, true, options(), |_, _| true)
     }
 
     /// Whether there is a good backup of this content other than the first one.
@@ -376,7 +376,6 @@ impl Setup {
 
 fn stored(folder: &Path) -> Items {
     let manifest = check(folder).unwrap();
-    assert!(!manifest.is_automatic, "it must never be deleted automatically");
     let file = |f: &nxbridge_backup::File| fs::read(folder.join("files").join(&f.stored)).unwrap();
     let files = manifest.files.iter().map(|f| (f.path.clone(), Some(file(f))));
     files.chain(manifest.folders.iter().map(|f| (f.path.clone(), None))).collect()
@@ -389,10 +388,48 @@ fn the_save_becomes_what_it_was() {
     let restored = s.restore(&mut console).unwrap();
     assert!(restored.is_changed && console.commits == 1);
     assert!(console.kept == old());
-    assert!(stored(&restored.before) == new());
+    let before = restored.before.unwrap();
+    assert!(stored(&before) == new());
     // And back again.
-    let back = s.folders.restore(SAVE, &mut console, &restored.before, options(), |_, _| true).unwrap();
+    let back = s.folders.restore(SAVE, &mut console, &before, true, options(), |_, _| true).unwrap();
     assert!(back.is_changed && console.kept == new());
+}
+
+/// Without a backup before it, what is there is lost, but no other checks are.
+#[test]
+fn the_backup_before_it_is_a_choice() {
+    let s = setup();
+    let restore =
+        |console: &mut Console| s.folders.restore(SAVE, console, &s.backup, false, options(), |_, _| true);
+    let mut console = Console::new(&new());
+    assert_eq!(restore(&mut console).unwrap(), Restored { before: None, is_changed: true });
+    assert!(console.kept == old() && s.folders.list().unwrap().len() == 1);
+    assert_eq!(restore(&mut console).unwrap(), Restored { before: None, is_changed: false });
+    assert_eq!(console.commits, 1);
+
+    let mut whole = Console::new(&new());
+    restore(&mut whole).unwrap();
+    let mut kept = 0;
+    for at in 1..=whole.calls {
+        let mut console = Console::new(&new());
+        console.event = Some((at, Event::SaveChanges));
+        let result = restore(&mut console);
+        // Only before anything was read of the save it does not matter.
+        assert!(result.is_ok() == (console.kept == old()), "at {at}: {result:?}");
+        kept += u32::from(console.kept == changed());
+    }
+    assert!(kept > 5, "{kept}");
+
+    let mut console = Console::new(&new());
+    console.save.user += 1;
+    assert!(matches!(restore(&mut console), Err(RestoreError::OtherSave)));
+    console = Console::new(&new());
+    console.is_running = true;
+    assert!(matches!(restore(&mut console), Err(RestoreError::Remote(RemoteError::Busy))));
+    fs::write(s.backup.join("files/same"), b"sane").unwrap();
+    console = Console::new(&new());
+    assert!(matches!(restore(&mut console), Err(RestoreError::Damaged(_))));
+    assert!(console.kept == new() && console.calls == 0);
 }
 
 #[test]
@@ -407,29 +444,41 @@ fn nothing_is_written_if_nothing_differs() {
 /// before or as in the backup, and what is reported is true.
 #[test]
 fn it_is_all_or_nothing() {
+    for is_backed_up in [true, false] {
+        is_all_or_nothing(is_backed_up);
+    }
+}
+
+fn is_all_or_nothing(is_backed_up: bool) {
+    let restore = |s: &Setup, console: &mut Console| {
+        s.folders.restore(SAVE, console, &s.backup, is_backed_up, options(), |_, _| true)
+    };
     let mut whole = Console::new(&new());
-    setup().restore(&mut whole).unwrap();
+    restore(&setup(), &mut whole).unwrap();
     let count = |event| {
         let s = setup();
         let (mut unknown, mut damaged) = (0, 0);
         for at in 1..=whole.calls {
             let mut console = Console::new(&new());
             console.event = Some((at, event));
-            let result = s.restore(&mut console);
+            let result = restore(&s, &mut console);
             let what = format!("{event:?} at {at}: {result:?}");
             let is_restored = console.kept == old();
             assert!(is_restored || console.kept == new(), "{what}");
             assert_eq!(is_restored, console.commits == 1, "{what}");
             // It ends with nothing half done on the console.
             assert!(console.open.is_none(), "{what}");
-            if is_restored {
+            if !is_backed_up {
+                assert_eq!(s.folders.list().unwrap().len(), 1, "{what}");
+            } else if is_restored {
                 assert!(s.has_backup_of(&new()), "{what}");
             }
             match &result {
                 Ok(restored) => assert!(is_restored && restored.is_changed, "{what}"),
                 Err(RestoreError::Unknown { before, .. }) => {
                     unknown += 1;
-                    assert!(stored(before) == new(), "{what}");
+                    assert_eq!(before.is_some(), is_backed_up, "{what}");
+                    assert!(before.as_ref().is_none_or(|b| stored(b) == new()), "{what}");
                 }
                 Err(e) => {
                     assert!(!is_restored, "{what}");
@@ -515,11 +564,11 @@ fn it_can_be_cancelled_until_the_end() {
         reports += 1;
         true
     };
-    s.folders.restore(SAVE, &mut console, &s.backup, options(), count).unwrap();
+    s.folders.restore(SAVE, &mut console, &s.backup, true, options(), count).unwrap();
     for stop in 1..=reports {
         let mut n = 0;
         let mut console = Console::new(&new());
-        let result = s.folders.restore(SAVE, &mut console, &s.backup, options(), |_, _| {
+        let result = s.folders.restore(SAVE, &mut console, &s.backup, true, options(), |_, _| {
             n += 1;
             n != stop
         });
@@ -541,7 +590,7 @@ fn other_saves_are_refused_before_anything_happens() {
     ];
     for save in others {
         let mut console = Console::new(&new());
-        let result = s.folders.restore(save, &mut console, &s.backup, options(), |_, _| true);
+        let result = s.folders.restore(save, &mut console, &s.backup, true, options(), |_, _| true);
         assert!(matches!(result, Err(RestoreError::OtherSave)), "{save:?}");
         assert_eq!(console.calls, 0);
     }
@@ -552,7 +601,7 @@ fn other_saves_are_refused_before_anything_happens() {
     for save in caches.into_iter().chain([unknown, copied]) {
         let backup = s.folders.create(save, &mut Console::new(&old()), options(), |_, _| true).unwrap().0;
         let mut console = Console::new(&new());
-        let result = s.folders.restore(save, &mut console, &backup, options(), |_, _| true);
+        let result = s.folders.restore(save, &mut console, &backup, true, options(), |_, _| true);
         assert!(matches!(result, Err(RestoreError::Unsupported | RestoreError::UnknownSystem)), "{save:?}");
         assert_eq!(console.calls, 0);
     }
@@ -573,7 +622,7 @@ fn a_backup_that_is_damaged_meanwhile_is_noticed() {
     for content in [&[1; 70_001][..], &[3; 70_000], b"short"] {
         let s = setup();
         let mut console = Console::new(&new());
-        let result = s.folders.restore(SAVE, &mut console, &s.backup, options(), |_, _| {
+        let result = s.folders.restore(SAVE, &mut console, &s.backup, true, options(), |_, _| {
             fs::write(s.backup.join("files").join("save.dat"), content).unwrap();
             true
         });
@@ -659,7 +708,7 @@ fn changes_that_were_not_kept_are_no_success() {
     console.is_stuck = true;
     let result = s.restore(&mut console);
     assert!(
-        matches!(&result, Err(RestoreError::Unknown { before, .. }) if stored(before) == new()),
+        matches!(&result, Err(RestoreError::Unknown { before: Some(before), .. }) if stored(before) == new()),
         "{result:?}"
     );
     assert!(console.kept == new() && console.commits == 0 && console.open.is_none());

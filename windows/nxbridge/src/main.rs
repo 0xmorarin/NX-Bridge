@@ -100,11 +100,10 @@ fn check_backups(folder: Option<&str>) -> Result<(), Box<dyn Error>> {
             Ok(m) => {
                 sound += 1;
                 println!(
-                    "sound\t{place}\t{:016x}\t{}\t{}\t{}\trevision {}\t{} files\t{} bytes",
+                    "sound\t{place}\t{:016x}\t{}\t{}\trevision {}\t{} files\t{} bytes",
                     m.save.title,
                     kind_word(m.save.kind),
                     environment_words(m.save.environment),
-                    if m.is_automatic { "automatic" } else { "by-user" },
                     m.revision.map_or("unknown".into(), |r| r.to_string()),
                     m.files.len(),
                     m.len(),

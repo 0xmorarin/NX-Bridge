@@ -24,11 +24,8 @@ fn describe(texts: &Texts, event: &Event) -> String {
     match event {
         Event::Connected => texts.get("activity_connected").into(),
         Event::Disconnected => texts.get("activity_disconnected").into(),
-        Event::BackedUp { save: id, is_automatic } => {
-            texts.with(if *is_automatic { "activity_automatic" } else { "activity_backed_up" }, &save(id))
-        }
-        Event::Failed { save: None, why } => texts.with("activity_failed", &saves::problem(texts, why)),
-        Event::Failed { save: Some(id), why } => {
+        Event::BackedUp { save: id } => texts.with("activity_backed_up", &save(id)),
+        Event::Failed { save: id, why } => {
             texts.with("activity_failed", &format!("{} · {}", save(id), saves::problem(texts, why)))
         }
     }
@@ -68,22 +65,18 @@ mod tests {
     #[test]
     fn events_are_described_in_every_language() {
         let save = SaveId { title: 0xABC, user: 0, kind: Kind::Device, index: 0 };
-        let failed = |save| Event::Failed { save, why: SaveProblem::Other("why".into()) };
         for (code, ..) in &LANGUAGES {
             let texts = Texts::for_names([*code]);
-            let about_a_save = [
-                Event::BackedUp { save, is_automatic: false },
-                Event::BackedUp { save, is_automatic: true },
-                failed(Some(save)),
-            ];
+            let failed = Event::Failed { save, why: SaveProblem::Other("why".into()) };
+            let about_a_save = [Event::BackedUp { save }, failed];
             let mut all: Vec<_> = about_a_save.iter().map(|e| describe(&texts, e)).collect();
             assert!(all.iter().all(|text| text.contains("0000000000000ABC")), "{code}: {all:?}");
-            all.extend([Event::Connected, Event::Disconnected, failed(None)].map(|e| describe(&texts, &e)));
+            all.extend([Event::Connected, Event::Disconnected].map(|e| describe(&texts, &e)));
             assert!(all.iter().all(|text| !text.is_empty() && !text.contains("{}")), "{code}: {all:?}");
-            assert_eq!(all.iter().filter(|text| text.contains("why")).count(), 2, "{code}");
+            assert_eq!(all.iter().filter(|text| text.contains("why")).count(), 1, "{code}");
             all.sort();
             all.dedup();
-            assert_eq!(all.len(), 6, "{code}: each has its own text");
+            assert_eq!(all.len(), 4, "{code}: each has its own text");
         }
     }
 }

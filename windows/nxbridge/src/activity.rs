@@ -22,15 +22,8 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 pub enum Event {
     Connected,
     Disconnected,
-    BackedUp {
-        save: SaveId,
-        is_automatic: bool,
-    },
-    /// Without a save, it is about the automatic backups.
-    Failed {
-        save: Option<SaveId>,
-        why: SaveProblem,
-    },
+    BackedUp { save: SaveId },
+    Failed { save: SaveId, why: SaveProblem },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,12 +44,8 @@ impl Activity {
         let event = match &self.event {
             Event::Connected => "connected".into(),
             Event::Disconnected => "disconnected".into(),
-            Event::BackedUp { save, is_automatic: false } => format!("backed-up {}", Words(save)),
-            Event::BackedUp { save, is_automatic: true } => {
-                format!("backed-up-automatically {}", Words(save))
-            }
-            Event::Failed { save: Some(save), why } => format!("failed {} {}", Words(save), why.words()),
-            Event::Failed { save: None, why } => format!("automatic-failed {}", why.words()),
+            Event::BackedUp { save } => format!("backed-up {}", Words(save)),
+            Event::Failed { save, why } => format!("failed {} {}", Words(save), why.words()),
         };
         format!("{} {:?} {event}\n", self.time, self.console)
     }
@@ -67,10 +56,9 @@ impl Activity {
         let event = match words.next()? {
             "connected" => Event::Connected,
             "disconnected" => Event::Disconnected,
-            "backed-up" => Event::BackedUp { save: save_of(&mut words)?, is_automatic: false },
-            "backed-up-automatically" => Event::BackedUp { save: save_of(&mut words)?, is_automatic: true },
-            word @ ("failed" | "automatic-failed") => {
-                let save = if word == "failed" { Some(save_of(&mut words)?) } else { None };
+            "backed-up" => Event::BackedUp { save: save_of(&mut words)? },
+            "failed" => {
+                let save = save_of(&mut words)?;
                 Event::Failed { save, why: SaveProblem::of(&words.collect::<Vec<_>>().join(" ")) }
             }
             _ => return None,
@@ -128,11 +116,9 @@ mod tests {
         let events = [
             Event::Connected,
             Event::Disconnected,
-            Event::BackedUp { save, is_automatic: false },
-            Event::BackedUp { save, is_automatic: true },
-            Event::Failed { save: Some(save), why: SaveProblem::NoSpace },
-            Event::Failed { save: Some(save), why: why.clone() },
-            Event::Failed { save: None, why },
+            Event::BackedUp { save },
+            Event::Failed { save, why: SaveProblem::NoSpace },
+            Event::Failed { save, why },
         ];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("activity");

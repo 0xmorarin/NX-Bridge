@@ -2,7 +2,6 @@
 #![cfg(windows)]
 
 mod activity;
-mod automatic;
 mod autostart;
 mod backups;
 mod cards;
@@ -22,7 +21,6 @@ mod trash;
 mod unsaved;
 
 pub use activity::{Activity, Event, REMEMBERED, changes};
-pub use automatic::{KEPT, Pace};
 pub use autostart::Autostart;
 pub use backups::{BackupClient, BackupService, Offer, SaveProblem};
 pub use cards::cards;
