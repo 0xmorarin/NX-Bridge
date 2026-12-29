@@ -285,6 +285,9 @@ int main(int argc, char *argv[])
     nxb_server_init(&server, &SD_PLATFORM, randomGet64());
     saves_init();
     server.saves = &SAVES_PORT;
+#ifdef NXB_RESTORE
+    server.restore = &RESTORE_PORT;
+#endif
     log_event("ready", now_seconds() - g_start, NET_PORT);
     for (;;) {
         serve(&tls, &server);

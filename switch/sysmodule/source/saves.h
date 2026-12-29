@@ -1,5 +1,12 @@
 #pragma once
 #include "nxb_saves.h"
+#ifdef NXB_RESTORE
+#include "nxb_restore.h"
+
+// Asks the module that changes saves. Nothing sets NXB_RESTORE for a release, and
+// the module would need the right to use the service as well.
+extern const NxbRestorePort RESTORE_PORT;
+#endif
 
 // How long the answers took, in ticks. Opening is mostly the look whether the
 // title runs.

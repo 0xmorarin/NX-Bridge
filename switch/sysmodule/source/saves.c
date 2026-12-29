@@ -22,6 +22,9 @@ static struct {
     alignas(PAGE) u8 message[PAGE];
     alignas(PAGE) u8 data[NXB_SAVES_MAX_DATA];
     alignas(PAGE) NxbSavesRequest request;
+#ifdef NXB_RESTORE
+    u8 in[NXB_SAVES_MAX_DATA]; // Right behind the request.
+#endif
 } g_shared;
 
 static Handle g_session = INVALID_HANDLE;
@@ -102,9 +105,9 @@ static bool has_service(SmServiceName name)
 }
 
 // Sets *exists to whether there is something to connect to.
-static bool open_session(u64 deadline, bool *exists)
+static bool open_session(Handle *session, const char *service, u64 deadline, bool *exists)
 {
-    SmServiceName name = smEncodeName(NXB_SAVES_SERVICE);
+    SmServiceName name = smEncodeName(service);
     CmifResponse answer;
 
     *exists = false;
@@ -121,7 +124,7 @@ static bool open_session(u64 deadline, bool *exists)
         memcpy(request.data, &name, sizeof(name));
         if (send(smGetServiceSession()->session, deadline) &&
             R_SUCCEEDED(cmifParseResponse(&answer, g_shared.message, false, 0)))
-            g_session = cmifResponseGetMoveHandle(&answer);
+            *session = cmifResponseGetMoveHandle(&answer);
         if (g_unfinished != INVALID_HANDLE) {
             // smExit would send one more request and wait for its answer, which
             // does not come before that to this one. Closing ends both.
@@ -130,10 +133,11 @@ static bool open_session(u64 deadline, bool *exists)
         }
     }
     smExit();
-    return g_session != INVALID_HANDLE;
+    return *session != INVALID_HANDLE;
 }
 
-static bool ask(void *data, NxbSavesReply *reply, u64 deadline)
+// Sends g_shared.request and the in_len bytes behind it.
+static bool ask(Handle session, size_t in_len, void *data, NxbSavesReply *reply, u64 deadline)
 {
     CmifResponse answer;
 
@@ -143,15 +147,16 @@ static bool ask(void *data, NxbSavesReply *reply, u64 deadline)
         .num_out_buffers = 1,
         .send_pid = true,
     });
-    cmifRequestInBuffer(&request, &g_shared.request, sizeof(g_shared.request), HipcBufferMode_Normal);
+    cmifRequestInBuffer(&request, &g_shared.request, sizeof(g_shared.request) + in_len, HipcBufferMode_Normal);
     cmifRequestOutBuffer(&request, g_shared.data, sizeof(g_shared.data), HipcBufferMode_Normal);
-    if (!send(g_session, deadline) ||
+    if (!send(session, deadline) ||
         R_FAILED(cmifParseResponse(&answer, g_shared.message, false, sizeof(*reply))))
         return false;
     memcpy(reply, answer.data, sizeof(*reply));
     if (reply->len > sizeof(g_shared.data))
         return false;
-    memcpy(data, g_shared.data, reply->len);
+    if (data != NULL)
+        memcpy(data, g_shared.data, reply->len);
     return true;
 }
 
@@ -175,14 +180,14 @@ static bool saves_call(void *ctx, const NxbSavesRequest *request, void *data, Nx
     // It can be asked twice, as nothing here changes a save.
     for (int i = 0; i < 2 && is_free(); i++) {
         bool exists = true;
-        if (g_session == INVALID_HANDLE && !open_session(deadline, &exists)) {
+        if (g_session == INVALID_HANDLE && !open_session(&g_session, NXB_SAVES_SERVICE, deadline, &exists)) {
             if (!exists)
                 return false;
             continue;
         }
         g_shared.request = *request;
         u64 start = armGetSystemTick();
-        if (ask(data, reply, deadline)) {
+        if (ask(g_session, 0, data, reply, deadline)) {
             add_time(request, armGetSystemTick() - start);
             return true;
         }
@@ -194,6 +199,52 @@ static bool saves_call(void *ctx, const NxbSavesRequest *request, void *data, Nx
 }
 
 NxbSavesPort SAVES_PORT = {.call = saves_call, .close = saves_close};
+
+#ifdef NXB_RESTORE
+_Static_assert(offsetof(typeof(g_shared), in) == offsetof(typeof(g_shared), request) + sizeof(NxbSavesRequest),
+               "one message");
+
+static Handle g_restore = INVALID_HANDLE;
+
+static void restore_close(void *ctx)
+{
+    (void)ctx;
+    if (g_restore != INVALID_HANDLE)
+        svcCloseHandle(g_restore);
+    g_restore = INVALID_HANDLE;
+}
+
+// Unlike above, nothing is asked twice, and a session that ended is not replaced:
+// the changes before are lost with it.
+static bool restore_call(void *ctx, const NxbSavesRequest *request, const void *in, size_t len, void *data,
+                         NxbSavesReply *reply)
+{
+    u64 deadline = now_ns() + ANSWER_NS;
+    bool is_begin = request->op == NxbRestoreOp_Begin, exists = true;
+
+    *reply = (NxbSavesReply){.result = NxbSaves_Failed};
+    if (is_begin)
+        restore_close(ctx);
+    if (len > sizeof(g_shared.in) || !is_free())
+        return true;
+    if (is_begin && !open_session(&g_restore, NXB_RESTORE_SERVICE, deadline, &exists))
+        return exists;
+    if (g_restore == INVALID_HANDLE) {
+        reply->result = NxbSaves_Closed;
+        return true;
+    }
+    g_shared.request = *request;
+    if (len > 0)
+        memcpy(g_shared.in, in, len);
+    if (!ask(g_restore, len, data, reply, deadline) || (data == NULL && reply->len != 0)) {
+        *reply = (NxbSavesReply){.result = NxbSaves_Failed};
+        restore_close(ctx);
+    }
+    return true;
+}
+
+const NxbRestorePort RESTORE_PORT = {.call = restore_call, .close = restore_close};
+#endif
 
 void saves_init(void)
 {

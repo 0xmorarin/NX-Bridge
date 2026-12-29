@@ -66,6 +66,11 @@ static _Thread_local u32 t_pid;
 static _Thread_local u8 t_tls[0x200] __attribute__((aligned(16)));
 
 static int g_service; // The port, or 0.
+#ifdef NXB_RESTORE
+#define SERVICE NXB_RESTORE_SERVICE
+#else
+#define SERVICE NXB_SAVES_SERVICE
+#endif
 static int g_sm[8];   // By process.
 static Request *g_deferred;
 static bool g_claims_service;
@@ -265,7 +270,7 @@ static void answer_sm(Request *r)
         return;
     }
     CmifInHeader *in = cmifGetAlignedDataStart(m.data.data_words, r->message);
-    SmServiceName wanted = smEncodeName(NXB_SAVES_SERVICE);
+    SmServiceName wanted = smEncodeName(SERVICE);
     assert(m.meta.type == CmifCommandType_Request && in->magic == CMIF_IN_HEADER_MAGIC && in->command_id == 1);
     assert(memcmp(in + 1, &wanted, sizeof(wanted)) == 0);
     if (g_service != 0 && !g_sm_is_late) {
@@ -526,7 +531,7 @@ TipcService *smGetServiceSessionTipc(void) { return (TipcService *)&g_sm_service
 
 Result smRegisterService(Handle *out, SmServiceName name, bool is_light, s32 max_sessions)
 {
-    SmServiceName wanted = smEncodeName(NXB_SAVES_SERVICE);
+    SmServiceName wanted = smEncodeName(SERVICE);
     assert(!is_light && memcmp(&name, &wanted, sizeof(name)) == 0);
     lock();
     g_service = new_object(Port);
@@ -730,6 +735,7 @@ static void start_reader(void)
     assert(g_service != 0);
 }
 
+#ifndef NXB_RESTORE
 static NxbSavesResult ask(NxbSavesOp op, uint64_t title, const char *path, uint32_t first, uint32_t len)
 {
     NxbSavesRequest q = {.version = NXB_SAVES_VERSION, .op = op, .first = first, .offset = first, .len = len};
@@ -1029,6 +1035,97 @@ static void test_a_title_is_noticed(void)
     close_all();
 }
 
+#else
+
+static u8 g_in[NXB_SAVES_MAX_DATA], g_taken[NXB_SAVES_MAX_DATA];
+static NxbSavesRequest g_request;
+static size_t g_taken_len;
+static int g_requests;
+
+void take_request(const void *request, size_t request_len, void *data, size_t data_len, NxbSavesReply *reply)
+{
+    assert(request_len >= sizeof(g_request) && request_len <= sizeof(g_request) + sizeof(g_taken));
+    assert(data_len == NXB_SAVES_MAX_DATA);
+    use_disk();
+    memcpy(&g_request, request, sizeof(g_request));
+    g_taken_len = request_len - sizeof(g_request);
+    memcpy(g_taken, (const u8 *)request + sizeof(g_request), g_taken_len);
+    g_requests++;
+    *reply = (NxbSavesReply){.revision = g_request.offset};
+    if (g_request.op == NxbRestoreOp_Begin) {
+        reply->len = sizeof(NxbRestoreRoom);
+        memset(data, 0x5A, reply->len);
+    }
+}
+
+static uint32_t change(uint32_t op, const char *path, size_t len, bool has_data)
+{
+    NxbSavesRequest q = {.version = NXB_SAVES_VERSION, .op = op, .offset = 9, .len = (uint32_t)len};
+    strcpy(q.path, path);
+    memset(g_data, 0xEE, sizeof(g_data));
+    assert(RESTORE_PORT.call(NULL, &q, g_in, len, has_data ? g_data : NULL, &g_reply));
+    return g_reply.result;
+}
+
+static void test_changes_arrive_whole(void)
+{
+    start_reader();
+    for (size_t i = 0; i < sizeof(g_in); i++)
+        g_in[i] = (u8)(i / 5);
+    // Nothing starts without the first request.
+    assert(change(NxbRestoreOp_Commit, "", 0, false) == NxbSaves_Closed && g_requests == 0);
+    assert(change(NxbRestoreOp_Begin, "", 0, true) == NxbSaves_Ok && g_reply.revision == 9);
+    assert(g_reply.len == sizeof(NxbRestoreRoom) && g_data[23] == 0x5A && g_data[24] == 0xEE && g_taken_len == 0);
+    for (size_t len = sizeof(g_in); len > 0; len /= 7) {
+        assert(change(NxbRestoreOp_Write, "/x", len, false) == NxbSaves_Ok);
+        assert(g_taken_len == len && memcmp(g_taken, g_in, len) == 0);
+        assert(g_request.op == NxbRestoreOp_Write && g_request.len == len && strcmp(g_request.path, "/x") == 0);
+    }
+    RESTORE_PORT.close(NULL);
+    int count = g_requests;
+    assert(change(NxbRestoreOp_Write, "/x", 1, false) == NxbSaves_Closed && g_requests == count);
+    sleep_ns(500 * MS);
+    assert(count_objects(1) == 0);
+}
+
+// The changes before are lost, so none may follow in a new session.
+static void test_a_session_that_ended_is_not_replaced(void)
+{
+    start_reader();
+    assert(change(NxbRestoreOp_Begin, "", 0, true) == NxbSaves_Ok);
+    sleep_ns((NXB_READER_IDLE_MS + 1000) * MS);
+    assert(change(NxbRestoreOp_Remove, "/x", 0, false) == NxbSaves_Failed);
+    assert(change(NxbRestoreOp_Commit, "", 0, false) == NxbSaves_Closed && g_requests == 1);
+    assert(change(NxbRestoreOp_Begin, "", 0, true) == NxbSaves_Ok && g_requests == 2);
+    RESTORE_PORT.close(NULL);
+}
+
+static void test_nothing_is_asked_twice(void)
+{
+    start_reader();
+    assert(change(NxbRestoreOp_Begin, "", 0, true) == NxbSaves_Ok);
+    pthread_mutex_lock(&g_disk);
+    u64 start = armGetSystemTick();
+    assert(change(NxbRestoreOp_Commit, "", 0, false) == NxbSaves_Failed);
+    u64 took = armGetSystemTick() - start;
+    assert(took >= 3 * SECOND && took < 5 * SECOND);
+    assert(change(NxbRestoreOp_Commit, "", 0, false) == NxbSaves_Failed);
+    assert(change(NxbRestoreOp_Begin, "", 0, true) == NxbSaves_Failed);
+    pthread_mutex_unlock(&g_disk);
+    sleep_ns(11 * SECOND);
+    assert(g_requests == 2 && g_request.op == NxbRestoreOp_Commit);
+    assert(change(NxbRestoreOp_Commit, "", 0, false) == NxbSaves_Closed);
+    assert(change(NxbRestoreOp_Begin, "", 0, true) == NxbSaves_Ok && g_requests == 3);
+    RESTORE_PORT.close(NULL);
+}
+
+static void test_without_the_module(void)
+{
+    NxbSavesRequest q = {.version = NXB_SAVES_VERSION, .op = NxbRestoreOp_Begin};
+    assert(!RESTORE_PORT.call(NULL, &q, NULL, 0, g_data, &g_reply));
+}
+#endif
+
 static void run(const char *name, void (*test)(void))
 {
     int status;
@@ -1054,6 +1151,14 @@ static void run(const char *name, void (*test)(void))
 int main(void)
 {
 #define RUN(test) run(#test, test)
+#ifdef NXB_RESTORE
+    RUN(test_changes_arrive_whole);
+    RUN(test_a_session_that_ended_is_not_replaced);
+    RUN(test_nothing_is_asked_twice);
+    RUN(test_without_the_module);
+    puts("restore ipc ok");
+    return 0;
+#else
     RUN(test_everything_is_answered);
     RUN(test_folders_are_never_mixed_up);
     RUN(test_unused_sessions_end);
@@ -1069,4 +1174,5 @@ int main(void)
     RUN(test_a_title_is_noticed);
     puts("ipc ok");
     return 0;
+#endif
 }

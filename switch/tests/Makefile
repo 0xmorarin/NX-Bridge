@@ -36,8 +36,9 @@ build/test_net: test_net.c $(wildcard fake/*.h ../sysmodule/source/net.*) ../com
 		-Wl,--wrap=accept,--wrap=poll,--wrap=send,--wrap=setsockopt -o $@
 
 # Both modules with the real headers of libnx, which build and read the messages.
-test_ipc: build/test_ipc build/test_sd build/test_changes
+test_ipc: build/test_ipc build/test_restore_ipc build/test_sd build/test_changes
 	./build/test_ipc
+	./build/test_restore_ipc
 	./build/test_sd
 	./build/test_changes
 
@@ -47,6 +48,13 @@ build/test_ipc: test_ipc.c $(wildcard fake/ipc/*.h ../savereader/source/* ../sys
 	mkdir -p build
 	$(CC) $(IPC_FLAGS) -Dmain=reader_main -c ../savereader/source/main.c -o build/reader_main.o
 	$(CC) $(IPC_FLAGS) test_ipc.c build/reader_main.o ../savereader/source/reader.c ../savereader/source/system.c \
+		../sysmodule/source/saves.c ../common/source/nxb_emummc.c -lpthread -o $@
+
+# The same system, with the module that changes saves in place of the other one.
+build/test_restore_ipc: test_ipc.c stub_writer.c $(wildcard fake/ipc/*.h ../savereader/source/* ../sysmodule/source/saves.*) ../common/source/nxb_emummc.c $(wildcard ../common/include/*.h)
+	mkdir -p build
+	$(CC) $(IPC_FLAGS) -Dmain=reader_main -c stub_writer.c -o build/stub_writer.o
+	$(CC) $(IPC_FLAGS) -Wno-unused-function -DNXB_RESTORE test_ipc.c build/stub_writer.o ../savereader/source/reader.c ../savereader/source/system.c \
 		../sysmodule/source/saves.c ../common/source/nxb_emummc.c -lpthread -o $@
 
 build/test_sd: test_sd.c $(wildcard fake/ipc/*.h ../sysmodule/source/sd*) $(wildcard ../common/include/*.h)
