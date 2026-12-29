@@ -500,6 +500,57 @@ mod restoring {
         assert_never_in_part(|s| s.saves[0].revision += 1);
     }
 
+    /// `event` damages a file between the calls.
+    fn assert_never_kept(event: fn(&Path)) {
+        let (mut noticed, mut late) = (0, 0);
+        for at in 1.. {
+            let mut r = Restoring::new(ALL);
+            let file = r.setup.dir.path().join("account.changed/main.dat");
+            r.setup.saves.lock().unwrap().on_call = Some(Box::new(move |n, _| {
+                if n == at && file.is_file() {
+                    event(&file);
+                }
+            }));
+            let result = r.restore(false);
+            let (calls, commits) = {
+                let saves = r.setup.saves.lock().unwrap();
+                (saves.calls, saves.commits)
+            };
+            r.assert_closed();
+            if commits == 0 {
+                assert!(
+                    !matches!(result, Ok(_) | Err(RestoreError::Unknown { .. })),
+                    "call {at}: {result:?}"
+                );
+                assert_eq!(r.found(), r.now, "call {at}");
+                noticed += 1;
+            } else if r.found() != r.old {
+                // After it was compared. At least that is not taken for a success.
+                assert!(matches!(result, Err(RestoreError::Unknown { .. })), "call {at}: {result:?}");
+                late += 1;
+            } else {
+                assert!(result.is_ok(), "call {at}: {result:?}");
+            }
+            if calls < at {
+                break;
+            }
+        }
+        assert!(noticed > 1, "{noticed} {late}");
+    }
+
+    #[test]
+    fn what_was_not_stored_correctly_is_never_kept() {
+        assert_never_kept(|file| fs::write(file, b"decay").unwrap());
+    }
+
+    #[test]
+    fn what_cannot_be_compared_is_never_kept() {
+        assert_never_kept(|file| {
+            fs::remove_file(file).unwrap();
+            fs::create_dir(file).unwrap();
+        });
+    }
+
     #[test]
     fn only_the_save_tells_whether_it_was_restored() {
         let mut r = Restoring::new(ALL);
